@@ -86,7 +86,7 @@ void worker(void *arg) {
 class CameraActivity final : public StatusBarActivity {
 public:
     ~CameraActivity() override { stop_worker(); delete _frame; }
-    void on_create() override { draw(true); start_worker(); }
+    void on_create() override { draw(); start_worker(); }
     void on_show() override { if (!_worker) start_worker(); }
     void on_hide() override { stop_worker(); }
     void on_overlay_dismiss(bool restore) override { if (restore) _dirty = true; }
@@ -111,7 +111,7 @@ public:
             }
         }
         if (M5.Display.displayBusy() || touch_input_needs_fast_poll()) return;
-        if (_dirty) { draw(false); return; }
+        if (_dirty) { draw(); return; }
         StatusBarActivity::loop();
         if (M5.Display.displayBusy()) return;
         if (_capture_pending && (!_worker || !_worker->busy.load())) {
@@ -123,8 +123,7 @@ public:
             request_frame();
     }
     bool on_touch(const TouchEvent &event) override {
-        if (event.type == TouchEventType::Back || (event.type == TouchEventType::Tap &&
-            app_status_bar_layout::back_hit(event.x,event.y))) {
+        if (event.type == TouchEventType::Back) {
             ActivityManager::instance().pop(); return true;
         }
         if (status_bar_touch(event)) return true;
@@ -203,13 +202,12 @@ private:
         }
         _dirty = true;
     }
-    void draw(bool quality) {
+    void draw() {
         M5.Display.startWrite();
         M5.Display.setDither(false);
-        M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_hd);
+        M5.Display.setEpdMode(epd_mode_t::epd_hd);
         M5.Display.fillScreen(TFT_WHITE);
         draw_header(ui_locale::text(TextId::Camera));
-        system_font::draw_left(M5.Display,"<",24,94,TFT_BLACK);
         const auto message = _saving ? TextId::CameraSavingPhoto :
             _error == ESP_ERR_NOT_FOUND ? TextId::CameraMissing :
             _error != ESP_OK ? TextId::CameraFailed :
