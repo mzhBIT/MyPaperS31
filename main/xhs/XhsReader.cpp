@@ -1,5 +1,6 @@
 #include "xhs/XhsReader.h"
 
+#include "renderer/Gray4Image.h"
 #include "renderer/TurboJpegDecoder.h"
 #include "ui/Utf8Text.h"
 #include "weread/WereadJson.h"
@@ -17,7 +18,6 @@
 #include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <lgfx/utility/lgfx_miniz.h>
 #include <nvs.h>
 
 #include <algorithm>
@@ -376,17 +376,14 @@ uint16_t be16(const uint8_t *p)
 
 Image unpack_gray(const Response &response, int max_width, int max_height)
 {
-    if (response.size <= 8 || std::memcmp(response.data.get(), "G4Z1", 4) != 0) return {};
-    const auto *data = response.data.get();
-    const int width = be16(data + 4), height = be16(data + 6);
-    if (width < 1 || height < 1 || width > max_width || height > max_height) return {};
-    const size_t size = size_t((width + 1) / 2) * height;
+    const auto size = gray4_image::read_header(response.data.get(), response.size, max_width, max_height);
+    if (!size.bytes()) return {};
     Image image;
-    image.pixels.reset(static_cast<uint8_t *>(heap_caps_malloc(size, psram)));
-    if (!image.pixels || lgfx_tinfl_decompress_mem_to_mem(image.pixels.get(), size,
-            data + 8, response.size - 8, TINFL_FLAG_PARSE_ZLIB_HEADER) != size) return {};
-    image.width = width;
-    image.height = height;
+    image.pixels.reset(static_cast<uint8_t *>(heap_caps_malloc(size.bytes(), psram)));
+    if (!image.pixels || !gray4_image::unpack(response.data.get(), response.size,
+                                             image.pixels.get(), size.bytes())) return {};
+    image.width = size.width;
+    image.height = size.height;
     return image;
 }
 

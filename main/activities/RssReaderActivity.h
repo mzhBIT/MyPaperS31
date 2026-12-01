@@ -14,6 +14,10 @@ struct RssCacheInfo {
 RssCacheInfo rss_cache_info();
 bool clear_rss_cache(RssCacheInfo *removed = nullptr);
 
+enum class RssImageMode : uint8_t { NasGray4, NasJpeg, Source };
+RssImageMode rss_image_mode();
+bool set_rss_image_mode(RssImageMode mode);
+
 void launch_rss_reader();
 void launch_bing_wallpaper();
 

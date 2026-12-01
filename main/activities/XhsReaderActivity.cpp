@@ -879,10 +879,10 @@ private:
 
     void draw() {
         const int width = M5.Display.width(), px = system_font::pixel_size();
-        const TextId labels[] = {TextId::XhsServiceAddress, TextId::XhsDeviceToken, TextId::XhsImageMode,
+        const TextId labels[] = {TextId::XhsServiceAddress, TextId::XhsDeviceToken, TextId::ImageLoadingMode,
                                  TextId::XhsTestConnection, TextId::XhsSave};
         const std::string values[] = {_draft.address, _draft.token.empty() ? "" : "********",
-            text(_draft.image_mode == xhs::ImageMode::Gray4 ? TextId::XhsNasGray : TextId::XhsCdn),
+            text(_draft.image_mode == xhs::ImageMode::Gray4 ? TextId::NasGrayImage : TextId::XhsCdn),
             {}, {}};
 
         M5.Display.startWrite();

@@ -1,0 +1,129 @@
+{
+  "categories": [
+    {
+      "id": "technology",
+      "name": "科技",
+      "keywords": [
+        "科技",
+        "人工智能",
+        "数码",
+        "手机",
+        "芯片",
+        "半导体",
+        "操作系统",
+        "开源",
+        "编程",
+        "软件",
+        "技术"
+      ]
+    },
+    {
+      "id": "finance",
+      "name": "财经",
+      "keywords": [
+        "财经",
+        "经济",
+        "股市",
+        "市场",
+        "货币",
+        "通胀",
+        "利率",
+        "央行",
+        "美联储",
+        "基金",
+        "投资",
+        "财报"
+      ]
+    },
+    {
+      "id": "history",
+      "name": "历史",
+      "keywords": [
+        "历史",
+        "考古",
+        "博物馆",
+        "文物",
+        "史料",
+        "古代",
+        "近代史"
+      ]
+    },
+    {
+      "id": "humanities",
+      "name": "人文",
+      "keywords": [
+        "人文",
+        "文化",
+        "文学",
+        "艺术",
+        "建筑",
+        "哲学",
+        "书评",
+        "摄影",
+        "展览",
+        "阅读",
+        "影评"
+      ]
+    },
+    {
+      "id": "politics",
+      "name": "政治",
+      "keywords": [
+        "政治",
+        "外交",
+        "国际关系",
+        "大选",
+        "选举",
+        "国会",
+        "议会",
+        "政府",
+        "军事",
+        "地缘政治"
+      ]
+    },
+    {
+      "id": "current_affairs",
+      "name": "时事",
+      "keywords": []
+    }
+  ],
+  "sources": [
+    {
+      "id": "ithome",
+      "name": "IT之家",
+      "url": "https://www.ithome.com/rss/",
+      "category": "technology",
+      "article_domains": [
+        "ithome.com"
+      ]
+    },
+    {
+      "id": "wallstreetcn",
+      "name": "华尔街见闻",
+      "url": "https://feed.wallstreetcn.com/wallstreetcn/news/global",
+      "category": "finance",
+      "article_domains": [
+        "wallstreetcn.com"
+      ]
+    },
+    {
+      "id": "sspai",
+      "name": "少数派",
+      "url": "https://sspai.com/feed",
+      "category": "technology",
+      "article_domains": [
+        "sspai.com"
+      ]
+    },
+    {
+      "id": "thepaper",
+      "name": "澎湃新闻",
+      "url": "https://cache.thepaper.cn/contentapi/wwwIndex/rightSidebar",
+      "format": "thepaper",
+      "category": "current_affairs",
+      "article_domains": [
+        "thepaper.cn"
+      ]
+    }
+  ]
+}

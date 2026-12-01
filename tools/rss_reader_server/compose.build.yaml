@@ -1,0 +1,3 @@
+services:
+  rss-reader:
+    build: .

@@ -1700,6 +1700,81 @@ private:
     }
 };
 
+const char *rss_image_mode_label(RssImageMode mode)
+{
+    using ui_locale::TextId;
+    switch (mode) {
+    case RssImageMode::Source: return ui_locale::text(TextId::RssSourceImages);
+    case RssImageMode::NasJpeg: return ui_locale::text(TextId::RssNasJpeg);
+    default: return ui_locale::text(TextId::NasGrayImage);
+    }
+}
+
+class RssImageSettingsActivity final : public StatusBarActivity {
+public:
+    void on_create() override { draw(); }
+
+    bool on_touch(const TouchEvent &event) override
+    {
+        if (status_bar_touch(event)) return true;
+        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
+        if (event.type != TouchEventType::Tap || event.y < HEADER_H ||
+            event.y >= HEADER_H + ROW_HEIGHT * MODE_COUNT) return false;
+        _focus = (event.y - HEADER_H) / ROW_HEIGHT;
+        return on_key(APP_KEY_OK);
+    }
+
+    bool on_key(int key) override
+    {
+        if (key == APP_KEY_BACK) {
+            ActivityManager::instance().pop();
+            return true;
+        }
+        if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            _focus = (_focus + MODE_COUNT + (key == APP_KEY_DOWN ? 1 : -1)) % MODE_COUNT;
+            draw();
+            return true;
+        }
+        if (key == APP_KEY_OK) {
+            if (set_rss_image_mode(static_cast<RssImageMode>(_focus))) ActivityManager::instance().pop();
+            else draw(true);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr int ROW_HEIGHT = 140;
+    static constexpr int MODE_COUNT = static_cast<int>(RssImageMode::Source) + 1;
+    int _focus = static_cast<int>(rss_image_mode());
+
+    void draw(bool failed = false)
+    {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        const int width = M5.Display.width();
+        const int selected = static_cast<int>(rss_image_mode());
+        M5.Display.startWrite();
+        M5.Display.setEpdMode(epd_mode_t::epd_text);
+        M5.Display.fillScreen(TFT_WHITE);
+        draw_header(text(TextId::ImageLoadingMode));
+        for (int row = 0; row < MODE_COUNT; ++row) {
+            const int top = HEADER_H + row * ROW_HEIGHT;
+            M5.Display.drawFastHLine(PAD, top + ROW_HEIGHT - 1, width - 2 * PAD, TFT_BLACK);
+            list_focus::draw(M5.Display, PAD, top, ROW_HEIGHT, row == _focus);
+            system_font::draw_left(M5.Display, rss_image_mode_label(static_cast<RssImageMode>(row)),
+                                   PAD + list_focus::text_inset(), top + 42, TFT_BLACK);
+            if (row == selected)
+                system_font::draw_right(M5.Display, "*", width - PAD - 20, top + 42, TFT_BLACK);
+        }
+        if (failed)
+            system_font::draw_center(M5.Display, text(TextId::NvsSaveFailed),
+                                     width / 2, HEADER_H + ROW_HEIGHT * MODE_COUNT + 26, TFT_BLACK);
+        M5.Display.display();
+        M5.Display.endWrite();
+    }
+};
+
 class AppSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override { draw(true); }
@@ -1742,9 +1817,9 @@ private:
     static constexpr int ROW_Y = HEADER_H;
     static constexpr int ROW_H = 210;
 #if CONFIG_IDF_TARGET_ESP32S31
-    static constexpr int ROW_COUNT = 3;
+    static constexpr int ROW_COUNT = 4;
 #else
-    static constexpr int ROW_COUNT = 2;
+    static constexpr int ROW_COUNT = 3;
 #endif
     int _focus = 0;
     bool _shown = false;
@@ -1753,6 +1828,7 @@ private:
     {
         if (_focus == 0) ActivityManager::instance().push(new DeepSeekSettingsActivity());
         else if (_focus == 1) ActivityManager::instance().push(new MapSettingsActivity());
+        else if (_focus == 2) ActivityManager::instance().push(new RssImageSettingsActivity());
 #if CONFIG_IDF_TARGET_ESP32S31
         else launch_xhs_settings();
 #endif
@@ -1768,7 +1844,7 @@ private:
         AmapConfig amap;
         const bool map_configured = amap_config_load(&amap);
         const char *titles[] = {
-            text(TextId::DeepSeek), text(TextId::Map),
+            text(TextId::DeepSeek), text(TextId::Map), text(TextId::RssNews),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(TextId::Xiaohongshu),
 #endif
@@ -1779,6 +1855,7 @@ private:
                       deepseek_model_label(deepseek.default_model)
                 : text(TextId::ApiKeyNotConfigured),
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
+            rss_image_mode_label(rss_image_mode()),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
 #endif
@@ -2109,7 +2186,8 @@ private:
                   auto_standby_label(standby::auto_standby_minutes()));
 #endif
         draw_item(SETTINGS_FRONTLIGHT, text(TextId::Frontlight), std::to_string(frontlight_get_percent()) + "%");
-        std::string apps = std::string(text(TextId::DeepSeek)) + " / " + text(TextId::Map);
+        std::string apps = std::string(text(TextId::DeepSeek)) + " / " + text(TextId::Map) +
+            " / " + text(TextId::RssNews);
 #if CONFIG_IDF_TARGET_ESP32S31
         apps += std::string(" / ") + text(TextId::Xiaohongshu);
 #endif
