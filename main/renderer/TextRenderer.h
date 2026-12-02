@@ -90,7 +90,8 @@ public:
                       uint16_t color, int justify_width = 0);
     void drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &text,
                             const std::vector<inline_style::Span> &styles,
-                            int x, int y, uint16_t color, int justify_width = 0);
+                            int x, int y, uint16_t color, int justify_width = 0,
+                            bool stronger_bold = false);
     void clearGlyphCache();
     TextRenderStats stats() const;
     std::string layoutSignature() const;
@@ -170,7 +171,7 @@ private:
     void drawGlyphScaled(lgfx::LGFXBase &gfx, const Glyph &glyph,
                          int x, int baseline_y, int scale_percent, uint16_t color,
                          uint8_t flags = inline_style::None,
-                         TemporaryOutlineSize *outline_size = nullptr);
+                         TemporaryOutlineSize *outline_size = nullptr, int bold_pixels = 1);
     void drawGlyphRuns(lgfx::LGFXBase &gfx, const Glyph &glyph, int x, int baseline_y, uint16_t color);
     void drawGlyphStyled(lgfx::LGFXBase &gfx, const Glyph &glyph, int x, int baseline_y,
                          uint16_t color, uint8_t style_flags);

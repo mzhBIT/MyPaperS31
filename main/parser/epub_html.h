@@ -63,6 +63,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                              bool preserve_inline_styles = false,
                              bool preserve_book_styles = false,
                              EpubStylesheetReader read_stylesheet = nullptr,
-                             const char *fallback_stylesheet = nullptr);
+                             const char *fallback_stylesheet = nullptr,
+                             bool web_fragment = false);
 bool epub_resolve_footnote(const std::string &xhtml, const std::string &item_href,
                            const std::string &target, std::string *content);

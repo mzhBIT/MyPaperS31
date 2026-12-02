@@ -1,3 +1,4 @@
+#include "parser/epub_html.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
 #include "activities/RssReaderActivity.h"
@@ -25,6 +26,8 @@
 #include "wifi/wifi_setting.h"
 #include "rss/RssHttpPolicy.h"
 #include "rss/FeedStore.h"
+#include "weread/WereadJson.h"
+#include "ui/Utf8Text.h"
 #include "ui/ListFocus.h"
 
 #include <M5Unified.h>
@@ -110,7 +113,6 @@ static constexpr const char *BING_RSS_URL = "https://rsshub.app/bing";
 
 struct RssImageRef {
     std::string url;
-    size_t text_position = 0;
     int width = 0;
     int height = 0;
 };
@@ -124,13 +126,13 @@ struct RssItem {
     std::string source;
     std::string date;
     std::string text;
-    std::string image_url;
+    std::string body_html;
     std::vector<RssImageRef> images;
 };
 
 struct ArticleImage {
     std::string url;
-    size_t text_position = 0;
+    std::string source_url;
     std::string path;
     std::string ext;
     int width = 0;
@@ -212,28 +214,211 @@ static RssItem g_external_article;
 
 extern void launch_reader_font_picker(ReaderProfile profile);
 
-RssImageMode rss_image_mode()
+bool rss_valid_online_address(const std::string &address)
 {
-    nvs_handle_t handle;
-    if (nvs_open("rss_reader", NVS_READONLY, &handle) != ESP_OK) return RssImageMode::NasGray4;
-    uint8_t value;
-    const esp_err_t status = nvs_get_u8(handle, "image_mode", &value);
-    nvs_close(handle);
-    if (status != ESP_OK || value > uint8_t(RssImageMode::Source)) return RssImageMode::NasGray4;
-    return static_cast<RssImageMode>(value);
+    if (address.size() > RSS_ONLINE_ADDRESS_LIMIT || address.compare(0, 8, "https://") != 0)
+        return false;
+    std::string origin, host;
+    if (!rss_http::split_url(address, origin, host) ||
+        (address != origin && address != origin + "/")) return false;
+    if (!std::all_of(host.begin(), host.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '.' || c == '-';
+        })) return false;
+    const auto separator = origin.find(':', 8);
+    if (separator == std::string::npos) return true;
+    const auto port = origin.substr(separator + 1);
+    return !port.empty() && port.size() <= 5 &&
+        std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c); }) &&
+        std::atoi(port.c_str()) > 0 && std::atoi(port.c_str()) <= 65535;
 }
 
-bool set_rss_image_mode(RssImageMode mode)
+bool rss_valid_online_key(const std::string &key)
 {
-    nvs_handle_t handle;
-    esp_err_t result = nvs_open("rss_reader", NVS_READWRITE, &handle);
-    if (result == ESP_OK) {
-        result = nvs_set_u8(handle, "image_mode", uint8_t(mode));
-        if (result == ESP_OK) result = nvs_commit(handle);
-        nvs_close(handle);
+    return key.size() == RSS_ONLINE_KEY_LENGTH &&
+        rss_http::lowercase_hex(key, 0, RSS_ONLINE_KEY_LENGTH);
+}
+
+bool RssOnlineConfig::ready() const
+{
+    return rss_valid_online_address(address) && rss_valid_online_key(key);
+}
+
+RssOnlineConfig load_rss_online_config()
+{
+    RssOnlineConfig config;
+    nvs_handle_t nvs;
+    if (nvs_open("rss_reader", NVS_READONLY, &nvs) != ESP_OK) return config;
+    char value[RSS_ONLINE_ADDRESS_LIMIT + RSS_ONLINE_KEY_LENGTH + 4] = {};
+    size_t size = sizeof(value);
+    uint8_t image_mode = 0;
+    if (nvs_get_str(nvs, "online", value, &size) == ESP_OK) {
+        std::string saved(value);
+        const auto end = saved.find('\n', 2);
+        if (saved.size() >= 3 && saved[1] == '\n' && end != std::string::npos) {
+            image_mode = static_cast<uint8_t>(saved[0] - '0');
+            config.address = saved.substr(2, end - 2);
+            config.key = saved.substr(end + 1);
+        }
+    } else {
+        nvs_get_u8(nvs, "image_mode", &image_mode);
     }
-    if (result != ESP_OK) ESP_LOGW(TAG, "save image mode failed: %s", esp_err_to_name(result));
+    nvs_close(nvs);
+    if (image_mode <= uint8_t(RssImageMode::Source))
+        config.image_mode = static_cast<RssImageMode>(image_mode);
+    return config;
+}
+
+bool save_rss_online_config(const RssOnlineConfig &config)
+{
+    if ((!config.address.empty() && !rss_valid_online_address(config.address)) ||
+        (!config.key.empty() && !rss_valid_online_key(config.key))) return false;
+    std::string address = config.address;
+    if (!address.empty() && address.back() == '/') address.pop_back();
+    const std::string value = std::to_string(static_cast<unsigned>(config.image_mode)) +
+        "\n" + address + "\n" + config.key;
+    nvs_handle_t nvs;
+    if (nvs_open("rss_reader", NVS_READWRITE, &nvs) != ESP_OK) return false;
+    esp_err_t result = nvs_set_str(nvs, "online", value.c_str());
+    if (result == ESP_OK) result = nvs_commit(nvs);
+    nvs_close(nvs);
     return result == ESP_OK;
+}
+
+static int rss_online_request(const RssOnlineConfig &config, const char *route,
+                              std::string &response, const std::string *feed_url = nullptr)
+{
+    if (!config.ready()) return 0;
+    const bool had_network = wifi_setting_is_connected();
+    if (!had_network && wifi_setting_connect_saved(CONFIG_WIFI_SETTING_CONNECT_TIMEOUT_MS) != ESP_OK)
+        return 0;
+    std::string url = config.address;
+    if (url.back() == '/') url.pop_back();
+    url += route;
+    struct Payload {
+        std::string &body;
+        bool overflow = false;
+    } payload{response};
+    response.clear();
+    esp_http_client_config_t http = {};
+    http.url = url.c_str();
+    http.addr_type = HTTP_ADDR_TYPE_INET;
+    http.crt_bundle_attach = esp_crt_bundle_attach;
+    http.disable_auto_redirect = true;
+    http.timeout_ms = feed_url ? 35000 : 12000;
+    http.user_data = &payload;
+    http.event_handler = [](esp_http_client_event_t *event) -> esp_err_t {
+        if (event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0) return ESP_OK;
+        auto &state = *static_cast<Payload *>(event->user_data);
+        const size_t size = static_cast<size_t>(event->data_len);
+        if (size > 32768 - state.body.size()) state.overflow = true;
+        if (!state.overflow) state.body.append(static_cast<const char *>(event->data), size);
+        return ESP_OK;
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&http);
+    int status = 0;
+    if (client) {
+        const std::string credential = "Bearer " + config.key;
+        esp_http_client_set_header(client, "Authorization", credential.c_str());
+        esp_http_client_set_header(client, "Connection", "close");
+        std::string request;
+        if (feed_url) {
+            request = "{\"url\":\"";
+            for (char c : *feed_url) {
+                if (c == '"' || c == '\\') request += '\\';
+                request += c;
+            }
+            request += "\"}";
+            esp_http_client_set_method(client, HTTP_METHOD_POST);
+            esp_http_client_set_header(client, "Content-Type", "application/json");
+            esp_http_client_set_post_field(client, request.c_str(), request.size());
+        }
+        const auto result = esp_http_client_perform(client);
+        if (result == ESP_OK && !payload.overflow)
+            status = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+    }
+    if (!had_network) wifi_setting_release();
+    ESP_LOGI(TAG, "online request route=%s status=%d", route, status);
+    return status;
+}
+
+static std::string rss_json_string(std::string_view object, const char *key)
+{
+    std::string_view encoded;
+    std::string value;
+    if (weread::json::member(object, key, &encoded)) weread::json::string(encoded, &value);
+    return value;
+}
+
+struct RssOnlineSource {
+    std::string id;
+    std::string name;
+};
+
+static bool valid_rss_group_id(const std::string &id)
+{
+    return !id.empty() && id.size() <= 40 && std::all_of(id.begin(), id.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+
+static void remember_online_source(std::vector<RssOnlineSource> &sources, std::string_view entry)
+{
+    auto id = rss_json_string(entry, "id");
+    auto name = rss_feeds::trim(rss_json_string(entry, "name"));
+    if (!valid_rss_group_id(id) || name.empty() || !ui::utf8::valid(name)) return;
+    if (std::none_of(sources.begin(), sources.end(), [&](const auto &source) { return source.id == id; }))
+        sources.push_back({std::move(id), std::move(name)});
+}
+
+static bool rss_catalog_feeds(const RssOnlineConfig &config, const std::string &body,
+                              std::vector<RssFeed> *feeds, std::vector<RssOnlineSource> *sources = nullptr)
+{
+    auto path = rss_json_string(body, "feed_path");
+    if (path.size() != 70 || path.compare(0, 5, "/rss/") != 0 ||
+        !rss_http::lowercase_hex(path, 5, RSS_ONLINE_KEY_LENGTH) || path.back() != '/')
+        return false;
+    std::string_view categories;
+    if (!weread::json::member(body, "categories", &categories) ||
+        categories.empty() || categories.front() != '[') return false;
+    std::string_view upstream_sources;
+    if (sources && weread::json::member(body, "sources", &upstream_sources)) {
+        weread::json::ObjectIterator entries(upstream_sources);
+        std::string_view entry;
+        while (entries.next(&entry)) remember_online_source(*sources, entry);
+    }
+    if (!feeds) return true;
+    std::string origin = config.address;
+    if (origin.back() == '/') origin.pop_back();
+    const std::string base = origin + path;
+    feeds->push_back({ui_locale::text(ui_locale::TextId::RssAllItems), base + "all.xml"});
+    weread::json::ObjectIterator iterator(categories);
+    std::string_view category;
+    while (feeds->size() <= 32 && iterator.next(&category)) {
+        const auto id = rss_json_string(category, "id");
+        const auto name = rss_json_string(category, "name");
+        if (!valid_rss_group_id(id) || name.empty() || name.size() > 120 || !ui::utf8::valid(name)) continue;
+        static constexpr struct { const char *id; ui_locale::TextId title; } known[] = {
+            {"technology", ui_locale::TextId::RssTechnology},
+            {"finance", ui_locale::TextId::RssFinance},
+            {"humanities", ui_locale::TextId::RssHumanities},
+            {"history", ui_locale::TextId::RssHistory},
+            {"politics", ui_locale::TextId::RssPolitics},
+            {"current_affairs", ui_locale::TextId::RssCurrentAffairs},
+        };
+        const auto label = std::find_if(std::begin(known), std::end(known),
+            [&](const auto &entry) { return id == entry.id; });
+        feeds->push_back({label == std::end(known) ? name : ui_locale::text(label->title),
+                          base + "category-" + id + ".xml"});
+    }
+    return true;
+}
+
+int rss_test_online(const RssOnlineConfig &config)
+{
+    std::string body;
+    const int status = rss_online_request(config, "/v1/catalog", body);
+    return status == 200 && !rss_catalog_feeds(config, body, nullptr) ? 422 : status;
 }
 
 RssCacheInfo rss_cache_info()
@@ -787,24 +972,31 @@ static bool tag_name_match(const std::string &xml, size_t lt, const char *tag)
     return i < xml.size() && (xml[i] == '>' || xml[i] == ' ' || xml[i] == '\t' || xml[i] == '\r' || xml[i] == '\n');
 }
 
-static std::string extract_tag(const std::string &xml, const char *tag, size_t from = 0)
+static std::string extract_tag(const std::string &xml, const char *tag, bool html_body = false)
 {
     std::string close = std::string("</") + tag + ">";
-    for (size_t lt = xml.find('<', from); lt != std::string::npos; lt = xml.find('<', lt + 1)) {
+    for (size_t lt = xml.find('<'); lt != std::string::npos; lt = xml.find('<', lt + 1)) {
         if (!tag_name_match(xml, lt, tag)) continue;
         size_t gt = xml.find('>', lt);
         if (gt == std::string::npos) return std::string();
-        size_t end = xml.find(close, gt + 1);
+        size_t start = gt + 1;
+        while (start < xml.size() && std::isspace(static_cast<unsigned char>(xml[start]))) ++start;
+        if (html_body && xml.compare(start, 9, "<![CDATA[") == 0) {
+            const size_t end = xml.find("]]>", start + 9);
+            if (end != std::string::npos) return trim_copy(xml.substr(start + 9, end - start - 9));
+        }
+        const size_t end = xml.find(close, start);
         if (end == std::string::npos) return std::string();
-        return trim_copy(xml_unescape(strip_cdata(xml.substr(gt + 1, end - gt - 1))));
+        return trim_copy(xml_unescape(strip_cdata(xml.substr(start, end - start))));
     }
     return std::string();
 }
 
-static std::string extract_any_tag(const std::string &xml, const char *a, const char *b)
+static std::string extract_any_tag(const std::string &xml, const char *a, const char *b,
+                                   bool html_body = false)
 {
-    std::string v = extract_tag(xml, a);
-    return v.empty() ? extract_tag(xml, b) : v;
+    std::string v = extract_tag(xml, a, html_body);
+    return v.empty() ? extract_tag(xml, b, html_body) : v;
 }
 
 static std::string attr_value(const std::string &tag, const char *attr)
@@ -852,90 +1044,31 @@ static std::string normalize_image_url(const std::string &url)
     return std::string();
 }
 
-static std::string extract_image_url(const std::string &item_xml,
-                                     const std::string &body_html)
+static void add_image_ref(std::vector<RssImageRef> &refs, const std::string &url,
+                          int width = 0, int height = 0)
 {
-    std::string url = normalize_image_url(first_tag_attr_value(item_xml, "media:content", "url"));
-    if (!url.empty() && !image_ext_from_url(url).empty()) return url;
-    url = normalize_image_url(first_tag_attr_value(item_xml, "media:thumbnail", "url"));
-    if (!url.empty() && !image_ext_from_url(url).empty()) return url;
-    url = normalize_image_url(first_tag_attr_value(item_xml, "enclosure", "url"));
-    if (!url.empty() && !image_ext_from_url(url).empty()) return url;
-
-    url = normalize_image_url(first_tag_attr_value(body_html, "img", "src"));
-    if (!url.empty() && !image_ext_from_url(url).empty()) return url;
-    return std::string();
-}
-
-static int positive_dimension(const std::string &value)
-{
-    if (value.empty()) return 0;
-    char *end = nullptr;
-    long parsed = std::strtol(value.c_str(), &end, 10);
-    if (*end != 0 || parsed <= 0 || parsed > 32767) return 0;
-    return (int)parsed;
-}
-
-static void add_image_ref(std::vector<RssImageRef> *refs,
-                          const std::string &url,
-                          size_t text_position,
-                          int width = 0,
-                          int height = 0)
-{
-    if (!refs) return;
-    std::string u = normalize_image_url(url);
-    if (u.empty() || image_ext_from_url(u).empty()) return;
-    for (auto &ref : *refs) {
-        if (ref.url != u) continue;
-        if (ref.text_position == 0) ref.text_position = text_position;
-        if (ref.width <= 0 && width > 0) ref.width = width;
-        if (ref.height <= 0 && height > 0) ref.height = height;
+    auto normalized = normalize_image_url(url);
+    if (normalized.empty() || image_ext_from_url(normalized).empty()) return;
+    for (auto &ref : refs) {
+        if (ref.url != normalized) continue;
+        if (ref.width <= 0) ref.width = width;
+        if (ref.height <= 0) ref.height = height;
         return;
     }
-    if ((int)refs->size() >= MAX_RSS_IMAGES_PER_ITEM) return;
-    refs->push_back({u, text_position, width, height});
+    if (refs.size() < MAX_RSS_IMAGES_PER_ITEM)
+        refs.push_back({std::move(normalized), width, height});
 }
 
-static size_t image_text_position(const std::string &prefix, const std::string &text)
+static bool has_html_tags(std::string_view text)
 {
-    if (text.compare(0, prefix.size(), prefix) == 0) return prefix.size();
-
-    // Keep an image near the same paragraph even if the feed normalizes
-    // whitespace differently at an image boundary.
-    size_t position = 0;
-    const size_t limit = std::min(prefix.size(), text.size());
-    while (position < limit && prefix[position] == text[position]) ++position;
-    while (position > 0 && position < text.size() &&
-           (static_cast<unsigned char>(text[position]) & 0xc0) == 0x80) --position;
-    return position;
-}
-
-static std::vector<RssImageRef> extract_image_refs(const std::string &item_xml,
-                                                  const std::string &body_html,
-                                                  const std::string &body_text)
-{
-    std::vector<RssImageRef> refs;
-    add_image_ref(&refs, first_tag_attr_value(item_xml, "media:content", "url"), 0);
-    add_image_ref(&refs, first_tag_attr_value(item_xml, "media:thumbnail", "url"), 0);
-    add_image_ref(&refs, first_tag_attr_value(item_xml, "enclosure", "url"), 0);
-
-    const auto text = normalize_article_text(body_text);
-    for (size_t lt = body_html.find('<');
-         lt != std::string::npos && refs.size() < MAX_RSS_IMAGES_PER_ITEM;
-         lt = body_html.find('<', lt + 1)) {
-        if (!tag_name_match(body_html, lt, "img")) continue;
-        size_t gt = body_html.find('>', lt);
-        if (gt == std::string::npos) break;
-        std::string tag = body_html.substr(lt, gt - lt + 1);
-        std::string src = attr_value(tag, "src");
-        int width = positive_dimension(attr_value(tag, "width"));
-        if (width <= 0) width = positive_dimension(attr_value(tag, "w"));
-        int height = positive_dimension(attr_value(tag, "height"));
-        if (height <= 0) height = positive_dimension(attr_value(tag, "h"));
-        size_t position = image_text_position(normalize_article_text(strip_html(body_html.substr(0, lt))), text);
-        add_image_ref(&refs, src, position, width, height);
+    for (size_t lt = text.find('<'); lt != std::string_view::npos; lt = text.find('<', lt + 1)) {
+        size_t start = lt + 1;
+        if (start < text.size() && text[start] == '/') ++start;
+        if (start == text.size() || !std::isalpha(static_cast<unsigned char>(text[start]))) continue;
+        const size_t end = text.find_first_of("<>", start);
+        if (end != std::string_view::npos && text[end] == '>') return true;
     }
-    return refs;
+    return false;
 }
 
 static bool parse_rss_items(const std::string &xml, std::vector<RssItem> *items)
@@ -954,14 +1087,16 @@ static bool parse_rss_items(const std::string &xml, std::vector<RssItem> *items)
         std::string item_xml = xml.substr(start_gt + 1, end - start_gt - 1);
         RssItem item;
         item.guid = extract_tag(item_xml, "guid");
-        std::string body_html = extract_any_tag(item_xml, "content:encoded", "description");
+        std::string content = extract_any_tag(item_xml, "content:encoded", "description", true);
+        if (has_html_tags(content)) item.body_html = std::move(content);
+        else item.text = xml_unescape(content);
         item.title = strip_html(extract_tag(item_xml, "title"));
         item.link = strip_html(extract_tag(item_xml, "link"));
         item.source = strip_html(extract_tag(item_xml, "source"));
         item.date = strip_html(extract_any_tag(item_xml, "pubDate", "updated"));
-        item.text = strip_html(body_html);
-        item.image_url = extract_image_url(item_xml, body_html);
-        item.images = extract_image_refs(item_xml, body_html, item.text);
+        add_image_ref(item.images, first_tag_attr_value(item_xml, "media:content", "url"));
+        add_image_ref(item.images, first_tag_attr_value(item_xml, "media:thumbnail", "url"));
+        add_image_ref(item.images, first_tag_attr_value(item_xml, "enclosure", "url"));
         if (!item.title.empty()) items->push_back(std::move(item));
         pos = end + 7;
         cooperative_yield.ifDue();
@@ -1150,8 +1285,7 @@ static bool parse_bing_wallpaper_items(const std::string &json, std::vector<RssI
             item.text = trim_copy(json_string_value_utf8(obj, "description"));
             if (item.text.empty()) item.text = copyright.empty() ? item.title : copyright;
             item.link = json_string_value_utf8(obj, "copyrightlink");
-            item.image_url = full_url;
-            item.images.push_back({full_url, 0, 1280, 720});
+            item.images.push_back({std::move(full_url), 1280, 720});
             items->push_back(item);
         }
         pos = json.find('{', end + 1);
@@ -1159,7 +1293,7 @@ static bool parse_bing_wallpaper_items(const std::string &json, std::vector<RssI
     return !items->empty();
 }
 
-static void load_feeds()
+static void load_feeds(std::vector<RssFeed> &legacy_nas_feeds)
 {
     g_feeds.clear();
     const auto loaded=rss_feeds::load(RSS_CONFIG_PATH,g_feeds);
@@ -1175,9 +1309,14 @@ static void load_feeds()
         g_feeds.push_back({ui_locale::text(ui_locale::TextId::FeedFortuneChina), "https://plink.anyfeeder.com/fortunechina"});
         g_feeds.push_back({ui_locale::text(ui_locale::TextId::FeedWallstreetcn), "https://feed.wallstreetcn.com/wallstreetcn/news/global"});
     } else {
-        // Older saved lists may contain the former built-in wallpaper entry.
-        g_feeds.erase(std::remove_if(g_feeds.begin(), g_feeds.end(),
-            [](const RssFeed &feed) { return feed.url == BING_RSS_URL; }), g_feeds.end());
+        // Preserve previously configured NAS URLs in the subscription file.
+        g_feeds.erase(std::remove_if(g_feeds.begin(), g_feeds.end(), [&](const RssFeed &feed) {
+            if (rss_http::mypaper_keyed_url(feed.url)) {
+                legacy_nas_feeds.push_back(feed);
+                return true;
+            }
+            return feed.url == BING_RSS_URL;
+        }), g_feeds.end());
     }
 }
 
@@ -1221,7 +1360,7 @@ public:
         }
         g_status.clear(); // Do not retain an old connection error after changing uplinks.
         if (bing_wallpaper_mode()) _view = View::Items;
-        else load_feeds();
+        else load_feeds(_legacy_nas_feeds);
         if (!wifi_setting_is_connected())
             draw_status(bing_wallpaper_mode() ? status_title() : "RSS", network_hint(false));
         // Do not start a Wi-Fi/RNDIS handshake while the EPD high-voltage rails
@@ -1238,7 +1377,7 @@ public:
     void on_show() override
     {
         _auto_page.reset();
-        if (_pending_feed_url) return; // Open the next editor after the first pops.
+        if (_pending_feed_url || !_pending_online_url.empty()) return;
         if (!_seen_show) {
             _seen_show = true;
             return;
@@ -1249,6 +1388,9 @@ public:
                 _reader_overlay.clear_settings_dirty();
             }
             draw_article();
+        } else if (_view == View::Feeds && _online && !_news_load &&
+                   _online_feeds.empty() && load_rss_online_config().ready()) {
+            start_online_load(NewsLoadKind::Catalog);
         } else {
             redraw_list();
         }
@@ -1261,22 +1403,30 @@ public:
             edit_feed(FeedEdit::AddUrl);
             return;
         }
+        if (!_pending_online_url.empty()) {
+            auto url = std::move(_pending_online_url);
+            _pending_online_url.clear();
+            start_online_load(NewsLoadKind::AddSource, std::move(url));
+            return;
+        }
         poll_news_load();
         if (poll_article_image_loader()) return;
-        if (_view == View::Article && !_reader_overlay.visible() && !M5.Display.displayBusy()) {
-            if (_article_images_need_redraw) draw_article();
-            else start_article_image_loader();
-        }
+        if (_source_list_pending && !_news_load && !_source_menu_open && show_source_filter())
+            start_news_load(NewsLoadKind::Open);
+        if (_article_images_need_redraw && _view == View::Article &&
+            !_reader_overlay.visible() && !M5.Display.displayBusy()) draw_article();
         if (!bing_wallpaper_mode()) {
             run_article_prefetch();
             const bool allowed = _view == View::Article && !_reader_overlay.visible() &&
-                !_image_load_busy && !M5.Display.displayBusy() &&
+                !M5.Display.displayBusy() && !page_has_pending_images(g_page) &&
                 g_page + 1 < article_page_count() &&
-                (!_article_frame.buffer || _article_frame.ready);
+                (_article_frame_origin != g_page || !_article_frame.buffer || _article_frame.ready);
             if (_auto_page.due(esp_timer_get_time(), reader_auto_page_seconds(ReaderProfile::Rss), allowed)) {
                 next_article_page();
             }
         }
+        if (_view == View::Article && !_reader_overlay.visible() && !M5.Display.displayBusy())
+            start_article_image_loader();
         if ((_view != View::Article || article_header_visible() || _reader_overlay.visible()) &&
             !_confirm_wallpaper_save && _feed_menu==FeedMenu::None && !_news_load) {
             if (_view == View::Items && _news_error_until &&
@@ -1306,11 +1456,18 @@ public:
     {
         _auto_page.reset();
         if (_feed_menu!=FeedMenu::None) return feed_menu_key(key);
-        if (_view==View::Feeds && key==APP_KEY_EXTRA) { edit_feed(FeedEdit::AddName); return true; }
+        if (_source_menu_open) return source_menu_key(key);
+        if (show_source_filter() && key == APP_KEY_EXTRA) {
+            open_source_menu();
+            return true;
+        }
+        if (_view == View::Feeds && key == APP_KEY_EXTRA) { add_feed(); return true; }
         if (_view == View::Article) return article_key(key);
         if (key == APP_KEY_BACK) {
             if (_view == View::Items && !bing_wallpaper_mode()) {
                 _discard_news_load = bool(_news_load);
+                _source_list_pending = false;
+                _all_items = {};
                 _view = View::Feeds;
                 g_focus = _feed_focus;
                 g_scroll = _feed_scroll;
@@ -1331,7 +1488,12 @@ public:
             return true;
         }
         if (key == APP_KEY_DOWN) {
-            move_focus(1);
+            if (show_source_filter() && !_source_filter.id.empty() &&
+                (item_count() == 0 || g_focus == item_count() - 1) && !_news_cursor.empty()) {
+                start_news_load(NewsLoadKind::More);
+            } else {
+                move_focus(1);
+            }
             return true;
         }
         if (key == APP_KEY_OK) {
@@ -1346,6 +1508,15 @@ public:
     {
         _auto_page.reset();
         if (_feed_menu!=FeedMenu::None) return feed_menu_touch(event);
+        if (_source_menu_open) return source_menu_touch(event);
+        if (show_source_filter() && event.type == TouchEventType::Tap) {
+            const int dx = event.x - M5.Display.width() / 2;
+            const int dy = event.y - source_filter_y();
+            if (dx * dx + dy * dy <= SOURCE_FILTER_RADIUS * SOURCE_FILTER_RADIUS) {
+                open_source_menu();
+                return true;
+            }
+        }
         if (_view == View::Article && _reader_overlay.visible()) {
             handle_reader_overlay_action(_reader_overlay.on_touch(event));
             return true;
@@ -1366,11 +1537,16 @@ public:
             return true;
         }
 
-        if (_view==View::Feeds) {
-            if (event.type==TouchEventType::Tap && feed_add_rect().contains(event.x,event.y)) {
-                edit_feed(FeedEdit::AddName); return true;
+        if (_view == View::Feeds) {
+            if (event.type == TouchEventType::Tap && event.y >= M5.Display.height() - FEED_TAB_H) {
+                show_feed_tab(event.x >= M5.Display.width() / 2);
+                return true;
             }
-            if (event.type==TouchEventType::LongPress) {
+            if (event.type == TouchEventType::Tap && feed_add_rect().contains(event.x, event.y)) {
+                add_feed();
+                return true;
+            }
+            if (!_online && event.type == TouchEventType::LongPress) {
                 const int index=hit_row(event.y);
                 if(index>=0) {
                     g_focus=_editing_feed=index;
@@ -1454,7 +1630,11 @@ public:
 private:
     enum class View { Feeds, Items, Article };
     enum class FeedEdit {AddName,AddUrl,Name,Url};
-    enum class NewsLoadKind {Open, Refresh, More, Detail};
+    enum class NewsLoadKind {Open, Refresh, More, Detail, Catalog, AddSource};
+    static constexpr int FEED_TAB_H = 64;
+    static constexpr int FEED_FOOTER_H = 76 + FEED_TAB_H;
+    static constexpr int SOURCE_FILTER_RADIUS = 24;
+    static constexpr int SOURCE_FILTER_MIN_FOOTER = 2 * SOURCE_FILTER_RADIUS + 12;
 
     struct NewsLoad {
         explicit NewsLoad(NewsLoadKind type) : kind(type) {}
@@ -1462,6 +1642,10 @@ private:
         std::string url;
         std::vector<RssItem> items;
         std::string cursor;
+        RssOnlineConfig online;
+        std::vector<RssFeed> categories;
+        std::vector<RssOnlineSource> sources;
+        int status = 0;
         std::atomic_bool finished{false};
         RssImageMode image_mode = RssImageMode::NasGray4;
         bool ok = false;
@@ -1472,23 +1656,100 @@ private:
     FeedMenu _feed_menu=FeedMenu::None;
     int _feed_menu_focus=0,_editing_feed=-1;
     std::string _new_feed_name;
-    bool _pending_feed_url=false;
+    bool _pending_feed_url = false;
+    bool _online = false;
+    std::string _pending_online_url;
+    std::string _online_notification;
+    std::vector<RssFeed> _legacy_nas_feeds;
+    std::vector<RssFeed> _online_feeds;
+    std::vector<RssOnlineSource> _online_sources;
+    bool _all_items_feed = false;
+    RssOnlineSource _source_filter;
+    bool _source_list_pending = false;
+    struct {
+        std::vector<RssItem> items;
+        std::string cursor;
+        int focus = 0;
+        int scroll = 0;
+        bool brief = false;
+    } _all_items;
+    bool _source_menu_open = false;
+    int _source_menu_focus = 0;
+    int _source_menu_scroll = 0;
     app_status_bar::State _status_bar;
     const char* status_title()const {
         if (bing_wallpaper_mode()) return ui_locale::text(ui_locale::TextId::BingWallpaper);
-        if (_view==View::Feeds) return ui_locale::text(ui_locale::TextId::RssFeeds);
-        if (_view == View::Items && _news_load) return ui_locale::text(ui_locale::TextId::Fetching);
+        if (_view == View::Feeds) return ui_locale::text(ui_locale::TextId::RssNews);
+        if (_view == View::Article) return _article_source.empty() ?
+            ui_locale::text(ui_locale::TextId::RssNews) : _article_source.c_str();
+        if (_view == View::Items && news_list_loading()) return ui_locale::text(ui_locale::TextId::Fetching);
         if (_view == View::Items && _news_error_until) return ui_locale::text(ui_locale::TextId::FetchParseFailed);
+        if (_view == View::Items && !_source_filter.id.empty()) return _source_filter.name.c_str();
         if (!_current_feed_title.empty()) return _current_feed_title.c_str();
         return ui_locale::text(ui_locale::TextId::RssNews);
     }
 
     app_status_bar_layout::Rect feed_add_rect()const {
-        return {M5.Display.width()-88,M5.Display.height()-80,72,64};
+        return {M5.Display.width() - 88, list_bottom() + 6, 72, 64};
     }
-    int list_bottom()const { return M5.Display.height()-(_view==View::Feeds ? 84 : 0); }
+    bool show_source_filter() const { return _view == View::Items && _all_items_feed; }
+    bool news_list_loading() const { return _source_list_pending || (_news_load && !_discard_news_load); }
+
+    int list_bottom() const {
+        const int height = M5.Display.height();
+        if (_view == View::Feeds) return height - FEED_FOOTER_H;
+        if (!show_source_filter()) return height;
+        // Use the existing space below the last full row when it fits the button.
+        const int row = row_height();
+        const int available = height - TOP_H - 6;
+        const int rows = std::max(1, available / row);
+        if (available - rows * row >= SOURCE_FILTER_MIN_FOOTER) return TOP_H + rows * row + 6;
+        return height - SOURCE_FILTER_MIN_FOOTER;
+    }
+    int source_filter_y() const { return (list_bottom() + M5.Display.height()) / 2; }
+    const std::vector<RssFeed> &visible_feeds() const { return _online ? _online_feeds : g_feeds; }
+
+    void show_feed_tab(bool online)
+    {
+        if (_online == online && (!online || _news_load || !_online_feeds.empty())) return;
+        _online = online;
+        g_focus = g_scroll = 0;
+        g_status.clear();
+        if (_online && !_news_load) start_online_load(NewsLoadKind::Catalog);
+        else redraw_list();
+    }
+
+    void add_feed()
+    {
+        using ui_locale::TextId;
+        if (!_online) {
+            edit_feed(FeedEdit::AddName);
+            return;
+        }
+        if (_news_load) return;
+        if (!load_rss_online_config().ready()) {
+            launch_rss_online_settings();
+            return;
+        }
+        TextInputOptions options;
+        options.title = ui_locale::text(TextId::FeedAddress);
+        options.initial_text = "https://";
+        options.max_bytes = rss_feeds::url_limit;
+        options.start_in_chinese = false;
+        options.unified_status_bar = true;
+        options.validate = [](const std::string &input) -> std::string {
+            return rss_feeds::valid_url(rss_feeds::trim(input)) ? "" :
+                ui_locale::text(TextId::FeedAddressInvalid);
+        };
+        launch_text_input(options, [this](const std::string &input) {
+            _pending_online_url = rss_feeds::trim(input);
+        });
+    }
+
     bool apply_feeds(std::vector<RssFeed> updated,int focus) {
-        if(!rss_feeds::save(RSS_CONFIG_PATH,updated)) {
+        auto saved = updated;
+        saved.insert(saved.end(), _legacy_nas_feeds.begin(), _legacy_nas_feeds.end());
+        if(!rss_feeds::save(RSS_CONFIG_PATH,saved)) {
             g_status=ui_locale::text(ui_locale::TextId::FeedSaveFailed); return false;
         }
         g_feeds.swap(updated);
@@ -1517,6 +1778,7 @@ private:
             if(!name) {
                 if(!rss_feeds::valid_url(value))return ui_locale::text(ui_locale::TextId::FeedAddressInvalid);
                 if (value == BING_RSS_URL) return ui_locale::text(ui_locale::TextId::BingWallpaperHomeHint);
+                if (rss_http::mypaper_keyed_url(value)) return ui_locale::text(ui_locale::TextId::RssConfigureOnline);
                 if(rss_feeds::duplicate_url(g_feeds,value,adding ? -1 : _editing_feed))
                     return ui_locale::text(ui_locale::TextId::FeedAddressDuplicate);
             }
@@ -1617,10 +1879,12 @@ private:
     const Entry _entry;
     bool _network_ok = false;
     std::string _current_feed_title;
+    std::string _article_source;
     std::string _current_feed_url;
     std::string _news_cursor;
     std::shared_ptr<NewsLoad> _news_load;
     std::unique_ptr<RssItem> _news_article;
+    std::vector<EpubContentBlock> _article_body;
     RssImageMode _news_article_mode = RssImageMode::NasGray4;
     int64_t _news_error_until = 0;
     bool _news_brief = false;
@@ -1674,6 +1938,8 @@ private:
         if (_article_frame_origin != g_page) {
             _article_frames.remember(_article_frame);
             _article_frame.reset();
+            // Wait for this page's image batch before caching its pixels.
+            if (page_has_pending_images(next)) return;
             _article_frame_origin = g_page;
             unsigned images = 0;
             std::string text;
@@ -2063,7 +2329,6 @@ private:
         auto load_url = [&](const std::string &url, const std::string &ext) {
             ArticleImage out;
             out.url = ref.url;
-            out.text_position = ref.text_position;
             out.path = cache_path_for_image_url(url, ext);
             out.ext = ext;
             if (!file_exists(out.path) && !download_url_to_file(url, out.path, cancel_requested))
@@ -2092,31 +2357,41 @@ private:
         return false;
     }
 
-    std::vector<RssImageRef> article_image_refs(const RssItem &item) const
+    void parse_article_body(const RssItem &item)
     {
-        std::vector<RssImageRef> refs = item.images;
-        if (refs.empty() && !item.image_url.empty()) {
-            refs.push_back({item.image_url, 0, 0, 0});
+        _article_body.clear();
+        if (item.body_html.empty()) return;
+        epub_parse_xhtml_blocks(item.body_html, {}, &_article_body, false, true, true,
+                               nullptr, nullptr, true);
+        for (auto &block : _article_body) {
+            if (block.type != EpubContentBlockType::Image) continue;
+            const auto href = trim_copy(block.href);
+            block.href = normalize_image_url(href);
+            if (block.href.empty() && !href.empty())
+                rss_http::redirect_target(item.link, href, block.href);
         }
-        return refs;
     }
 
     void prepare_article_image_placeholders(const RssItem &item)
     {
         g_article_images.clear();
         _pending_image_refs.clear();
-        auto refs = article_image_refs(item);
+        auto refs = item.images;
+        for (const auto &block : _article_body) {
+            if (block.type == EpubContentBlockType::Image)
+                add_image_ref(refs, block.href, block.image_width, block.image_height);
+        }
         const ReaderStyle rs = reader_style_get(ReaderProfile::Rss);
         for (auto &ref : refs) {
+            ArticleImage image;
+            image.source_url = ref.url;
             if (image_ext_from_url(ref.url) == ".gray4" && rss_http::mypaper_keyed_url(ref.url)) {
                 const int width = std::clamp(content_width(rs), 1, gray4_image::max_edge);
                 const int height = std::clamp(content_height(rs), 1, gray4_image::max_edge);
                 ref.url = rss_http::with_query_parameter(ref.url, "width", std::to_string(width));
                 ref.url = rss_http::with_query_parameter(ref.url, "height", std::to_string(height));
             }
-            ArticleImage image;
             image.url = ref.url;
-            image.text_position = ref.text_position;
             image.ext = image_ext_from_url(ref.url);
             image.path = cache_path_for_image_url(ref.url, image.ext);
             bool cached = file_exists(image.path);
@@ -2183,11 +2458,22 @@ private:
         });
     }
 
+    bool page_has_pending_images(int page) const
+    {
+        return std::any_of(_pending_image_refs.begin(), _pending_image_refs.end(),
+            [&](const RssImageRef &ref) { return page_references_image(page, ref.url); });
+    }
+
     std::vector<RssImageRef> pending_images_on_page(int page) const
     {
         std::vector<RssImageRef> refs;
-        for (const auto &ref : _pending_image_refs) {
-            if (page_references_image(page, ref.url)) refs.push_back(ref);
+        for (const auto &item : g_article_pages[page]) {
+            if (item.type != document_layout::PageItemType::Image) continue;
+            const auto ref = std::find_if(_pending_image_refs.begin(), _pending_image_refs.end(),
+                [&](const RssImageRef &pending) { return pending.url == item.resource; });
+            if (ref != _pending_image_refs.end() &&
+                std::none_of(refs.begin(), refs.end(), [&](const auto &entry) { return entry.url == ref->url; }))
+                refs.push_back(*ref);
         }
         return refs;
     }
@@ -2198,8 +2484,17 @@ private:
             esp_timer_get_time() < _image_task_retry_at) return;
 
         int page = g_page;
-        auto refs = bing_wallpaper_mode() ? _pending_image_refs : pending_images_on_page(page);
-        if (refs.empty() && !bing_wallpaper_mode()) refs = pending_images_on_page(++page);
+        std::vector<RssImageRef> refs;
+        if (bing_wallpaper_mode()) {
+            refs = _pending_image_refs;
+        } else {
+            for (; page < (int)g_article_pages.size(); ++page) {
+                refs = pending_images_on_page(page);
+                if (!refs.empty()) break;
+                if (page == g_page && _article_frame_origin == g_page &&
+                    _article_frame.buffer && !_article_frame.ready) return;
+            }
+        }
         if (refs.empty()) return;
 
         auto *job = new ArticleImageLoadJob;
@@ -2267,11 +2562,11 @@ private:
                 [&](const ArticleImage &candidate) { return candidate.url == loaded.url; });
             if (image == g_article_images.end()) continue;
             page_changed = page_changed || page_references_image(g_page, loaded.url);
+            loaded.source_url = std::move(image->source_url);
             loaded.layout_width = image->layout_width;
             loaded.layout_height = image->layout_height;
             *image = std::move(loaded);
         }
-        if (!result->images.empty()) invalidate_article_frame();
         if (page_changed || bing_wallpaper_mode()) _article_images_need_redraw = true;
         ESP_LOGI(TAG, "image batch complete generation=%lu page=%d attempted=%u loaded=%u visible=%d",
                  (unsigned long)result->generation, _image_load_page + 1, (unsigned)result->attempted.size(),
@@ -2320,7 +2615,8 @@ private:
 
     int item_count() const
     {
-        return _view == View::Feeds ? (int)g_feeds.size() : (int)g_items.size();
+        if (_view == View::Feeds) return (int)visible_feeds().size();
+        return (int)g_items.size();
     }
 
     static std::string ellipsize_utf8(const std::string &s, size_t max_chars)
@@ -2503,7 +2799,7 @@ private:
     {
         int n = item_count();
         if (n <= 0) return;
-        g_focus = std::max(0, std::min(n - 1, g_focus + delta));
+        g_focus = std::clamp(g_focus + delta, 0, n - 1);
         ensure_focus_visible();
         redraw_list();
     }
@@ -2553,36 +2849,208 @@ private:
                     system_font::draw_left(M5.Display, lines[i], PAD + 12, y + 8 + static_cast<int>(i) * 42);
                 }
             } else {
-                const auto line = system_font::ellipsize(g_feeds[idx].title, w - PAD * 2 - 24);
+                list_focus::draw(M5.Display, PAD, y, rh - 2, idx == g_focus);
+                const auto line = system_font::ellipsize(visible_feeds()[idx].title, w - PAD * 2 - 24);
                 system_font::draw_left(M5.Display, line, PAD + 12, y + 12);
             }
         }
         if (item_count() == 0) {
             M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-            const std::string message=_view==View::Feeds &&
-                (g_status.empty() || g_status==ui_locale::text(ui_locale::TextId::FeedSaved)) ?
-                ui_locale::text(ui_locale::TextId::NoFeedsHint) : g_status;
+            std::string message = g_status;
+            if (message.empty() && _view == View::Feeds && !_online)
+                message = ui_locale::text(ui_locale::TextId::NoFeedsHint);
+            if (message.empty() && show_source_filter()) {
+                using ui_locale::TextId;
+                if (news_list_loading()) message = ui_locale::text(TextId::Fetching);
+                else if (!_source_filter.id.empty()) message = ui_locale::text(TextId::RssNoSourceItems);
+            }
             system_font::draw_center(M5.Display, system_font::ellipsize(message,w-48), w / 2, 180);
         }
         if (_view==View::Feeds) {
             const auto add=feed_add_rect();
             system_font::draw_on_background(M5.Display,"+",add.x+(add.w-system_font::measure("+",48))/2,
                 system_font::centered_y("+",add.y+add.h/2,48),48,TFT_BLACK,TFT_WHITE);
-            if(!g_status.empty() && (!g_feeds.empty() || g_status==ui_locale::text(ui_locale::TextId::FeedSaved)))
-                system_font::draw_left(M5.Display,system_font::ellipsize(g_status,M5.Display.width()-132),
-                    PAD+12,M5.Display.height()-64);
+            if (!g_status.empty() && item_count())
+                system_font::draw_left(M5.Display, system_font::ellipsize(g_status, w - 132),
+                    PAD + 12, list_bottom() + 20);
+            const int tabs_top = M5.Display.height() - FEED_TAB_H;
+            const int half = w / 2;
+            const int px = std::min(36, system_font::pixel_size());
+            M5.Display.drawFastHLine(0, tabs_top, w, TFT_BLACK);
+            for (int tab = 0; tab < 2; ++tab) {
+                const std::string title = ui_locale::text(tab == 0 ? ui_locale::TextId::RssLocal :
+                                                                  ui_locale::TextId::RssOnline);
+                const int center = tab * half + half / 2;
+                const int label_width = system_font::measure(title, px);
+                system_font::draw_left_sized(M5.Display, title, center - label_width / 2,
+                    system_font::centered_y(title, tabs_top + 29, px), px);
+                if (_online == (tab == 1))
+                    M5.Display.fillRect(center - 32, tabs_top + 52, 64, 4, TFT_BLACK);
+            }
             draw_feed_menu();
+        } else if (show_source_filter()) {
+            draw_source_filter();
+            if (_source_menu_open) draw_source_menu();
         }
         M5.Display.display();
         M5.Display.endWrite();
     }
 
+    int source_menu_font() const { return std::min(38, system_font::pixel_size()); }
+    int source_menu_row_height() const { return std::max(58, system_font::line_height(source_menu_font()) + 16); }
+
+    int source_menu_visible() const
+    {
+        const int rows = (list_bottom() - TOP_H - 32) / source_menu_row_height() - 1;
+        return std::clamp(rows, 1, 8);
+    }
+
+    app_status_bar_layout::Rect source_menu_rect() const
+    {
+        const int inset = std::min(64, (int)M5.Display.width() / 8);
+        const int rows = 1 + std::min((int)_online_sources.size(), source_menu_visible());
+        const int height = rows * source_menu_row_height();
+        const int top = TOP_H + std::max(8, (list_bottom() - TOP_H - height) / 2);
+        return {inset, top, M5.Display.width() - 2 * inset, height};
+    }
+
+    void draw_source_filter()
+    {
+        const int x = M5.Display.width() / 2;
+        const int y = source_filter_y();
+        const bool active = !_source_filter.id.empty();
+        if (active) M5.Display.fillCircle(x, y, SOURCE_FILTER_RADIUS, TFT_BLACK);
+        else M5.Display.drawCircle(x, y, SOURCE_FILTER_RADIUS, TFT_BLACK);
+        const uint16_t color = active ? TFT_WHITE : TFT_BLACK;
+        M5.Display.fillRect(x - 12, y - 7, 24, 2, color);
+        M5.Display.fillRect(x - 8, y - 1, 16, 2, color);
+        M5.Display.fillRect(x - 4, y + 5, 8, 2, color);
+    }
+
+    void draw_source_menu()
+    {
+        const auto box = source_menu_rect();
+        const int row_h = source_menu_row_height();
+        const int px = source_menu_font();
+        const int visible = std::min((int)_online_sources.size(), source_menu_visible());
+        M5.Display.fillRect(box.x, box.y, box.w, box.h, TFT_WHITE);
+        M5.Display.drawRect(box.x, box.y, box.w, box.h, TFT_BLACK);
+        for (int row = 0; row <= visible; ++row) {
+            const int option = row ? row + _source_menu_scroll : 0;
+            const std::string name = option ? _online_sources[option - 1].name :
+                ui_locale::text(ui_locale::TextId::RssAllSources);
+            const int y = box.y + row * row_h;
+            const int left = box.x + 12;
+            if (row < visible) M5.Display.drawFastHLine(left, y + row_h - 1, box.w - 24, TFT_BLACK);
+            list_focus::draw(M5.Display, left, y, row_h, option == _source_menu_focus);
+            const auto label = app_status_bar::fit(name, box.w - 69, px);
+            system_font::draw_left_sized(M5.Display, label, left + list_focus::text_inset(),
+                system_font::centered_y(label, y + row_h / 2, px), px);
+            if (option ? _source_filter.id == _online_sources[option - 1].id : _source_filter.id.empty())
+                M5.Display.fillCircle(box.x + box.w - 24, y + row_h / 2, 5, TFT_BLACK);
+        }
+    }
+
+    void open_source_menu()
+    {
+        if (_news_load && _news_load->kind == NewsLoadKind::Detail) return;
+        const auto selected = std::find_if(_online_sources.begin(), _online_sources.end(),
+            [&](const auto &source) { return source.id == _source_filter.id; });
+        _source_menu_focus = selected == _online_sources.end() ? 0 :
+                             1 + (int)(selected - _online_sources.begin());
+        _source_menu_scroll = std::max(0, _source_menu_focus - source_menu_visible());
+        _source_menu_open = true;
+        redraw_list();
+    }
+
+    void choose_source(int option)
+    {
+        _source_menu_open = false;
+        RssOnlineSource source = option ? _online_sources[option - 1] : RssOnlineSource{};
+        if (source.id == _source_filter.id) {
+            redraw_list();
+            return;
+        }
+
+        if (_source_filter.id.empty()) {
+            _all_items = {std::move(g_items), std::move(_news_cursor), g_focus, g_scroll, _news_brief};
+        }
+        _source_filter = std::move(source);
+        if (_source_filter.id.empty()) {
+            g_items = std::move(_all_items.items);
+            _news_cursor = std::move(_all_items.cursor);
+            g_focus = _all_items.focus;
+            g_scroll = _all_items.scroll;
+            _news_brief = _all_items.brief;
+            _all_items = {};
+            clamp_scroll();
+        } else {
+            g_items.clear();
+            _news_cursor.clear();
+            g_focus = g_scroll = 0;
+            _news_brief = false;
+        }
+
+        // Finish any old request without applying its result to this list.
+        _discard_news_load = bool(_news_load);
+        _source_list_pending = !_news_brief;
+        _news_article.reset();
+        _news_error_until = 0;
+        g_status.clear();
+        if (_source_list_pending && !_news_load) start_news_load(NewsLoadKind::Open);
+        else redraw_list();
+    }
+
+    bool source_menu_key(int key)
+    {
+        if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) {
+            _source_menu_open = false;
+            redraw_list();
+        } else if (key == APP_KEY_OK) {
+            choose_source(_source_menu_focus);
+        } else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            _source_menu_focus = std::clamp(_source_menu_focus + (key == APP_KEY_DOWN ? 1 : -1),
+                                            0, (int)_online_sources.size());
+            if (_source_menu_focus > 0) {
+                const int end = _source_menu_scroll + source_menu_visible();
+                if (_source_menu_focus <= _source_menu_scroll) _source_menu_scroll = _source_menu_focus - 1;
+                else if (_source_menu_focus > end) _source_menu_scroll += _source_menu_focus - end;
+            }
+            redraw_list();
+        }
+        return true;
+    }
+
+    bool source_menu_touch(const TouchEvent &event)
+    {
+        if (event.type == TouchEventType::Back) return source_menu_key(APP_KEY_BACK);
+        const auto box = source_menu_rect();
+        if (event.type == TouchEventType::Tap) {
+            if (!box.contains(event.x, event.y)) return source_menu_key(APP_KEY_BACK);
+            const int row = (event.y - box.y) / source_menu_row_height();
+            choose_source(row ? row + _source_menu_scroll : 0);
+        } else if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
+            const int visible = source_menu_visible();
+            _source_menu_scroll = std::clamp(_source_menu_scroll +
+                (event.type == TouchEventType::SwipeUp ? visible : -visible),
+                0, std::max(0, (int)_online_sources.size() - visible));
+            _source_menu_focus = 0;
+            redraw_list();
+        }
+        return true;
+    }
+
     void open_feed()
     {
         if (_news_load || _image_load_busy) return;
-        if (g_focus < 0 || g_focus >= (int)g_feeds.size()) return;
+        if (g_focus < 0 || g_focus >= (int)visible_feeds().size()) return;
         _feed_focus = g_focus;
         _feed_scroll = g_scroll;
+        _network_ok = wifi_setting_is_connected();
+        if (!_network_ok) {
+            M5.Display.waitDisplay();
+            _network_ok = connect_network();
+        }
         if (!_network_ok) {
             draw_status(ui_locale::text(ui_locale::TextId::RssWifi),
                         network_hint(true));
@@ -2590,9 +3058,13 @@ private:
             redraw_list();
             return;
         }
-        const auto &feed = g_feeds[g_focus];
+        const auto &feed = visible_feeds()[g_focus];
         _current_feed_title = feed.title;
         _current_feed_url = feed.url;
+        _all_items_feed = _online && g_focus == 0;
+        _source_filter = {};
+        _all_items = {};
+        _source_menu_open = false;
         _news_cursor.clear();
         _news_article.reset();
         _news_brief = false;
@@ -2626,7 +3098,17 @@ private:
         auto job = std::move(*handle);
         delete handle;
         std::string xml;
-        if (fetch_url(job->url, &xml)) {
+        if (job->kind == NewsLoadKind::Catalog) {
+            job->status = rss_online_request(job->online, "/v1/catalog", xml);
+            job->ok = job->status == 200 &&
+                rss_catalog_feeds(job->online, xml, &job->categories, &job->sources);
+        } else if (job->kind == NewsLoadKind::AddSource) {
+            job->status = rss_online_request(job->online, "/v1/sources", xml, &job->url);
+            std::string_view result;
+            job->ok = (job->status == 200 || job->status == 201) &&
+                weread::json::member(xml, "ok", &result) && result == "true";
+            if (job->ok) remember_online_source(job->sources, xml);
+        } else if (fetch_url(job->url, &xml)) {
             const bool managed = rss_http::mypaper_keyed_url(job->url);
             job->brief = managed && extract_tag(xml, "mypaper:brief") == "1";
             const bool has_items = parse_rss_items(xml, &job->items);
@@ -2654,10 +3136,16 @@ private:
     void start_news_load(NewsLoadKind kind)
     {
         if (_news_load || _current_feed_url.empty()) return;
+        _source_list_pending = false;
         auto job = std::make_shared<NewsLoad>(kind);
         job->url = _current_feed_url;
+        if (_all_items_feed && !_source_filter.id.empty()) {
+            // The catalog supplies the key and the ID for this same NAS.
+            job->url = _current_feed_url.substr(0, _current_feed_url.rfind('/') + 1) +
+                "source-" + _source_filter.id + ".xml";
+        }
         if (rss_http::mypaper_keyed_url(job->url)) {
-            job->image_mode = rss_image_mode();
+            job->image_mode = load_rss_online_config().image_mode;
             job->url = rss_http::with_query_parameter(job->url, "images",
                 job->image_mode == RssImageMode::Source ? "source" : "nas");
             job->url = rss_http::with_query_parameter(job->url, "format",
@@ -2674,10 +3162,37 @@ private:
         _discard_news_load = false;
         _news_error_until = 0;
         g_status.clear();
-        if (kind == NewsLoadKind::Open)
+        if (kind == NewsLoadKind::Open && _all_items_feed)
+            redraw_list();
+        else if (kind == NewsLoadKind::Open)
             draw_status(_current_feed_title.c_str(), ui_locale::text(ui_locale::TextId::Fetching));
         else
             draw_news_header();
+        launch_news_job(job);
+    }
+
+    void start_online_load(NewsLoadKind kind, std::string url = {})
+    {
+        using ui_locale::TextId;
+        auto config = load_rss_online_config();
+        if (_news_load) return;
+        if (!config.ready()) {
+            _online_feeds.clear();
+            g_status = ui_locale::text(TextId::RssConfigureOnline);
+            redraw_list();
+            return;
+        }
+        auto job = std::make_shared<NewsLoad>(kind);
+        job->url = std::move(url);
+        job->online = std::move(config);
+        g_status = ui_locale::text(TextId::Fetching);
+        _news_load = job;
+        redraw_list();
+        launch_news_job(job);
+    }
+
+    static void launch_news_job(const std::shared_ptr<NewsLoad> &job)
+    {
         // Avoid starting cellular/TLS traffic while the screen's power rails ramp up.
         M5.Display.waitDisplay();
         auto *handle = new (std::nothrow) std::shared_ptr<NewsLoad>(job);
@@ -2696,6 +3211,33 @@ private:
     {
         if (!_news_load || !_news_load->finished.load(std::memory_order_acquire)) return;
         auto loaded = std::move(_news_load);
+        if (loaded->kind == NewsLoadKind::Catalog || loaded->kind == NewsLoadKind::AddSource) {
+            using ui_locale::TextId;
+            const bool catalog = loaded->kind == NewsLoadKind::Catalog;
+            if (catalog && loaded->ok) {
+                _online_feeds = std::move(loaded->categories);
+                _online_sources = std::move(loaded->sources);
+            } else if (loaded->ok && !loaded->sources.empty()) {
+                auto &source = loaded->sources.front();
+                if (std::none_of(_online_sources.begin(), _online_sources.end(),
+                        [&](const auto &entry) { return entry.id == source.id; }))
+                    _online_sources.push_back(std::move(source));
+            }
+            TextId message = TextId::FetchParseFailed;
+            if (loaded->ok) message = TextId::FeedSaved;
+            else if (loaded->status == 401) message = TextId::RssOnlineUnauthorized;
+            else if (!catalog && loaded->status == 422) message = TextId::RssOnlineSourceRejected;
+            else if (!catalog && loaded->status == 503) message = TextId::RssOnlineSourceBusy;
+            if (_view != View::Feeds || !_online) {
+                if (!catalog) _online_notification = ui_locale::text(message);
+                return;
+            }
+            g_status = catalog && loaded->ok ? std::move(_online_notification) : ui_locale::text(message);
+            _online_notification.clear();
+            clamp_scroll();
+            redraw_list();
+            return;
+        }
         if (_discard_news_load || _view != View::Items) return;
         bool redraw = loaded->kind == NewsLoadKind::Open;
         if (loaded->kind == NewsLoadKind::Detail) {
@@ -2711,14 +3253,15 @@ private:
             loaded->ok = loaded->ok && loaded->brief;
             if (loaded->ok) {
                 _news_cursor = loaded->cursor == _news_cursor ? std::string{} : std::move(loaded->cursor);
-                const size_t previous_count = g_items.size();
+                const int previous_count = item_count();
                 for (auto &item : loaded->items) {
                     if (std::none_of(g_items.begin(), g_items.end(), [&](const RssItem &current) {
                             return same_news_item(current, item);
                         })) g_items.push_back(std::move(item));
                 }
-                if (g_items.size() > previous_count) {
+                if (item_count() > previous_count) {
                     g_scroll += visible_rows();
+                    if (!_source_filter.id.empty()) g_focus = previous_count;
                     clamp_scroll();
                     redraw = true;
                 }
@@ -2745,7 +3288,7 @@ private:
         if (!loaded->ok) {
             g_status = ui_locale::text(ui_locale::TextId::FetchParseFailed);
             _news_error_until = esp_timer_get_time() + 2500000;
-            redraw = redraw || g_items.empty();
+            redraw = redraw || item_count() == 0;
         }
         if (redraw) redraw_list();
         else draw_news_header();
@@ -2789,9 +3332,9 @@ private:
 
     void open_item()
     {
-        if (g_focus < 0 || g_focus >= (int)g_items.size()) return;
+        if (item_count() == 0 || g_focus < 0 || g_focus >= (int)g_items.size()) return;
         if (_news_brief && (!_news_article || _news_article->guid != g_items[g_focus].guid ||
-                            _news_article_mode != rss_image_mode())) {
+                            _news_article_mode != load_rss_online_config().image_mode)) {
             start_news_load(NewsLoadKind::Detail);
             return;
         }
@@ -2802,8 +3345,13 @@ private:
     {
         if (_image_load_busy) _cancel_image_load = true;
         ++_article_generation;
+        const auto &article = selected_article();
+        const auto &listing_source = g_items[g_focus].source;
+        _article_source = article.source.empty() && !listing_source.empty() ?
+            listing_source : news_source(article);
+        parse_article_body(article);
         if (bing_wallpaper_mode() || reader_style_get(ReaderProfile::Rss).show_images) {
-            prepare_article_image_placeholders(selected_article());
+            prepare_article_image_placeholders(article);
         } else {
             clear_article_images();
             _pending_image_refs.clear();
@@ -2861,10 +3409,6 @@ private:
                     block.type = document_layout::BlockType::Paragraph;
                     block.text = std::move(paragraph);
                     block.content_position = content_position + start;
-                    // strip_html() emits a blank separator between adjacent
-                    // HTML <p> elements.  It marks a paragraph boundary, not
-                    // an extra visual line; spacing is controlled exclusively
-                    // by ReaderStyle::paragraph_spacing below.
                     block.blank_before = 0;
                     block.blank_after = 0;
                     block.heading = heading;
@@ -2884,40 +3428,53 @@ private:
 
         append_paragraphs(item.title, true, 0, false);
         if (!item.date.empty()) append_paragraphs(beijing_date(item.date), false, 1, false);
-        std::string article_text = normalize_article_text(item.text.empty() ? item.link : item.text);
-        std::vector<const ArticleImage *> positioned_images;
-        positioned_images.reserve(g_article_images.size());
-        for (const auto &image : g_article_images) positioned_images.push_back(&image);
-        std::stable_sort(positioned_images.begin(), positioned_images.end(),
-            [](const ArticleImage *a, const ArticleImage *b) {
-                return a->text_position < b->text_position;
-            });
-
-        size_t body_cursor = 0;
-        const uint64_t body_position = content_position;
-        for (const auto *image : positioned_images) {
-            size_t image_position = std::max(body_cursor, std::min(image->text_position, article_text.size()));
-            if (image_position > body_cursor) {
-                content_position = body_position + body_cursor;
-                append_paragraphs(article_text.substr(body_cursor, image_position - body_cursor), false, 0, true);
-            }
-            document_layout::Block image_block;
-            image_block.type = document_layout::BlockType::Image;
-            // The URL is stable before and after an asynchronous download;
-            // using it keeps placeholder pagination and completed images tied
-            // to the same content block.
-            image_block.resource = image->url;
-            image_block.content_position = body_position + image_position;
-            // No fixed image-height cap: the shared paginator fits the image
-            // to the current content area, respecting header/footer/margins
-            // and preserving its aspect ratio.
-            image_block.blank_after = 0;
-            blocks.push_back(std::move(image_block));
-            body_cursor = image_position;
+        auto append_image = [&](const ArticleImage &image) {
+            document_layout::Block block;
+            block.type = document_layout::BlockType::Image;
+            block.resource = image.url;
+            block.content_position = content_position++;
+            block.blank_after = 0;
+            blocks.push_back(std::move(block));
+        };
+        // Keep enclosure-only images at the beginning; inline images keep their
+        // exact position between the parsed text blocks.
+        for (const auto &image : g_article_images) {
+            if (std::none_of(_article_body.begin(), _article_body.end(), [&](const auto &body) {
+                    return body.type == EpubContentBlockType::Image && body.href == image.source_url;
+                })) append_image(image);
         }
-        if (body_cursor < article_text.size()) {
-            content_position = body_position + body_cursor;
-            append_paragraphs(article_text.substr(body_cursor), false, 1, true);
+        bool has_body_text = false;
+        for (const auto &body : _article_body) {
+            if (body.type == EpubContentBlockType::Image) {
+                const auto image = std::find_if(g_article_images.begin(), g_article_images.end(),
+                    [&](const auto &entry) { return entry.source_url == body.href; });
+                if (image != g_article_images.end()) append_image(*image);
+            } else if (body.type == EpubContentBlockType::Text) {
+                document_layout::Block block;
+                block.text = body.text;
+                block.styles = body.styles;
+                block.content_position = content_position;
+                block.blank_before = body.blank_before;
+                block.blank_after = body.blank_after;
+                block.heading = body.heading;
+                block.heading_level = body.heading_level;
+                block.alignment = body.heading && body.alignment == ParagraphAlignment::Automatic
+                    ? ParagraphAlignment::Start : body.alignment;
+                block.allow_first_line_indent = !body.heading;
+                block.paragraph_spacing_after = !body.heading;
+                content_position += body.text.size() + 1;
+                blocks.push_back(std::move(block));
+                has_body_text = true;
+            } else if (body.type == EpubContentBlockType::HorizontalRule) {
+                document_layout::Block block;
+                block.type = document_layout::BlockType::HorizontalRule;
+                block.content_position = content_position++;
+                blocks.push_back(std::move(block));
+            }
+        }
+        if (!has_body_text) {
+            const auto &body = item.text.empty() ? item.link : item.text;
+            append_paragraphs(normalize_article_text(body), false, 1, true);
         }
 
         int line_height = reader_text_renderer().lineHeight();
@@ -2931,6 +3488,10 @@ private:
         options.paragraph_spacing_percent = rs.paragraph_spacing * 10;
         options.layout_paragraph = [](void *context, const std::string &text, int width, int indent) {
             return static_cast<TextRenderer *>(context)->layoutUtf8Paragraph(text, width, indent);
+        };
+        options.layout_styled_paragraph = [](void *context, const std::string &text,
+            const std::vector<inline_style::Span> &styles, int width, int indent) {
+            return static_cast<TextRenderer *>(context)->layoutUtf8ParagraphStyled(text, styles, width, indent);
         };
         options.text_context = &reader_text_renderer();
         options.resolve_image = [](void *, const std::string &resource,
@@ -2979,7 +3540,9 @@ private:
         const int line_h = std::max(1, system_font::line_height());
         constexpr int caption_gap = 24;
         const int max_caption_lines = std::max(0, (content_h / 2 - caption_gap) / line_h);
-        const auto caption = wrap_text_lines(g_items[g_focus].text, screen_w - 4 * PAD, max_caption_lines);
+        const auto &item = g_items[g_focus];
+        const auto caption = wrap_text_lines(item.body_html.empty() ? item.text : strip_html(item.body_html),
+                                             screen_w - 4 * PAD, max_caption_lines);
         const int caption_h = caption.empty() ? 0 : caption_gap + static_cast<int>(caption.size()) * line_h;
         const int image_h = content_h - caption_h;
         // Fit the full image and center it together with the caption.
@@ -3240,10 +3803,10 @@ private:
         if (lh <= 0) lh = 48;
         int y = cursor ? *cursor : article_header_height() + rs.margin_top;
         const int content_width = std::max(100, (int)gfx.width() - rs.margin_left - rs.margin_right);
-        auto draw_underline = [&](int ux, int uy, int uw) {
+        auto draw_underline = [&](int ux, int uy, int uw, int line_height) {
             ReaderStyle style = reader_style_get(ReaderProfile::Rss);
             if (style.underline_type <= 0 || uw <= 0) return;
-            int underline_y = uy + std::max(1, lh - 5);
+            int underline_y = uy + std::max(1, line_height - 5);
             if (style.underline_type == 1) {
                 gfx.drawFastHLine(ux, underline_y, uw, TFT_BLACK);
             } else {
@@ -3281,14 +3844,14 @@ private:
                     if (!layout_item.text.empty()) {
                         const int underline_w = layout_item.justify
                                         ? layout_item.width
-                                        : reader_text_renderer().measureUtf8(layout_item.text);
+                                        : reader_text_renderer().measureUtf8Styled(layout_item.text, layout_item.styles);
                         const int text_x = rs.margin_left + layout_item.aligned_offset(underline_w);
-                        reader_text_renderer().drawUtf8Line(
-                            gfx, layout_item.text, text_x, y, TFT_BLACK,
-                            layout_item.justify ? layout_item.width : 0);
-                        draw_underline(text_x, y, underline_w);
+                        reader_text_renderer().drawStyledUtf8Line(
+                            gfx, layout_item.text, layout_item.styles, text_x, y, TFT_BLACK,
+                            layout_item.justify ? layout_item.width : 0, /* stronger_bold */ true);
+                        draw_underline(text_x, y, underline_w, layout_item.height);
                     }
-                    y += lh;
+                    y += layout_item.height > 0 ? layout_item.height : lh;
                 } else if (layout_item.type == document_layout::PageItemType::Space) {
                     y += layout_item.height > 0 ? layout_item.height : lh;
                 } else if (layout_item.type == document_layout::PageItemType::HorizontalRule) {
@@ -3336,11 +3899,8 @@ private:
     {
         _article_images_need_redraw = false;
         if (direction && _image_load_busy && _image_load_generation == _article_generation &&
-            _image_load_page != g_page && !_cancel_image_load) {
-            const bool missing = std::any_of(_pending_image_refs.begin(), _pending_image_refs.end(),
-                [&](const RssImageRef &ref) { return page_references_image(g_page, ref.url); });
-            if (missing) _cancel_image_load = true;
-        }
+            _image_load_page != g_page && !_cancel_image_load && page_has_pending_images(g_page))
+            _cancel_image_load = true;
         M5.Display.waitDisplay();
         if (bing_wallpaper_mode()) {
             draw_bing_wallpaper();
@@ -3419,6 +3979,7 @@ private:
                 return true;
             }
             if (_image_load_busy) _cancel_image_load = true;
+            _article_body.clear();
             _view = View::Items;
             redraw_list();
             return true;

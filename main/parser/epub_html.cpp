@@ -175,7 +175,8 @@ static std::string tag_name_from(const std::string &tag)
     return lower_name(tag.substr(start, pos - start));
 }
 
-static bool parse_tag_attrs(const std::string &tag, std::string *name, std::unordered_map<std::string, std::string> *attrs)
+static bool parse_tag_attrs(const std::string &tag, std::string *name,
+                            std::unordered_map<std::string, std::string> *attrs, bool web_fragment = false)
 {
     if (!name || !attrs) return false;
     attrs->clear();
@@ -216,7 +217,8 @@ static bool parse_tag_attrs(const std::string &tag, std::string *name, std::unor
             if (pos < tag.size()) pos++;
         } else {
             size_t value_start = pos;
-            while (pos < tag.size() && !std::isspace((unsigned char)tag[pos]) && tag[pos] != '/') pos++;
+            while (pos < tag.size() && !std::isspace((unsigned char)tag[pos]) &&
+                   (web_fragment || tag[pos] != '/')) pos++;
             value = tag.substr(value_start, pos - value_start);
         }
         (*attrs)[key] = decode_entities(value);
@@ -703,7 +705,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                              std::vector<EpubContentBlock> *blocks,
                              bool inline_sup_annotations, bool preserve_inline_styles,
                              bool preserve_book_styles, EpubStylesheetReader read_stylesheet,
-                             const char *fallback_stylesheet)
+                             const char *fallback_stylesheet, bool web_fragment)
 {
     if (!blocks) return false;
     blocks->clear();
@@ -726,9 +728,11 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
             }
         }
     };
-    const auto footnote_definitions = collect_footnote_definitions(xhtml, item_href);
+    const auto footnote_definitions = web_fragment ? std::unordered_map<std::string, std::string>{}
+        : collect_footnote_definitions(xhtml, item_href);
     cooperative.ifDue();
-    const auto footnote_targets = collect_footnote_reference_targets(xhtml, item_href);
+    const auto footnote_targets = web_fragment ? std::unordered_set<std::string>{}
+        : collect_footnote_reference_targets(xhtml, item_href);
     cooperative.ifDue();
     std::vector<EpubFootnoteRef> pending_footnotes;
     int64_t source_delta = 0;
@@ -750,8 +754,8 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                 [](const book_styles::Element &element) { return element.block; });
             if (paragraph != elements.rend()) pending_alignment = paragraph->alignment;
         }
-        const uint8_t flags = (bold_depth ? inline_style::Bold : 0) |
-                              (italic_depth ? inline_style::Italic : 0);
+        const uint8_t flags = web_fragment && !elements.empty() ? elements.back().flags :
+            ((bold_depth ? inline_style::Bold : 0) | (italic_depth ? inline_style::Italic : 0));
         const uint16_t scale = elements.empty() ? 100 : book_styles::ratio(elements.back().size, body_size);
         const uint16_t font_scale = scale == 100 && !explicit_scale ? 0 : scale;
         if ((flags || font_scale) && current.size() > start) {
@@ -802,9 +806,12 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
         std::string name = tag_name_from(tag);
         std::string parsed_name;
         std::unordered_map<std::string, std::string> attrs;
-        const bool parsed_attrs = !closing && parse_tag_attrs(tag, &parsed_name, &attrs);
+        const bool parsed_attrs = !closing && parse_tag_attrs(tag, &parsed_name, &attrs, web_fragment);
+        const bool block_tag = is_block_tag(name) || (web_fragment &&
+            (name == "pre" || name == "ul" || name == "ol" || name == "figure" || name == "figcaption"));
 
-        if (name == "script" || name == "style" || name == "head" || name == "svg") {
+        if (name == "script" || name == "style" || name == "head" || name == "svg" ||
+            (web_fragment && (name == "iframe" || name == "noscript" || name == "form"))) {
             if (!closing && !self_closing) skip_depth++;
             else if (closing && skip_depth > 0) skip_depth--;
             pos = tag_end + 1;
@@ -830,7 +837,24 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                                                               attr_value(attrs, "style"));
                 element.size = book_styles::element_size(element, style.font_size,
                     attr_value(attrs, "size"), parent, root_size);
-                element.block = is_block_tag(name) || name == "html";
+                element.block = block_tag || name == "html";
+                if (web_fragment && preserve_inline_styles) {
+                    const uint8_t inherited = elements.empty() ? 0 : elements.back().flags;
+                    const auto &weight = style.weight.value;
+                    const auto &slant = style.slant.value;
+                    const bool bold = weight.empty()
+                        ? (name == "b" || name == "strong" || is_heading_tag(name) ||
+                           inline_style::has(inherited, inline_style::Bold))
+                        : (weight == "inherit" || weight == "unset")
+                            ? inline_style::has(inherited, inline_style::Bold)
+                            : weight == "bold" || weight == "bolder" || std::atoi(weight.c_str()) >= 600;
+                    const bool italic = slant.empty()
+                        ? (name == "i" || name == "em" || inline_style::has(inherited, inline_style::Italic))
+                        : (slant == "inherit" || slant == "unset")
+                            ? inline_style::has(inherited, inline_style::Italic)
+                            : slant == "italic" || slant == "oblique";
+                    element.flags = (bold ? inline_style::Bold : 0) | (italic ? inline_style::Italic : 0);
+                }
                 const auto parent_align = elements.empty() ? ParagraphAlignment::Automatic
                                                            : elements.back().alignment;
                 const auto align = style.alignment.value.empty()
@@ -853,7 +877,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                 elements.push_back(std::move(element));
             }
         }
-        if (preserve_inline_styles && !self_closing) {
+        if (!web_fragment && preserve_inline_styles && !self_closing) {
             if (name == "strong" || name == "b") bold_depth = std::max(0, bold_depth + (closing ? -1 : 1));
             if (name == "em" || name == "i") italic_depth = std::max(0, italic_depth + (closing ? -1 : 1));
         }
@@ -861,7 +885,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
         // Ruby text is an annotation of the base glyph, not another sentence
         // following it. Keep the base in the normal text stream and attach the
         // reading to its exact UTF-8 byte range for the existing note popup.
-        if (name == "ruby" && !closing) {
+        if (!web_fragment && name == "ruby" && !closing) {
             const size_t rt_open = xhtml.find("<rt", tag_end + 1);
             const size_t ruby_close = xhtml.find("</ruby", tag_end + 1);
             if (rt_open != std::string::npos && ruby_close != std::string::npos && rt_open < ruby_close) {
@@ -921,7 +945,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
             }
         }
 
-        if (name == "a") {
+        if (!web_fragment && name == "a") {
             if (!closing && parsed_attrs) {
                 const std::string href = attr_value(attrs, "href");
                 const std::string target = normalized_link_target(item_href, href);
@@ -955,7 +979,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
             }
         }
 
-        if (name == "span") {
+        if (!web_fragment && name == "span") {
             if (!closing && parsed_attrs && is_weread_annotation(attrs)) {
                 active_annotation.active = true;
                 active_annotation.byte_start = current.size();
@@ -983,6 +1007,11 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
             if (name == "img") {
                 if (parsed_attrs) {
                     std::string src = attr_value(attrs, "src");
+                    if (web_fragment) {
+                        std::string lazy = attr_value(attrs, "data-original");
+                        if (lazy.empty()) lazy = attr_value(attrs, "data-src");
+                        if (!lazy.empty()) src = std::move(lazy);
+                    }
                     if (src.empty()) src = attr_value(attrs, "href");
                     const std::string class_name = attr_value(attrs, "class");
                     const std::string note_content = image_footnote_content(attrs);
@@ -990,7 +1019,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                     const bool linked_marker = active_link.active &&
                         (active_link.semantic || footnote_targets.count(active_link.target) ||
                          lower_name(src.substr(src.find_last_of("/\\") + 1)) == "note.png");
-                    if (footnote_image || linked_marker) {
+                    if (!web_fragment && (footnote_image || linked_marker)) {
                         const size_t marker_start = current.size();
                         append_text("[*]");
                         if (active_link.active) {
@@ -1009,9 +1038,13 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                     if (!src.empty()) {
                         EpubContentBlock img;
                         img.type = EpubContentBlockType::Image;
-                        img.href = normalize_join(base, src);
+                        img.href = web_fragment ? std::move(src) : normalize_join(base, src);
                         img.image_width = parse_positive_px(attr_value(attrs, "width"));
                         img.image_height = parse_positive_px(attr_value(attrs, "height"));
+                        if (web_fragment) {
+                            if (!img.image_width) img.image_width = parse_positive_px(attr_value(attrs, "w"));
+                            if (!img.image_height) img.image_height = parse_positive_px(attr_value(attrs, "h"));
+                        }
                         img.blank_before = 1;
                         img.blank_after = 1;
                         blocks->push_back(img);
@@ -1024,13 +1057,13 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                 EpubContentBlock rule;
                 rule.type = EpubContentBlockType::HorizontalRule;
                 blocks->push_back(rule);
-            } else if (is_block_tag(name)) {
+            } else if (block_tag) {
                 flush();
                 int level = heading_level_for_tag(name);
                 if (level > 0) heading_level = level;
             }
         } else {
-            if (is_block_tag(name)) {
+            if (block_tag) {
                 flush();
                 if (is_heading_tag(name)) heading_level = 0;
             }

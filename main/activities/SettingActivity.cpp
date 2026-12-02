@@ -42,6 +42,13 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <new>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
+#include <freertos/task.h>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -1710,66 +1717,161 @@ const char *rss_image_mode_label(RssImageMode mode)
     }
 }
 
-class RssImageSettingsActivity final : public StatusBarActivity {
+class RssOnlineSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override { draw(); }
+    void on_show() override {
+        if (_shown) draw();
+        _shown = true;
+    }
+    bool can_standby() const override { return !_probe || _probe->done.load(); }
 
-    bool on_touch(const TouchEvent &event) override
-    {
+    void loop() override {
+        if (_probe && _probe->done.load(std::memory_order_acquire)) {
+            const int status = _probe->status;
+            _probe.reset();
+            using ui_locale::TextId;
+            _message = status == 200 ? TextId::XhsServiceReachable :
+                       status == 401 ? TextId::RssOnlineUnauthorized : TextId::XhsConnectionFailed;
+            draw();
+        }
+        StatusBarActivity::loop();
+    }
+
+    bool on_touch(const TouchEvent &event) override {
         if (status_bar_touch(event)) return true;
         if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
         if (event.type != TouchEventType::Tap || event.y < HEADER_H ||
-            event.y >= HEADER_H + ROW_HEIGHT * MODE_COUNT) return false;
-        _focus = (event.y - HEADER_H) / ROW_HEIGHT;
+            event.y >= HEADER_H + ROW_H * ROWS) return false;
+        _focus = (event.y - HEADER_H) / ROW_H;
         return on_key(APP_KEY_OK);
     }
 
-    bool on_key(int key) override
-    {
+    bool on_key(int key) override {
         if (key == APP_KEY_BACK) {
             ActivityManager::instance().pop();
             return true;
         }
-        if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + MODE_COUNT + (key == APP_KEY_DOWN ? 1 : -1)) % MODE_COUNT;
-            draw();
-            return true;
-        }
-        if (key == APP_KEY_OK) {
-            if (set_rss_image_mode(static_cast<RssImageMode>(_focus))) ActivityManager::instance().pop();
-            else draw(true);
-            return true;
-        }
-        return false;
+        if (key == APP_KEY_OK) { choose(); return true; }
+        if (key != APP_KEY_UP && key != APP_KEY_DOWN) return false;
+        _focus = (_focus + ROWS + (key == APP_KEY_DOWN ? 1 : -1)) % ROWS;
+        draw();
+        return true;
     }
 
 private:
-    static constexpr int ROW_HEIGHT = 140;
-    static constexpr int MODE_COUNT = static_cast<int>(RssImageMode::Source) + 1;
-    int _focus = static_cast<int>(rss_image_mode());
+    static constexpr int ROW_H = 126, ROWS = 5;
+    struct Probe {
+        RssOnlineConfig config;
+        std::atomic_bool done{false};
+        int status = 0;
+        bool external_stack = true;
+    };
+    RssOnlineConfig _draft = load_rss_online_config();
+    std::shared_ptr<Probe> _probe;
+    ui_locale::TextId _message = ui_locale::TextId::Count;
+    int _focus = 0;
+    bool _shown = false;
 
-    void draw(bool failed = false)
-    {
+    static void probe_task(void *argument) {
+        std::unique_ptr<std::shared_ptr<Probe>> handle(static_cast<std::shared_ptr<Probe> *>(argument));
+        auto job = std::move(*handle);
+        handle.reset();
+        job->status = rss_test_online(job->config);
+        const bool external_stack = job->external_stack;
+        job->done.store(true, std::memory_order_release);
+        job.reset();
+        if (external_stack) vTaskDeleteWithCaps(nullptr);
+        else vTaskDelete(nullptr);
+    }
+
+    void edit(bool key) {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        TextInputOptions options;
+        options.title = text(key ? TextId::RssOnlineKey : TextId::XhsServiceAddress);
+        options.initial_text = key ? _draft.key : _draft.address;
+        options.max_bytes = key ? RSS_ONLINE_KEY_LENGTH : RSS_ONLINE_ADDRESS_LIMIT;
+        options.secret = key;
+        options.start_in_chinese = false;
+        options.text_refresh = true;
+        options.unified_status_bar = true;
+        options.validate = [key](const std::string &value) -> std::string {
+            if (value.empty() || (key ? rss_valid_online_key(value) : rss_valid_online_address(value))) return {};
+            return text(key ? TextId::RssOnlineInvalidKey : TextId::XhsInvalidAddress);
+        };
+        launch_text_input(options, [this, key](const std::string &value) {
+            if (key) _draft.key = value;
+            else _draft.address = value;
+            _message = TextId::Count;
+        });
+    }
+
+    void start_probe() {
+        using ui_locale::TextId;
+        if (!_draft.ready()) { _message = TextId::RssConfigureOnline; draw(); return; }
+        auto job = std::make_shared<Probe>();
+        job->config = _draft;
+        auto *handle = new (std::nothrow) std::shared_ptr<Probe>(job);
+        if (handle) {
+            _message = TextId::XhsTesting;
+            draw();
+            M5.Display.waitDisplay();
+            auto created = xTaskCreatePinnedToCoreWithCaps(probe_task, "rss_probe", 8192, handle, 3,
+                nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (created != pdPASS) {
+                job->external_stack = false;
+                created = xTaskCreatePinnedToCore(probe_task, "rss_probe", 8192, handle, 3, nullptr, 0);
+            }
+            if (created == pdPASS) { _probe = std::move(job); return; }
+            delete handle;
+        }
+        _message = TextId::XhsConnectionFailed;
+        draw();
+    }
+
+    void choose() {
+        using ui_locale::TextId;
+        if (_probe) return;
+        if (_focus < 2) { edit(_focus == 1); return; }
+        if (_focus == 2) {
+            _draft.image_mode = static_cast<RssImageMode>((static_cast<unsigned>(_draft.image_mode) + 1) % 3);
+            _message = TextId::Count;
+        } else if (_focus == 3) {
+            start_probe();
+            return;
+        } else {
+            _message = save_rss_online_config(_draft) ? TextId::XhsSaved : TextId::NvsSaveFailed;
+        }
+        draw();
+    }
+
+    void draw() {
         using ui_locale::TextId;
         using ui_locale::text;
         const int width = M5.Display.width();
-        const int selected = static_cast<int>(rss_image_mode());
+        const int px = system_font::pixel_size();
+        const TextId labels[] = {TextId::XhsServiceAddress, TextId::RssOnlineKey,
+            TextId::ImageLoadingMode, TextId::XhsTestConnection, TextId::XhsSave};
+        const std::string values[] = {_draft.address, _draft.key.empty() ? "" : "********",
+            rss_image_mode_label(_draft.image_mode), {}, {}};
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
-        draw_header(text(TextId::ImageLoadingMode));
-        for (int row = 0; row < MODE_COUNT; ++row) {
-            const int top = HEADER_H + row * ROW_HEIGHT;
-            M5.Display.drawFastHLine(PAD, top + ROW_HEIGHT - 1, width - 2 * PAD, TFT_BLACK);
-            list_focus::draw(M5.Display, PAD, top, ROW_HEIGHT, row == _focus);
-            system_font::draw_left(M5.Display, rss_image_mode_label(static_cast<RssImageMode>(row)),
-                                   PAD + list_focus::text_inset(), top + 42, TFT_BLACK);
-            if (row == selected)
-                system_font::draw_right(M5.Display, "*", width - PAD - 20, top + 42, TFT_BLACK);
+        draw_header(text(TextId::RssNews));
+        for (int row = 0; row < ROWS; ++row) {
+            const int top = HEADER_H + row * ROW_H;
+            M5.Display.drawFastHLine(PAD, top + ROW_H - 1, width - 2 * PAD, TFT_BLACK);
+            list_focus::draw(M5.Display, PAD, top, ROW_H, row == _focus);
+            const int left = PAD + list_focus::text_inset();
+            system_font::draw_left_sized(M5.Display, text(labels[row]), left, top + 16, px);
+            if (!values[row].empty())
+                system_font::draw_left_sized(M5.Display, app_status_bar::fit(values[row], width - left - PAD, 24),
+                                             left, top + 70, 24, TFT_DARKGRAY);
         }
-        if (failed)
-            system_font::draw_center(M5.Display, text(TextId::NvsSaveFailed),
-                                     width / 2, HEADER_H + ROW_HEIGHT * MODE_COUNT + 26, TFT_BLACK);
+        if (_message != TextId::Count)
+            system_font::draw_center(M5.Display, system_font::ellipsize(text(_message), width - 2 * PAD),
+                                     width / 2, HEADER_H + ROW_H * ROWS + 30);
         M5.Display.display();
         M5.Display.endWrite();
     }
@@ -1828,7 +1930,7 @@ private:
     {
         if (_focus == 0) ActivityManager::instance().push(new DeepSeekSettingsActivity());
         else if (_focus == 1) ActivityManager::instance().push(new MapSettingsActivity());
-        else if (_focus == 2) ActivityManager::instance().push(new RssImageSettingsActivity());
+        else if (_focus == 2) launch_rss_online_settings();
 #if CONFIG_IDF_TARGET_ESP32S31
         else launch_xhs_settings();
 #endif
@@ -1855,7 +1957,7 @@ private:
                       deepseek_model_label(deepseek.default_model)
                 : text(TextId::ApiKeyNotConfigured),
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
-            rss_image_mode_label(rss_image_mode()),
+            load_rss_online_config().ready() ? text(TextId::ApiKeyConfigured) : text(TextId::ApiKeyNotConfigured),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
 #endif
@@ -2289,4 +2391,10 @@ bool ensure_wifi_configured_or_show_guide()
     }
     ActivityManager::instance().push(new WifiSetupGuideActivity());
     return false;
+}
+
+
+void launch_rss_online_settings()
+{
+    ActivityManager::instance().push(new RssOnlineSettingsActivity());
 }

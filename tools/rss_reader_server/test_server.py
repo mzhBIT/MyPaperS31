@@ -12,7 +12,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from app import config_from, create_app, image_header_size, probe_media_sizes
-from feeds import database, initialize, public_connections, refresh_source
+from feeds import configured_sources, database, initialize, normalized_content, public_connections, refresh_source
 
 TOKEN = "a" * 64
 FEED_KEY = "b" * 64
@@ -49,6 +49,48 @@ class ServerTest(unittest.TestCase):
 
     def api(self, path):
         return self.client.get("/v1/" + path, headers=self.auth)
+
+    def test_device_source_is_committed_only_after_validation_and_refreshes(self):
+        url = "https://publisher.example.org/feed.xml"
+        endpoint = "/v1/sources"
+        self.assertEqual(self.client.post(endpoint, json={"url": url}).status_code, 401)
+        self.assertEqual(self.client.post(endpoint, headers={"Authorization": "Bearer " + FEED_KEY},
+                                          json={"url": url}).status_code, 401)
+        with patch("feeds.fetch", return_value=(200, {}, b"<html>not a feed</html>", url)):
+            failed = self.client.post(endpoint, headers=self.auth, json={"url": url})
+        self.assertEqual(failed.status_code, 422)
+        with database(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM user_sources").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0], 2)
+        self.assertEqual(len(configured_sources(self.path, self.config)), 4)
+
+        feed = RSS.replace(b"2026 02:00", b"2026 09:00")
+        with patch("feeds.fetch", return_value=(200, {"ETag": "initial"}, feed, url)) as fetch:
+            added = self.client.post(endpoint, headers=self.auth, json={"url": url})
+            duplicate = self.client.post(endpoint, headers=self.auth, json={"url": url})
+            self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(added.status_code, 201)
+        source_id = added.json["id"]
+        self.assertEqual(duplicate.json["id"], source_id)
+        self.assertTrue(duplicate.json["existing"])
+
+        app, _ = create_app(Path(self.tmp.name), self.config, TOKEN, FEED_KEY, ORIGIN)
+        self.client = app.test_client()
+        catalog = self.api("catalog").json
+        self.assertEqual(catalog["feed_path"], f"/rss/{FEED_KEY}/")
+        self.assertIn(source_id, {source["id"] for source in catalog["sources"]})
+        self.assertEqual(self.api("items?source=" + source_id).json["items"][0]["title"], "One")
+        for group in ("all", "category-history", "source-" + source_id):
+            xml = ET.fromstring(self.client.get(f"/rss/{FEED_KEY}/{group}.xml?brief=1").data)
+            first = xml.find("./channel/item")
+            self.assertEqual(first.findtext("source"), "Test")
+            self.assertEqual(first.findtext("pubDate"), "Tue, 01 Dec 2026 09:00:00 GMT")
+
+        source = configured_sources(self.path, self.config)[source_id]
+        fresh = feed.replace(b"<title>One</title>", b"<title>Updated</title>")
+        with patch("feeds.fetch", return_value=(200, {"ETag": "fresh"}, fresh, url)):
+            refresh_source(self.path, source, self.config["categories"])
+        self.assertEqual(self.api("items?source=" + source_id).json["items"][0]["title"], "Updated")
 
     def test_sort_filter_cursor_and_detail(self):
         self.assertEqual(self.client.get("/v1/items").status_code, 401)
@@ -296,16 +338,59 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(second.findtext("./channel/item/title"), "Two")
         self.assertIsNone(second.findtext("./channel/mp:nextCursor", namespaces=namespace))
         detail = ET.fromstring(self.client.get(path + "?article=" + first_id).data)
-        self.assertIn("Hello world", detail.findtext("./channel/item/description"))
+        self.assertIn("Hello <strong>world</strong>", detail.findtext("./channel/item/description"))
         self.assertEqual(detail.find("./channel/item/source").get("url"), self.config["sources"][0]["url"])
         self.assertEqual(self.client.get(path + "?cursor=invalid").status_code, 400)
         self.assertEqual(self.client.get(
             f"/rss/{FEED_KEY}/source-sspai.xml?article=" + first_id).status_code, 404)
 
+    def test_formatting_and_images_survive_rss_detail(self):
+        content, body, images = normalized_content(
+            """<h2>Heading</h2><p align="right" onmouseover="bad()">A <strong>bold <em>italic</em></strong>.
+            <img src="/photo.jpg?v=1&amp;n=2" width="640" height="320">
+            <span style="font-size:125%;font-weight:600;font-style:italic;color:red;
+                         background:url(https://example.org/pixel)">Larger text</span></p>
+            <script>bad()</script><p>1 &lt; 2</p>""", ARTICLE_URL)
+        self.assertIn("<h2>Heading</h2>", content)
+        self.assertIn('<p style="text-align:right">', content)
+        self.assertIn("<strong>bold <em>italic</em></strong>", content)
+        self.assertIn('style="font-size:125%;font-weight:600;font-style:italic"', content)
+        self.assertIn("1 &lt; 2", content)
+        for unsafe in ("bad()", "onmouseover", "background", "color:red"):
+            self.assertNotIn(unsafe, content)
+        self.assertEqual(images, ["https://www.ithome.com/photo.jpg?v=1&n=2"])
+        self.assertLess(content.index("<img"), content.index("Larger text"))
+        self.assertEqual(body, "Heading\nA bold italic. Larger text\n1 < 2")
+        item = self.api("items?source=ithome").json["items"][0]
+        xml = self.client.get(f"/rss/{FEED_KEY}/source-ithome.xml?article={item['id']}&format=gray4")
+        description = ET.fromstring(xml.data).findtext("./channel/item/description")
+        self.assertIn("<strong>world</strong>", description)
+        self.assertIn(".gray4", description)
+
+    def test_cached_extraction_restores_inline_styles_after_upgrade(self):
+        source = self.config["sources"][0]
+        with database(self.path) as conn:
+            conn.execute("UPDATE articles SET body='Hello world continued', extracted=1, "
+                         "content_style_version=0 WHERE source='ithome'")
+            conn.execute("UPDATE source_status SET etag='old' WHERE source='ithome'")
+            conn.execute("PRAGMA user_version=1")
+        initialize(self.path)
+        markup = b'<html><body><article><p style="text-align:center">Hello <em>world</em> continued</p></article></body></html>'
+        with patch("feeds.fetch", side_effect=[
+            (200, {"ETag": "new"}, RSS, source["url"]),
+            (200, {"Content-Type": "text/html"}, markup, ARTICLE_URL),
+        ]) as fetch:
+            refresh_source(self.path, source, self.config["categories"])
+        self.assertEqual(fetch.call_args_list[0].args[2], {})
+        item = self.api("items?source=ithome").json["items"][0]
+        content = self.api("items/" + item["id"]).json["body_html"]
+        self.assertIn('style="text-align:center"', content)
+        self.assertIn("<em>world</em>", content)
+
     def test_rss_size_is_bounded_and_complete(self):
         with database(self.path) as conn:
             for index in range(2, 17):
-                conn.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                conn.execute("INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
                              (f"{index:032x}", "ithome", "technology", "Large", ARTICLE_URL,
                               1, "文" * 24000, "文" * 24000, "[]", 0, 0))
         response = self.client.get(f"/rss/{FEED_KEY}/all.xml?limit=20")

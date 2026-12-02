@@ -55,6 +55,8 @@ struct Declaration {
 struct Declarations {
     Declaration font_size;
     Declaration alignment;
+    Declaration weight;
+    Declaration slant;
 };
 
 inline ParagraphAlignment alignment_value(View value)
@@ -77,7 +79,6 @@ inline Declarations declarations(View css)
         if (colon == View::npos) continue;
         std::string property(trim(entry.substr(0, colon)));
         for (char &ch : property) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (property != "font-size" && property != "text-align") continue;
         std::string value(trim(entry.substr(colon + 1)));
         for (char &ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         const auto bang = value.find('!');
@@ -86,14 +87,26 @@ inline Declarations declarations(View css)
             if (!important) continue;
             value = std::string(trim(View(value).substr(0, bang)));
         }
-        if (property == "font-size") {
-            if ((!result.font_size.important || important) && compute(value, 16, 16) > 0)
-                result.font_size = {std::move(value), important};
-        } else if ((!result.alignment.important || important) &&
-                   (alignment_value(value) != ParagraphAlignment::Automatic ||
-                    value == "inherit" || value == "unset" || value == "match-parent")) {
-            result.alignment = {std::move(value), important};
-        }
+        Declaration *declaration = nullptr;
+        if (property == "font-size" && compute(value, 16, 16) > 0)
+            declaration = &result.font_size;
+        else if (property == "text-align" &&
+                 (alignment_value(value) != ParagraphAlignment::Automatic ||
+                  value == "inherit" || value == "unset" || value == "match-parent"))
+            declaration = &result.alignment;
+        else if (property == "font-weight") {
+            char *end = nullptr;
+            const long weight = std::strtol(value.c_str(), &end, 10);
+            if ((end != value.c_str() && *end == '\0' && weight >= 1 && weight <= 1000) ||
+                value == "normal" || value == "bold" || value == "bolder" || value == "lighter" ||
+                value == "initial" || value == "inherit" || value == "unset")
+                declaration = &result.weight;
+        } else if (property == "font-style" &&
+                   (value == "normal" || value == "italic" || value == "oblique" ||
+                    value == "initial" || value == "inherit" || value == "unset"))
+            declaration = &result.slant;
+        if (declaration && (!declaration->important || important))
+            *declaration = {std::move(value), important};
     }
     return result;
 }
@@ -103,6 +116,7 @@ struct Element {
     float size = 16;
     ParagraphAlignment alignment = ParagraphAlignment::Automatic;
     bool block = false;
+    uint8_t flags = inline_style::None;
 };
 
 struct SelectorPart {
@@ -257,7 +271,8 @@ inline void add_stylesheet(std::string css, std::vector<Rule> *rules)
         if (close == rest.size()) break;
         if (rest.front() != '@') {
             const auto style = declarations(rest.substr(open + 1, close - open - 1));
-            if (!style.font_size.value.empty() || !style.alignment.value.empty()) {
+            if (!style.font_size.value.empty() || !style.alignment.value.empty() ||
+                !style.weight.value.empty() || !style.slant.value.empty()) {
                 View selectors = rest.substr(0, open);
                 while (!selectors.empty() && rules->size() < 512) {
                     const auto comma = selectors.find(',');
@@ -274,31 +289,31 @@ inline void add_stylesheet(std::string css, std::vector<Rule> *rules)
 inline Declarations element_style(const Element &element, const std::vector<Element> &parents,
                                    const std::vector<Rule> &rules, View inline_css)
 {
-    const Rule *best_font = nullptr;
-    const Rule *best_alignment = nullptr;
-    auto wins = [](const Rule &rule, const Rule *best, Declaration Declarations::*member) {
-        const auto &candidate = rule.style.*member;
-        if (candidate.value.empty()) return false;
-        if (!best) return true;
-        const auto &previous = best->style.*member;
-        return candidate.important != previous.important
-            ? candidate.important : rule.specificity >= best->specificity;
+    constexpr Declaration Declarations::*properties[] = {
+        &Declarations::font_size, &Declarations::alignment, &Declarations::weight, &Declarations::slant,
     };
+    const Rule *best[sizeof(properties) / sizeof(*properties)] = {};
     for (const auto &rule : rules) {
-        const bool font_wins = wins(rule, best_font, &Declarations::font_size);
-        const bool alignment_wins = wins(rule, best_alignment, &Declarations::alignment);
-        if ((!font_wins && !alignment_wins) || !matches(rule, parents, element)) continue;
-        if (font_wins) best_font = &rule;
-        if (alignment_wins) best_alignment = &rule;
+        unsigned wins = 0;
+        for (size_t i = 0; i < sizeof(best) / sizeof(*best); ++i) {
+            const auto &candidate = rule.style.*properties[i];
+            if (candidate.value.empty()) continue;
+            const auto *previous = best[i];
+            if (!previous || (candidate.important != (previous->style.*properties[i]).important
+                    ? candidate.important : rule.specificity >= previous->specificity))
+                wins |= 1u << i;
+        }
+        if (!wins || !matches(rule, parents, element)) continue;
+        for (size_t i = 0; i < sizeof(best) / sizeof(*best); ++i)
+            if (wins & (1u << i)) best[i] = &rule;
     }
     auto style = declarations(inline_css);
-    auto apply_rule = [](const Rule *best, Declaration Declarations::*member, Declaration &local) {
-        if (!best) return;
-        const auto &rule_value = best->style.*member;
-        if (local.value.empty() || (rule_value.important && !local.important)) local = rule_value;
-    };
-    apply_rule(best_font, &Declarations::font_size, style.font_size);
-    apply_rule(best_alignment, &Declarations::alignment, style.alignment);
+    for (size_t i = 0; i < sizeof(best) / sizeof(*best); ++i) {
+        if (!best[i]) continue;
+        auto &local = style.*properties[i];
+        const auto &value = best[i]->style.*properties[i];
+        if (local.value.empty() || (value.important && !local.important)) local = value;
+    }
     return style;
 }
 

@@ -2146,7 +2146,7 @@ struct TextRenderer::TemporaryOutlineSize {
     }
 
     bool draw(lgfx::LGFXBase &gfx, uint32_t codepoint, int pixels, int x,
-              int baseline_y, uint16_t color, uint8_t flags)
+              int baseline_y, uint16_t color, uint8_t flags, int bold_pixels)
     {
         if (!face || !FT_IS_SCALABLE(face)) return false;
         if (!size && FT_New_Size(face, &size) != 0) {
@@ -2172,7 +2172,8 @@ struct TextRenderer::TemporaryOutlineSize {
         auto &outline = face->glyph->outline;
         if (outline.n_points == 0) return true;
         if (inline_style::has(flags, inline_style::Bold)) {
-            if (FT_Outline_EmboldenXY(&outline, 64, 0) != 0) return false;
+            const FT_Pos vertical = bold_pixels > 1 ? 64 : 0;
+            if (FT_Outline_EmboldenXY(&outline, bold_pixels * 64, vertical) != 0) return false;
         }
         if (inline_style::has(flags, inline_style::Italic)) {
             const FT_Matrix slant{0x10000L, 0x1a00L, 0, 0x10000L};
@@ -2362,27 +2363,31 @@ void TextRenderer::drawGlyph(lgfx::LGFXBase &gfx, const Glyph &glyph,
                            0xFFFFFF);
 }
 
+static constexpr int MAX_BOLD_PIXELS = 3;
+
 void TextRenderer::drawGlyphScaled(lgfx::LGFXBase &gfx, const Glyph &glyph,
                                     int x, int baseline_y, int scale_percent, uint16_t color,
-                                    uint8_t flags, TemporaryOutlineSize *outline_size)
+                                    uint8_t flags, TemporaryOutlineSize *outline_size, int bold_pixels)
 {
     if (glyph.data_size == 0 || glyph.width <= 0 || glyph.height <= 0 ||
         glyph.data_offset + glyph.data_size > _glyph_pool_used) return;
     if (scale_percent > 100 && outline_size &&
         outline_size->draw(gfx, glyph.codepoint, inline_style::scaled(_style.font_size, scale_percent),
-                           x, baseline_y, color, flags)) return;
+                           x, baseline_y, color, flags, bold_pixels)) return;
     const int dst_w = std::max(1, (glyph.width * scale_percent + 50) / 100);
     const int dst_h = std::max(1, (glyph.height * scale_percent + 50) / 100);
     const int gx = x + inline_style::scaled(glyph.bitmap_left, scale_percent);
     const int gy = baseline_y - inline_style::scaled(glyph.bitmap_top, scale_percent);
-    const int bold = inline_style::has(flags, inline_style::Bold) ? 1 : 0;
+    const int bold = inline_style::has(flags, inline_style::Bold) ? bold_pixels : 0;
+    const bool stronger_bold = bold > 1;
+    const int draw_width = dst_w + (stronger_bold ? bold : 0);
+    const int draw_height = dst_h + (stronger_bold ? 1 : 0);
     const int italic = inline_style::has(flags, inline_style::Italic)
         ? inline_style::scaled(std::clamp(_style.font_size / 10, 2, 5), scale_percent) : 0;
     const uint8_t *bitmap = _glyph_pool + glyph.data_offset;
-    for (int row = 0; row < dst_h; ++row) {
-        const int shear = italic * (dst_h - 1 - row) / std::max(1, dst_h - 1);
-        const int sy0 = row * glyph.height / dst_h;
-        const int sy1 = std::max(sy0 + 1, (row + 1) * glyph.height / dst_h);
+    for (int row = 0; row < draw_height; ++row) {
+        const int scaled_row = std::min(row, dst_h - 1);
+        const int shear = italic * (dst_h - 1 - scaled_row) / std::max(1, dst_h - 1);
         int run_start = -1;
         uint8_t run_level = 0;
         auto flush = [&](int end) {
@@ -2391,23 +2396,47 @@ void TextRenderer::drawGlyphScaled(lgfx::LGFXBase &gfx, const Glyph &glyph,
                 : static_cast<uint8_t>(255 - run_level * 17);
             const uint16_t draw_color = (color == TFT_BLACK || color == TFT_WHITE)
                 ? gray565(gray) : color;
-            gfx.writeFastHLine(gx + run_start + shear, gy + row, end - run_start + bold, draw_color);
+            const int overlap = stronger_bold ? 0 : bold;
+            gfx.writeFastHLine(gx + run_start + shear, gy + row, end - run_start + overlap, draw_color);
             run_start = -1;
         };
-        for (int col = 0; col < dst_w; ++col) {
-            const int sx0 = col * glyph.width / dst_w;
-            const int sx1 = std::max(sx0 + 1, (col + 1) * glyph.width / dst_w);
-            int sum = 0;
-            int samples = 0;
-            for (int sy = sy0; sy < sy1; ++sy) {
-                const uint8_t *src = bitmap + sy * glyph.pitch;
-                for (int sx = sx0; sx < sx1; ++sx) {
-                    const uint8_t packed = src[sx >> 1];
-                    sum += (sx & 1) ? packed & 0x0f : packed >> 4;
-                    ++samples;
-                }
+        const int sy0 = scaled_row * glyph.height / dst_h;
+        const int sy1 = std::max(sy0 + 1, (scaled_row + 1) * glyph.height / dst_h);
+        const bool include_previous_row = stronger_bold && row > 0 && row < dst_h;
+        const int previous_y0 = include_previous_row ? (scaled_row - 1) * glyph.height / dst_h : sy0;
+        const int previous_y1 = std::max(previous_y0 + 1, sy0);
+        uint8_t prior_levels[MAX_BOLD_PIXELS] = {};
+        for (int col = 0; col < draw_width; ++col) {
+            uint8_t level = 0;
+            if (col < dst_w) {
+                const int sx0 = col * glyph.width / dst_w;
+                const int sx1 = std::max(sx0 + 1, (col + 1) * glyph.width / dst_w);
+                auto coverage = [&](int first_row, int last_row) {
+                    int sum = 0;
+                    for (int sy = first_row; sy < last_row; ++sy) {
+                        const uint8_t *src = bitmap + sy * glyph.pitch;
+                        for (int sx = sx0; sx < sx1; ++sx) {
+                            const uint8_t packed = src[sx >> 1];
+                            sum += (sx & 1) ? packed & 0x0f : packed >> 4;
+                        }
+                    }
+                    const int samples = (sx1 - sx0) * (last_row - first_row);
+                    return static_cast<uint8_t>((sum + samples / 2) / samples);
+                };
+                level = coverage(sy0, sy1);
+                if (include_previous_row)
+                    level = std::max(level, coverage(previous_y0, previous_y1));
             }
-            const uint8_t level = static_cast<uint8_t>((sum + samples / 2) / samples);
+            if (stronger_bold) {
+                // Preserve the strongest coverage where antialiased edges overlap.
+                uint8_t expanded = level;
+                for (int i = bold - 1; i >= 0; --i) {
+                    expanded = std::max(expanded, prior_levels[i]);
+                    if (i > 0) prior_levels[i] = prior_levels[i - 1];
+                }
+                prior_levels[0] = level;
+                level = expanded;
+            }
             if (level == 0) {
                 flush(col);
             } else if (run_start < 0) {
@@ -2419,7 +2448,7 @@ void TextRenderer::drawGlyphScaled(lgfx::LGFXBase &gfx, const Glyph &glyph,
                 run_level = level;
             }
         }
-        flush(dst_w);
+        flush(draw_width);
     }
 }
 
@@ -2534,7 +2563,7 @@ void TextRenderer::drawGlyphStyled(lgfx::LGFXBase &gfx, const Glyph &glyph,
 
 void TextRenderer::drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &text,
                                       const std::vector<inline_style::Span> &styles,
-                                      int x, int y, uint16_t color, int justify_width)
+                                      int x, int y, uint16_t color, int justify_width, bool stronger_bold)
 {
     if (!_ft_ready && !_bin_ready) {
         ESP_LOGE(TAG, "drawUtf8Line skipped: font not ready");
@@ -2630,8 +2659,15 @@ void TextRenderer::drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &te
             continue;
         }
 
-        if (scale == 100) drawGlyphStyled(gfx, *glyph, cursor, baseline_y, color, style.flags);
-        else drawGlyphScaled(gfx, *glyph, cursor, baseline_y, scale, color, style.flags, &outline_size);
+        const bool strong = stronger_bold && inline_style::has(style.flags, inline_style::Bold);
+        if (scale == 100 && !strong) {
+            drawGlyphStyled(gfx, *glyph, cursor, baseline_y, color, style.flags);
+        } else {
+            const int size = _bin_ready && _bin_font_height ? _bin_font_height : _style.font_size;
+            const int pixels = inline_style::scaled(size, scale);
+            const int bold_pixels = strong ? std::clamp((pixels + 7) / 16, 2, MAX_BOLD_PIXELS) : 1;
+            drawGlyphScaled(gfx, *glyph, cursor, baseline_y, scale, color, style.flags, &outline_size, bold_pixels);
+        }
         cursor += inline_style::scaled(glyph->advance, scale);
         if (glyph_index + 1 < glyph_count) {
             cursor += _style.letter_spacing + gap_extra[(size_t)glyph_index];

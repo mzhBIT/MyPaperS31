@@ -21,7 +21,7 @@ from PIL import Image, ImageOps
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 
-from feeds import database, fetch, image_size_attributes, initialize, refresh_source
+from feeds import configured_sources, database, digest, fetch, image_size_attributes, initialize, refresh_source, web_url
 
 LOG = logging.getLogger(__name__)
 KEY = re.compile(r"[0-9a-f]{32}\Z")
@@ -351,7 +351,7 @@ def create_app(data_dir, config, token, feed_key="", public_base=""):
     path = data_dir / "rss.sqlite3"
     initialize(path)
     media = Media(data_dir / "images", path)
-    sources = {item["id"]: item for item in config["sources"]}
+    register_slot = threading.Lock()
     categories = {item["id"]: item for item in config["categories"]}
 
     @app.before_request
@@ -378,11 +378,13 @@ def create_app(data_dir, config, token, feed_key="", public_base=""):
 
     @app.get("/v1/catalog")
     def catalog():
+        sources = configured_sources(path, config)
         with database(path) as conn:
             status = {row["source"]: row for row in conn.execute("SELECT * FROM source_status")}
             counts = {row[0]: row[1] for row in conn.execute(
                 "SELECT category, count(*) FROM articles GROUP BY category")}
         return jsonify(
+            feed_path=f"/rss/{feed_key}/" if feed_key and public_base else "",
             categories=[{"id": key, "name": item["name"], "count": counts.get(key, 0)}
                         for key, item in categories.items()],
             sources=[{"id": key, "name": item["name"], "default_category": item["category"],
@@ -391,8 +393,50 @@ def create_app(data_dir, config, token, feed_key="", public_base=""):
                       "error": (status[key]["error"] or None) if key in status else None}
                      for key, item in sources.items()])
 
+    @app.post("/v1/sources")
+    def add_source():
+        if request.content_length is None or request.content_length > 4096:
+            abort(413, description="feed request too large")
+        body = request.get_json(silent=True)
+        raw_url = body.get("url") if isinstance(body, dict) else None
+        url = web_url(raw_url) if isinstance(raw_url, str) else ""
+        if not url:
+            abort(400, description="invalid feed URL")
+        if not register_slot.acquire(blocking=False):
+            abort(503, description="feed validation busy")
+        try:
+            source = next((item for item in configured_sources(path, config).values()
+                           if web_url(item["url"]) == url), None)
+            existing = source is not None
+            if existing:
+                with database(path) as conn:
+                    status = conn.execute("SELECT updated_at FROM source_status WHERE source=?",
+                                          (source["id"],)).fetchone()
+                if status and status["updated_at"]:
+                    return jsonify(ok=True, id=source["id"], name=source["name"], existing=True)
+            else:
+                if not categories:
+                    abort(503, description="configure at least one category")
+                with database(path) as conn:
+                    if conn.execute("SELECT COUNT(*) FROM user_sources").fetchone()[0] >= 64:
+                        abort(409, description="user source limit reached")
+                category = "current_affairs" if "current_affairs" in categories else next(iter(categories))
+                source = {"id": "custom-" + digest(url), "name": "", "url": url, "category": category,
+                          "article_domains": [urlsplit(url).hostname]}
+            try:
+                count = refresh_source(path, source, config["categories"], register=not existing, verify=True)
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                LOG.warning("feed validation failed host=%s source=%s error=%s: %s",
+                            urlsplit(url).hostname, source["id"], type(exc).__name__, exc)
+                abort(422, description="unable to fetch or parse an RSS/Atom feed")
+            return jsonify(ok=True, id=source["id"], name=source["name"], count=count,
+                           existing=existing), 200 if existing else 201
+        finally:
+            register_slot.release()
+
     @app.get("/v1/items")
     def items():
+        sources = configured_sources(path, config)
         source = request.args.get("source")
         category = request.args.get("category")
         order = request.args.get("order", "newest")
@@ -449,6 +493,7 @@ def create_app(data_dir, config, token, feed_key="", public_base=""):
     @app.get("/rss/<key>/<group>.xml")
     def compat_rss(key, group):
         check_feed_key(key)
+        sources = configured_sources(path, config)
         source, category, title = None, None, "全部新闻"
         if group.startswith("source-") and group[7:] in sources:
             source = group[7:]
@@ -494,7 +539,7 @@ def create_app(data_dir, config, token, feed_key="", public_base=""):
 
 def refresh_loop(path, config, interval):
     while True:
-        for source in config["sources"]:
+        for source in configured_sources(path, config).values():
             try:
                 refresh_source(path, source, config["categories"])
             except sqlite3.Error:
