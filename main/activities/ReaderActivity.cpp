@@ -2,6 +2,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
 #include "activities/ReaderOverlay.h"
+#include "ui/ReaderTextSelection.h"
 #include "ui/ReaderAutoPage.h"
 #include "ui/ReaderPageAnimation.h"
 #include "ui/ReaderOpening.h"
@@ -211,6 +212,7 @@ class ReaderActivity : public Activity {
     BookReadingTimer m_reading_timer;
     std::string m_header_clock;
     ReaderOverlay m_overlay;
+    ui::ReaderTextSelection m_selection;
     int m_swipe_animation=0;
     ReaderAutoPage m_auto_page;
     int m_non_quality_refresh_count = 0;
@@ -240,7 +242,7 @@ public:
         reader_text_renderer().releaseFontStreamCache();
     }
 
-    void on_hide() override { m_reading_timer.pause(); m_auto_page.reset(); }
+    void on_hide() override { m_selection.dismiss(); m_reading_timer.pause(); m_auto_page.reset(); }
     const char *standby_book_cover_path() const override { return reader_book_cover_path(); }
     void on_standby_resume() override { m_reading_timer.resume(); m_auto_page.reset(); }
 
@@ -282,6 +284,7 @@ public:
     }
 
     void loop() override {
+        if (m_selection.active()) { m_selection.poll(); return; }
         run_prefetch();
         if (reader_header_visible() && !m_overlay.visible() && !M5.Display.displayBusy())
             reader_header::update_clock(m_header_clock);
@@ -294,6 +297,7 @@ public:
 
     bool on_touch(const TouchEvent &event) override {
         m_auto_page.reset();
+        if (m_selection.handle_touch(event)) return true;
         int w = M5.Display.width(), h = M5.Display.height();
 
         if (m_overlay.visible()) {
@@ -313,8 +317,7 @@ public:
             return true;
         }
         if (event.type == TouchEventType::LongPress) {
-            m_overlay.open(ReaderOverlay::Tab::Chapters);
-            m_overlay.redraw();
+            select_text(event.x, event.y);
             return true;
         }
         if (event.type != TouchEventType::Tap) return false;
@@ -343,6 +346,7 @@ public:
 
     bool on_key(int key) override {
         m_auto_page.reset();
+        if (m_selection.handle_key(key)) return true;
         int w = M5.Display.width(), h = M5.Display.height();
 
         if (m_overlay.visible()) {
@@ -368,6 +372,34 @@ public:
             return true;
         }
         return key == APP_KEY_UP || key == APP_KEY_DOWN || key == APP_KEY_OK;
+    }
+
+    void select_text(int x, int y) {
+        const auto style = reader_style_get();
+        const int width = M5.Display.width(), height = M5.Display.height();
+        const int top = reader_header_height() + style.margin_top;
+        if (y < top || y >= height - style.margin_bottom) return;
+        const int measured_height = reader_text_renderer().lineHeight();
+        const int line_height = measured_height > 0 ? measured_height : 48;
+        const int content_width = std::max(100, width - style.margin_left - style.margin_right);
+        int row = top, right = width - style.margin_right;
+        CooperativeYield cooperative;
+        for (const auto &line : g_page.lines) {
+            if (g_page.vertical ? right <= style.margin_left : row >= height - style.margin_bottom) break;
+            cooperative.ifDue();
+            if (line.text_offset > g_page.text.size() ||
+                line.text_length > g_page.text.size() - line.text_offset) break;
+            const int extent = line.height > 0 ? line.height : line_height;
+            const int justify = !g_page.vertical && line.justify
+                ? std::max(1, content_width - static_cast<int>(line.x_offset)) : 0;
+            m_selection.add_line(g_page.text.substr(line.text_offset, line.text_length), {},
+                g_page.vertical ? right - line_height : style.margin_left + line.x_offset,
+                g_page.vertical ? top + line.x_offset : row,
+                g_page.vertical ? line_height : extent, justify, g_page.vertical, line.soft_wrap);
+            right -= extent;
+            row += extent;
+        }
+        m_selection.begin(x, y);
     }
 
     void next_page(int w, int h) {

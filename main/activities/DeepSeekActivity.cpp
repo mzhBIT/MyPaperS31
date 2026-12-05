@@ -98,7 +98,7 @@ struct ChatTaskJob {
     bool thinking = false;
     std::vector<DeepSeekMessage> messages;
     QueueHandle_t event_queue = nullptr;
-    const volatile bool *cancel_requested = nullptr;
+    const std::atomic_bool *cancel_requested = nullptr;
     bool external_stack = false;
 };
 
@@ -147,10 +147,6 @@ public:
         _event_queue = xQueueCreate(2, sizeof(ChatTaskEvent *));
         load_sessions();
         draw_sessions(true);
-        M5.Display.waitDisplay();
-        if (!ensure_wifi()) {
-            ESP_LOGW(TAG, "Wi-Fi unavailable on DeepSeek entry");
-        }
     }
 
     void on_show() override
@@ -159,6 +155,7 @@ public:
             _seen_show = true;
             return;
         }
+        deepseek_config_load(&_config);
         if (_view == View::Chat) {
             if (_open_input_after_image) {
                 _open_input_after_image = false;
@@ -284,7 +281,7 @@ private:
     View _view = View::Sessions;
     bool _seen_show = false;
     bool _busy = false;
-    bool _cancel_requested = false;
+    std::atomic_bool _cancel_requested{false};
     bool _exit_when_done = false;
     bool _wifi_active = false;
     int _session_focus = 0;
@@ -293,6 +290,7 @@ private:
     TaskHandle_t _task = nullptr;
     QueueHandle_t _event_queue = nullptr;
     DeepSeekSessionStore _store;
+    DeepSeekConfig _config;
     std::vector<DeepSeekSessionMeta> _sessions;
     DeepSeekSessionMeta _session;
     std::vector<DeepSeekMessage> _messages;
@@ -327,7 +325,7 @@ private:
 
     void release_wifi()
     {
-        if (!_wifi_active && !wifi_setting_is_connected()) return;
+        if (!_wifi_active) return;
         _wifi_active = false;
         wifi_setting_release();
     }
@@ -338,14 +336,31 @@ private:
                                              SESSION_ROW_H));
     }
 
-    int session_row_count() const { return static_cast<int>(_sessions.size()) + 1; }
+    int session_row_count() const { return static_cast<int>(_sessions.size()) + 2; }
 
     void load_sessions()
     {
+        deepseek_config_load(&_config);
         _store.list(&_sessions);
         _session_focus = std::min(_session_focus, std::max(0, session_row_count() - 1));
         int max_scroll = std::max(0, session_row_count() - visible_session_rows());
         _session_scroll = std::min(_session_scroll, max_scroll);
+    }
+
+    const AiModelConfig *session_model() const
+    {
+        const auto *model = ai_find_model(_config, _session.model);
+        if (!model || (!_session.model_id.empty() && _session.model_id != model->id)) return nullptr;
+        return model;
+    }
+
+    std::string model_label(const DeepSeekSessionMeta &session) const
+    {
+        const auto *model = ai_find_model(_config, session.model);
+        if (!session.model_id.empty() && (!model || model->id != session.model_id)) {
+            return session.model_id;
+        }
+        return ai_model_label(_config, session.model);
     }
 
     void draw_sessions(bool quality)
@@ -356,7 +371,7 @@ private:
         M5.Display.setDither(false);
         M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_fast);
         M5.Display.fillScreen(TFT_WHITE);
-        draw_header(ui_locale::text(ui_locale::TextId::DeepSeek));
+        draw_header(ui_locale::text(ui_locale::TextId::AiModels));
         for (int row = 0; row < rows; ++row) {
             int index = _session_scroll + row;
             if (index >= session_row_count()) break;
@@ -368,12 +383,15 @@ private:
                 system_font::draw_left(M5.Display,
                                        std::string("+  ") + ui_locale::text(ui_locale::TextId::NewChat),
                                        PAD + list_focus::text_inset(), y + 24, fg);
+            } else if (index == 1) {
+                system_font::draw_left(M5.Display, ui_locale::text(ui_locale::TextId::AiModels),
+                                       PAD + list_focus::text_inset(), y + 24, fg);
             } else {
-                const auto &session = _sessions[index - 1];
+                const auto &session = _sessions[index - 2];
                 system_font::draw_left(M5.Display,
                                        system_font::ellipsize(display_session_title(session.title), width - 230),
                                        PAD + list_focus::text_inset(), y + 8, fg);
-                system_font::draw_left(M5.Display, deepseek_model_label(session.model),
+                system_font::draw_left(M5.Display, model_label(session),
                                        PAD + list_focus::text_inset(), y + 53, fg);
             }
             M5.Display.drawFastHLine(PAD, y + SESSION_ROW_H - 4,
@@ -413,7 +431,7 @@ private:
         }
         if (event.type == TouchEventType::LongPress) {
             int index = session_index_at(event.y);
-            if (index <= 0) return index == 0;
+            if (index < 2) return index >= 0;
             begin_session_delete(index);
             return true;
         }
@@ -438,10 +456,10 @@ private:
 
     void begin_session_delete(int index)
     {
-        if (index <= 0 || index > static_cast<int>(_sessions.size())) return;
+        if (index < 2 || index >= session_row_count()) return;
         _session_focus = index;
         _delete_index = index;
-        _delete_title = _sessions[static_cast<size_t>(index - 1)].title;
+        _delete_title = _sessions[static_cast<size_t>(index - 2)].title;
         _delete_choice = 0;
         _confirm_delete = true;
         _session_notice.clear();
@@ -459,11 +477,11 @@ private:
 
     void confirm_session_delete()
     {
-        if (_delete_index <= 0 || _delete_index > static_cast<int>(_sessions.size())) {
+        if (_delete_index < 2 || _delete_index >= session_row_count()) {
             cancel_session_delete();
             return;
         }
-        const std::string id = _sessions[static_cast<size_t>(_delete_index - 1)].id;
+        const std::string id = _sessions[static_cast<size_t>(_delete_index - 2)].id;
         const bool removed = _store.remove(id);
         if (removed && _session.id == id) {
             _session = {};
@@ -545,15 +563,17 @@ private:
     {
         _status.clear();
         _line_scroll = 0;
+        if (index == 1) {
+            launch_ai_model_settings();
+            return;
+        }
         if (index == 0) {
-            DeepSeekConfig config;
-            deepseek_config_load(&config);
-            _session = {};
-            _session.title = "New Chat";
-            _session.model = config.default_model;
-            _messages.clear();
-        } else if (index <= static_cast<int>(_sessions.size())) {
-            _session = _sessions[index - 1];
+            _view = View::Chat;
+            create_new_chat();
+            return;
+        }
+        if (index >= 2 && index < session_row_count()) {
+            _session = _sessions[index - 2];
             if (!_store.load_messages(_session.id, &_messages)) {
                 _status = ui_locale::text(ui_locale::TextId::ConversationLoadFailed);
                 return;
@@ -595,7 +615,7 @@ private:
         for (const auto &message : _messages) {
             const bool user = message.role == "user";
             lines.push_back({ui_locale::text(user ? ui_locale::TextId::You
-                                                  : ui_locale::TextId::DeepSeek), user});
+                                                  : ui_locale::TextId::AiModels), user});
             if (!message.image_path.empty()) {
                 lines.push_back({std::string(ui_locale::text(ui_locale::TextId::ImagePrefix)) +
                                      image_label(message.image_path), user});
@@ -604,7 +624,7 @@ private:
             lines.push_back({});
         }
         if (_streaming_active || !_streaming_reply.empty()) {
-            lines.push_back({ui_locale::text(ui_locale::TextId::DeepSeek), false});
+            lines.push_back({ui_locale::text(ui_locale::TextId::AiModels), false});
             append_wrapped_lines(&lines, _streaming_reply, max_width, false);
             lines.push_back({});
         }
@@ -686,17 +706,20 @@ private:
 
         constexpr int toolbar_gap = 8;
         int toolbar_width = (width - PAD * 2 - toolbar_gap * 2) / 3;
-        const char *toolbar_labels[] = {
+        const auto *active_model = session_model();
+        const bool thinking_supported = active_model && active_model->provider == AiProvider::DeepSeek;
+        const std::string toolbar_labels[] = {
             ui_locale::text(ui_locale::TextId::NewChatShort),
-            deepseek_model_label(_session.model),
-            ui_locale::text(_session.thinking ? ui_locale::TextId::Think
-                                              : ui_locale::TextId::NoThink),
+            model_label(_session),
+            thinking_supported ? ui_locale::text(_session.thinking ? ui_locale::TextId::Think
+                                                                   : ui_locale::TextId::NoThink) : "",
         };
         for (int i = 0; i < 3; ++i) {
+            if (toolbar_labels[i].empty()) continue;
             int x = PAD + i * (toolbar_width + toolbar_gap);
             M5.Display.drawRoundRect(x, CHAT_TOOLBAR_Y, toolbar_width,
                                      CHAT_TOOLBAR_H, 7, TFT_BLACK);
-            system_font::draw_center(M5.Display, toolbar_labels[i],
+            system_font::draw_center(M5.Display, system_font::ellipsize(toolbar_labels[i], toolbar_width - 12),
                                      x + toolbar_width / 2,
                                      CHAT_TOOLBAR_Y + 10, TFT_BLACK);
         }
@@ -730,7 +753,7 @@ private:
 
         const std::string ready_label = ui_locale::text(
             _voice_input_mode ? ui_locale::TextId::HoldToTalk
-            : _pending_image_path.empty() ? ui_locale::TextId::AskDeepSeek
+            : _pending_image_path.empty() ? ui_locale::TextId::AiAsk
                                           : ui_locale::TextId::ImageAttachedTypeMessage);
         const char *input_label = !_busy ? ready_label.c_str()
                                   : ui_locale::text(_session.thinking
@@ -805,11 +828,10 @@ private:
 
     void create_new_chat()
     {
-        DeepSeekConfig config;
-        deepseek_config_load(&config);
+        deepseek_config_load(&_config);
         _session = {};
         _session.title = "New Chat";
-        _session.model = config.default_model;
+        _session.model = _config.default_model;
         _messages.clear();
         _pending_image_path.clear();
         _open_input_after_image = false;
@@ -821,20 +843,32 @@ private:
 
     void toggle_model()
     {
-        DeepSeekModel model = deepseek_model_toggle(_session.model);
-        if (_session.id.empty()) {
-            _session.model = model;
-            draw_chat(false);
-        } else if (!_store.set_model(&_session, model)) {
-            _status = ui_locale::text(ui_locale::TextId::ModelSaveFailed);
-            draw_chat(false);
-        } else {
-            draw_chat(false);
-        }
+        launch_ai_model_picker(_session.model, [this](DeepSeekModel model) {
+            deepseek_config_load(&_config);
+            if (model == _session.model && session_model()) return;
+            auto updated = _session;
+            const auto *selected = ai_find_model(_config, model);
+            if (!selected) return;
+            if (selected->provider != AiProvider::DeepSeek) updated.thinking = false;
+            if (updated.id.empty()) {
+                updated.model = model;
+                updated.model_id = selected->id;
+                _session = std::move(updated);
+            } else if (_store.set_model(&updated, *selected)) {
+                _session = std::move(updated);
+            } else {
+                _status = ui_locale::text(ui_locale::TextId::ModelSaveFailed);
+                return;
+            }
+            if (!ai_supports_chat_image(*selected)) _pending_image_path.clear();
+            _status.clear();
+        });
     }
 
     void toggle_thinking()
     {
+        const auto *model = session_model();
+        if (!model || model->provider != AiProvider::DeepSeek) return;
         bool enabled = !_session.thinking;
         if (_session.id.empty()) {
             _session.thinking = enabled;
@@ -851,7 +885,7 @@ private:
     {
         TextInputOptions options;
         options.title = std::string(ui_locale::text(ui_locale::TextId::AskModelPrefix)) +
-                        deepseek_model_label(_session.model);
+                        model_label(_session);
         options.submit_label = ui_locale::text(ui_locale::TextId::Send);
         options.max_bytes = 2048;
         options.start_in_chinese = true;
@@ -871,8 +905,9 @@ private:
 
     void choose_image()
     {
-        if (_session.model != DeepSeekModel::Flash) {
-            _status = ui_locale::text(ui_locale::TextId::ImageRequiresFlash);
+        const auto *model = session_model();
+        if (!model || !ai_supports_chat_image(*model)) {
+            _status = ui_locale::text(ui_locale::TextId::AiImageUnsupported);
             draw_chat(false);
             return;
         }
@@ -891,9 +926,25 @@ private:
             draw_chat(false);
             return;
         }
+        deepseek_config_load(&_config);
+        const auto *model = session_model();
+        if (!model || !ai_text_chat_available(_config, *model)) {
+            _status = ui_locale::text(ui_locale::TextId::AiConfigureModel);
+            draw_chat(false);
+            return;
+        }
+        if (!ai_supports_chat_image(*model) && (!image_path.empty() ||
+            std::any_of(_messages.begin(), _messages.end(), [](const auto &message) {
+                return !message.image_path.empty();
+            }))) {
+            _status = ui_locale::text(ui_locale::TextId::AiImageUnsupported);
+            draw_chat(false);
+            return;
+        }
+        if (!ensure_wifi_configured_or_show_guide()) return;
         const std::string prompt = question.empty() ? ui_locale::text(ui_locale::TextId::DescribeImagePrompt) : question;
         if (_session.id.empty() &&
-            !_store.create(_session.model, _session.thinking, &_session)) {
+            !_store.create(*model, _session.thinking, &_session)) {
             _status = ui_locale::text(ui_locale::TextId::SessionCreateFailed);
             draw_chat(false);
             return;
@@ -924,7 +975,7 @@ private:
         }
 
         auto *job = new ChatTaskJob;
-        deepseek_config_load(&job->config);
+        job->config = _config;
         job->model = _session.model;
         job->thinking = _session.thinking;
         job->messages = _messages;
@@ -966,52 +1017,9 @@ private:
     }
 };
 
-class DeepSeekSetupGuideActivity final : public StatusBarActivity {
-public:
-    void on_create() override
-    {
-        M5.Display.startWrite();
-        M5.Display.setEpdMode(epd_mode_t::epd_fast);
-        M5.Display.fillScreen(TFT_WHITE);
-        draw_header(ui_locale::text(ui_locale::TextId::DeepSeekSetupRequired));
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::DeepSeekKeyNotConfigured),
-                                 M5.Display.width() / 2, 350, TFT_BLACK);
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::OpenDeepSeekSettingsHint),
-                                 M5.Display.width() / 2, 440, TFT_BLACK);
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::TapToReturn),
-                                 M5.Display.width() / 2, 560, TFT_BLACK);
-        M5.Display.display();
-        M5.Display.endWrite();
-    }
-
-    bool on_touch(const TouchEvent &event) override
-    {
-        if (status_bar_touch(event)) return true;
-        if (event.type == TouchEventType::Tap || event.type == TouchEventType::Back) {
-            ActivityManager::instance().pop();
-            return true;
-        }
-        return false;
-    }
-
-    bool on_key(int key) override
-    {
-        if (key == APP_KEY_BACK || key == APP_KEY_OK) {
-            ActivityManager::instance().pop();
-            return true;
-        }
-        return false;
-    }
-};
-
 }  // namespace
 
 void launch_deepseek()
 {
-    if (!ensure_wifi_configured_or_show_guide()) return;
-    if (!deepseek_config_has_api_key()) {
-        ActivityManager::instance().push(new DeepSeekSetupGuideActivity());
-        return;
-    }
     ActivityManager::instance().push(new DeepSeekActivity());
 }

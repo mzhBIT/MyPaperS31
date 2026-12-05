@@ -10,6 +10,7 @@ struct DeepSeekSessionMeta {
     std::string id;
     std::string title;
     DeepSeekModel model = DeepSeekModel::Flash;
+    std::string model_id;
     bool thinking = false;
     uint64_t created = 0;
     uint64_t updated = 0;
@@ -26,7 +27,7 @@ struct DeepSeekMessage {
 class DeepSeekSessionStore {
 public:
     bool list(std::vector<DeepSeekSessionMeta> *sessions) const;
-    bool create(DeepSeekModel model, bool thinking, DeepSeekSessionMeta *session) const;
+    bool create(const AiModelConfig &model, bool thinking, DeepSeekSessionMeta *session) const;
     bool load_meta(const std::string &id, DeepSeekSessionMeta *session) const;
     bool load_messages(const std::string &id, std::vector<DeepSeekMessage> *messages) const;
     bool remove(const std::string &id) const;
@@ -34,7 +35,7 @@ public:
                         const std::string &role,
                         const std::string &content,
                         const std::string &image_path = {}) const;
-    bool set_model(DeepSeekSessionMeta *session, DeepSeekModel model) const;
+    bool set_model(DeepSeekSessionMeta *session, const AiModelConfig &model) const;
     bool set_thinking(DeepSeekSessionMeta *session, bool enabled) const;
 
 private:

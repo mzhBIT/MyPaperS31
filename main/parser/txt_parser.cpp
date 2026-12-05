@@ -488,6 +488,7 @@ TxtPage TxtBook::read_page(uint32_t offset)
                 break;
             }
             append_line(wrapped[i].text, wrapped[i].justify, wrapped[i].x_offset, line_h);
+            page.lines.back().soft_wrap = !wrapped[i].paragraph_last && !wrapped[i].hard_break;
             first_line_of_paragraph = false;
             page.next_offset = (i + 1 < wrapped.size())
                              ? source_offset_for(wrapped[i + 1].byte_start)

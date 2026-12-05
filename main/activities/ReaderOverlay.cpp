@@ -1,4 +1,6 @@
 #include "activities/ReaderOverlay.h"
+#include "activities/SettingActivity.h"
+#include "deepseek/ReaderTranslation.h"
 #include "ui/ListFocus.h"
 #include "ui/BookshelfFontFit.h"
 
@@ -312,6 +314,34 @@ void ReaderOverlay::clamp_chapter_scroll()
     }
 }
 
+ReaderOverlay::Tab ReaderOverlay::tab_at(int index) const
+{
+    return !m_chapters_enabled && index == 2 ? Tab::Ai : static_cast<Tab>(index);
+}
+
+void ReaderOverlay::activate_ai_setting()
+{
+    m_ai_save_failed = false;
+    if (m_ai_focus == 2) {
+        launch_reader_translation_display_picker();
+        return;
+    }
+    if (m_ai_focus == 1) {
+        launch_reader_translation_language_picker();
+        return;
+    }
+    DeepSeekConfig config;
+    deepseek_config_load(&config);
+    const auto preferences = reader_translation::load_preferences();
+    const auto *current = reader_translation::selected_model(preferences, config);
+    launch_ai_model_picker(current ? current->ref : preferences.model, [this](DeepSeekModel ref) {
+        DeepSeekConfig config;
+        deepseek_config_load(&config);
+        const auto *model = ai_find_model(config, ref);
+        m_ai_save_failed = !model || !reader_translation::save_model(*model);
+    });
+}
+
 void ReaderOverlay::select_tab(Tab tab)
 {
     if (!m_chapters_enabled && tab == Tab::Chapters) tab = Tab::Settings;
@@ -589,13 +619,19 @@ ReaderOverlay::Action ReaderOverlay::on_key(int key)
     }
     if (key == APP_KEY_BACK) return Action::Close;
     if (key == APP_KEY_EXTRA) {
-        if (m_tab == Tab::Settings) select_tab(Tab::Beauty);
-        else if (m_tab == Tab::Beauty) select_tab(m_chapters_enabled ? Tab::Chapters : Tab::Settings);
-        else select_tab(Tab::Settings);
+        const int index = !m_chapters_enabled && m_tab == Tab::Ai ? 2 : static_cast<int>(m_tab);
+        select_tab(tab_at((index + 1) % tab_count()));
         redraw();
         return Action::None;
     }
-    if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
+    if (m_tab == Tab::Ai) {
+        if (key == APP_KEY_OK) {
+            activate_ai_setting();
+            return Action::None;
+        }
+        if (key != APP_KEY_UP && key != APP_KEY_DOWN) return Action::None;
+        m_ai_focus = std::clamp(m_ai_focus + (key == APP_KEY_UP ? -1 : 1), 0, ai_setting_count() - 1);
+    } else if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
         if (key == APP_KEY_UP) move_setting_focus(-1);
         else if (key == APP_KEY_DOWN) move_setting_focus(1);
         else if (key == APP_KEY_OK) return activate_setting();
@@ -644,6 +680,8 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
     if (event.type == TouchEventType::SwipeLeft || event.type == TouchEventType::SwipeRight) {
         if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
             adjust_setting(event.type == TouchEventType::SwipeLeft ? -1 : 1);
+        } else if (m_tab == Tab::Ai) {
+            select_tab(tab_at(event.type == TouchEventType::SwipeLeft ? 0 : tab_count() - 2));
         } else {
             select_tab(event.type == TouchEventType::SwipeLeft ? Tab::Settings : Tab::Beauty);
         }
@@ -652,7 +690,8 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
     }
     if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
         int delta = event.type == TouchEventType::SwipeUp ? 1 : -1;
-        if (m_tab == Tab::Settings || m_tab == Tab::Beauty) move_setting_focus(delta);
+        if (m_tab == Tab::Ai) m_ai_focus = std::clamp(m_ai_focus + delta, 0, ai_setting_count() - 1);
+        else if (m_tab == Tab::Settings || m_tab == Tab::Beauty) move_setting_focus(delta);
         else move_chapter_focus(delta * visible_chapter_rows());
         redraw();
         return Action::None;
@@ -663,19 +702,23 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
         return Action::Close;
     }
     if (event.y >= g.tab_y) {
-        if (!m_chapters_enabled) {
-            select_tab(event.x < g.x + g.w / 2 ? Tab::Settings : Tab::Beauty);
-        } else {
-            int rel_x = event.x - g.x;
-            if (rel_x < g.w / 3) select_tab(Tab::Settings);
-            else if (rel_x < g.w * 2 / 3) select_tab(Tab::Beauty);
-            else select_tab(Tab::Chapters);
-        }
+        int tab = 0;
+        while (tab + 1 < tab_count() && event.x >= g.x + (tab + 1) * g.w / tab_count()) ++tab;
+        select_tab(tab_at(tab));
         redraw();
         return Action::None;
     }
     if (event.y < g.body_y) return Action::None;
 
+    if (m_tab == Tab::Ai) {
+        const int row_height = 2 * system_font::line_height() + 26;
+        const int row = (event.y - g.body_y) / row_height;
+        if (row < ai_setting_count()) {
+            m_ai_focus = row;
+            activate_ai_setting();
+        }
+        return Action::None;
+    }
     if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
         int direction = 0;
         bool right_margin = false;
@@ -1029,12 +1072,44 @@ void ReaderOverlay::draw_chapters(const Geometry &g)
     M5.Display.fillCircle(knob_x, bar_y, 7, TFT_BLACK);
 }
 
+void ReaderOverlay::draw_ai(const Geometry &g)
+{
+    using ui_locale::TextId;
+    using ui_locale::text;
+    DeepSeekConfig config;
+    deepseek_config_load(&config);
+    const auto preferences = reader_translation::load_preferences();
+    const auto *model = reader_translation::selected_model(preferences, config);
+    const std::string model_name = model && ai_text_chat_available(config, *model)
+        ? ai_model_label(config, model->ref) : text(TextId::NotConfigured);
+    const char *labels[] = {text(TextId::AiTranslationModel), text(TextId::AiTranslationLanguage),
+                            text(TextId::AiTranslationDisplay)};
+    const std::string values[] = {model_name, text(reader_translation::language_label(preferences.language)),
+        text(reader_translation::display_mode_label(preferences.display_mode))};
+    const int row_height = 2 * system_font::line_height() + 26;
+    const int x = g.x + PANEL_PAD;
+    const int w = g.w - 2 * PANEL_PAD;
+    for (int row = 0; row < ai_setting_count(); ++row) {
+        const int y = g.body_y + row * row_height;
+        const int left = x + list_focus::text_inset();
+        list_focus::draw(M5.Display, x, y, row_height, row == m_ai_focus);
+        system_font::draw_left(M5.Display, labels[row], left, y + 6);
+        system_font::draw_left(M5.Display, system_font::ellipsize(values[row], w - 48),
+                               left, y + system_font::line_height() + 9);
+        system_font::draw_right(M5.Display, ">", x + w - 8, y + 6);
+        M5.Display.drawFastHLine(x, y + row_height - 1, w, TFT_BLACK);
+    }
+    if (m_ai_save_failed) {
+        system_font::draw_left(M5.Display, text(TextId::ModelSaveFailed),
+                               x, g.body_y + ai_setting_count() * row_height + 10);
+    }
+}
+
 void ReaderOverlay::draw_tabs(const Geometry &g)
 {
-    const int count = m_chapters_enabled ? 3 : 2;
-    const Tab tabs[] = {Tab::Settings, Tab::Beauty, Tab::Chapters};
+    const int count = tab_count();
     const ui_locale::TextId labels[] = {ui_locale::TextId::Settings,
-        ui_locale::TextId::Beauty, ui_locale::TextId::Chapters};
+        ui_locale::TextId::Beauty, ui_locale::TextId::Chapters, ui_locale::TextId::AiReadingTab};
     M5.Display.drawFastHLine(g.x, g.tab_y, g.w, TFT_BLACK);
     const int text_y = g.tab_y + std::max(2, (g.tab_h - system_font::line_height()) / 2);
     const int marker_h = std::min(g.tab_h - 8, std::max(48, system_font::line_height() + 16));
@@ -1044,10 +1119,10 @@ void ReaderOverlay::draw_tabs(const Geometry &g)
         const int right = g.x + (i + 1) * g.w / count;
         if (i) M5.Display.drawFastVLine(left, g.tab_y, g.tab_h, TFT_BLACK);
         list_focus::draw(M5.Display, left + 10,
-            g.tab_y + (g.tab_h - marker_h) / 2, marker_h, m_tab == tabs[i]);
+            g.tab_y + (g.tab_h - marker_h) / 2, marker_h, m_tab == tab_at(i));
         const int text_left = left + 10 + list_focus::text_inset();
         const int text_right = right - 10;
-        const auto label = system_font::ellipsize(ui_locale::text(labels[i]),
+        const auto label = system_font::ellipsize(ui_locale::text(labels[static_cast<int>(tab_at(i))]),
             std::max(1, text_right - text_left));
         system_font::draw_center(M5.Display, label, (text_left + text_right) / 2,
             text_y, TFT_BLACK);
@@ -1062,6 +1137,7 @@ void ReaderOverlay::draw()
     if (m_fonts_visible) draw_fonts(g);
     else if (m_tab == Tab::Settings) draw_settings(g);
     else if (m_tab == Tab::Beauty) draw_beauty(g);
+    else if (m_tab == Tab::Ai) draw_ai(g);
     else draw_chapters(g);
     if (!m_fonts_visible) draw_tabs(g);
     M5.Display.drawRoundRect(g.x, g.y, g.w, g.h, PANEL_RADIUS, TFT_BLACK);

@@ -14,6 +14,7 @@
 #include "activities/TextInputActivity.h"
 #include "deepseek/DeepSeekConfig.h"
 #include "deepseek/DeepSeekClient.h"
+#include "deepseek/ReaderTranslation.h"
 #include "frontlight/frontlight.h"
 #include "ui/FrontlightControls.h"
 #include "map/AmapConfig.h"
@@ -485,143 +486,423 @@ private:
     }
 };
 
-class DeepSeekSettingsActivity final : public StatusBarActivity {
+const char *ai_provider_title(AiProvider provider)
+{
+    using ui_locale::TextId;
+    switch (provider) {
+    case AiProvider::Tencent: return ui_locale::text(TextId::AiTencent);
+    case AiProvider::Alibaba: return ui_locale::text(TextId::AiAlibaba);
+    default: return ui_locale::text(TextId::DeepSeek);
+    }
+}
+
+class AiSettingsActivity final : public StatusBarActivity {
 public:
-    void on_create() override { draw(true); }
+    enum class Page { Providers, Provider, Model, Inputs, Outputs, Picker, TranslationLanguage, TranslationDisplay };
+
+    explicit AiSettingsActivity(Page page = Page::Providers,
+                                AiProvider provider = AiProvider::DeepSeek,
+                                DeepSeekModel model = DeepSeekModel::Flash,
+                                std::function<void(DeepSeekModel)> pick = {})
+        : _page(page), _provider(provider), _model(model), _pick(std::move(pick))
+    {}
+
+    void on_create() override { rebuild(); draw(); }
+    bool can_standby() const override
+    {
+        return !_connection_test || _connection_test->done.load(std::memory_order_acquire);
+    }
+
+    void loop() override
+    {
+        if (_connection_test && _connection_test->done.load(std::memory_order_acquire)) {
+            const auto &result = _connection_test->result;
+            _notice = ui_locale::localize_message(result.success ? result.content : result.error);
+            _connection_test.reset();
+            draw();
+            return;
+        }
+        StatusBarActivity::loop();
+    }
 
     void on_show() override
     {
-        if (!_seen_show) {
-            _seen_show = true;
+        if (!_shown) {
+            _shown = true;
             return;
         }
-        draw(false);
+        rebuild();
+        draw();
     }
 
     bool on_touch(const TouchEvent &event) override
     {
-        if (status_bar_touch(event)) return true;
+        if (status_bar_touch(event) || _connection_test) return true;
         if (event.type == TouchEventType::Back) {
             ActivityManager::instance().pop();
             return true;
         }
-        if (event.type != TouchEventType::Tap) return false;
-        if (event.y >= HEADER_H && event.y < HEADER_H + 140) {
-            _focus = 0;
-            edit_api_key();
+        if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
+            move(event.type == TouchEventType::SwipeUp ? visible_rows() : -visible_rows());
             return true;
         }
-        if (event.y >= HEADER_H + 160 && event.y < HEADER_H + 300) {
-            _focus = 1;
-            toggle_model();
-            return true;
-        }
-        if (event.y >= HEADER_H + 320 && event.y < HEADER_H + 460) {
-            _focus = 2;
-            test_api_key();
-            return true;
+        if (event.type == TouchEventType::Tap && event.y >= HEADER_H) {
+            const int row = (event.y - HEADER_H) / row_height();
+            if (row < visible_rows() && _scroll + row < int(_rows.size())) {
+                _focus = _scroll + row;
+                activate();
+                return true;
+            }
         }
         return false;
     }
 
     bool on_key(int key) override
     {
+        if (_connection_test) return true;
         if (key == APP_KEY_BACK) {
             ActivityManager::instance().pop();
-            return true;
+        } else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            move(key == APP_KEY_UP ? -1 : 1);
+        } else if (key == APP_KEY_OK) {
+            activate();
+        } else {
+            return false;
         }
-        if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + (key == APP_KEY_DOWN ? 1 : 2)) % 3;
-            draw(false);
-            return true;
-        }
-        if (key == APP_KEY_OK) {
-            if (_focus == 0) edit_api_key();
-            else if (_focus == 1) toggle_model();
-            else test_api_key();
-            return true;
-        }
-        return false;
+        return true;
     }
 
 private:
-    bool _seen_show = false;
+    using TextId = ui_locale::TextId;
+    using Action = std::function<void()>;
+    struct Row { std::string title; std::string detail; Action action; };
+    struct ConnectionTest {
+        DeepSeekConfig config;
+        AiProvider provider = AiProvider::DeepSeek;
+        DeepSeekClientResult result;
+        std::atomic_bool done{false};
+    };
+
+    Page _page;
+    AiProvider _provider;
+    DeepSeekModel _model;
+    std::function<void(DeepSeekModel)> _pick;
+    DeepSeekConfig _config;
+    std::shared_ptr<ConnectionTest> _connection_test;
+    std::vector<Row> _rows;
     int _focus = 0;
-    std::string _message;
+    int _scroll = 0;
+    bool _shown = false;
+    std::string _notice;
+
+    static const char *text(TextId id) { return ui_locale::text(id); }
+    int row_height() const { return 2 * system_font::line_height() + 18; }
+    int visible_rows() const
+    {
+        return std::max(1, (int(M5.Display.height()) - HEADER_H - 72) / row_height());
+    }
+
+    void add(std::string title, std::string detail, Action action = {})
+    {
+        _rows.push_back({std::move(title), std::move(detail), std::move(action)});
+    }
+
+    void push(Page page, AiProvider provider, DeepSeekModel model = DeepSeekModel::Flash)
+    {
+        ActivityManager::instance().push(new AiSettingsActivity(page, provider, model));
+    }
+
+    std::string modality_labels(uint8_t mask) const
+    {
+        constexpr TextId names[] = {TextId::AiText, TextId::AiImage, TextId::AiAudio, TextId::AiVideo};
+        std::string detail;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!(mask & (1u << i))) continue;
+            if (!detail.empty()) detail += " / ";
+            detail += text(names[i]);
+        }
+        return detail.empty() ? "—" : detail;
+    }
+
+    void save_model(const AiModelConfig &model, bool adding)
+    {
+        _notice = ai_save_model(_provider, model, adding) ? "" : text(TextId::AiModelSaveError);
+    }
 
     void edit_api_key()
     {
         TextInputOptions options;
         options.unified_status_bar = true;
-        options.title = ui_locale::text(ui_locale::TextId::DeepSeekApiKey);
-        options.submit_label = ui_locale::text(ui_locale::TextId::Save);
-        options.max_bytes = 255;
+        options.title = text(TextId::AiApiKey);
+        options.submit_label = text(TextId::Save);
+        options.max_bytes = 272;
         options.start_in_chinese = false;
         options.secret = true;
-        launch_text_input(options, [](const std::string &value) {
-            if (!deepseek_config_save_api_key(value)) {
-                ESP_LOGE(TAG, "Failed to save DeepSeek API key");
+        options.validate = [this](const std::string &value) -> std::string {
+            const auto result = ai_save_api_key(_provider, value);
+            if (result == ESP_ERR_INVALID_ARG) return text(TextId::AiApiKeyInvalid);
+            if (result != ESP_OK) {
+                return std::string(text(TextId::NvsSaveFailed)) + esp_err_to_name(result);
             }
-        });
+            _notice.clear();
+            return {};
+        };
+        launch_text_input(options, {});
     }
 
-    void toggle_model()
+    void edit_field(TextId title, const std::string &initial, size_t max_bytes,
+                    std::function<void(const std::string &)> accepted)
     {
-        DeepSeekConfig config;
-        deepseek_config_load(&config);
-        deepseek_config_save_default_model(deepseek_model_toggle(config.default_model));
-        draw(false);
+        TextInputOptions options;
+        options.unified_status_bar = true;
+        options.title = text(title);
+        options.initial_text = initial;
+        options.submit_label = text(TextId::Save);
+        options.max_bytes = max_bytes;
+        options.start_in_chinese = false;
+        launch_text_input(options, std::move(accepted));
     }
 
-    void test_api_key()
+    void rebuild()
     {
+        deepseek_config_load(&_config);
+        _rows.clear();
+        if (_page == Page::Providers) {
+            for (const auto provider : {AiProvider::DeepSeek, AiProvider::Tencent, AiProvider::Alibaba}) {
+                const auto &settings = ai_provider_config(_config, provider);
+                add(ai_provider_title(provider), text(settings.api_key.empty()
+                        ? TextId::ApiKeyNotConfigured : TextId::ApiKeyConfigured),
+                    [this, provider] { push(Page::Provider, provider); });
+            }
+        } else if (_page == Page::Provider) {
+            const auto &settings = ai_provider_config(_config, _provider);
+            add(text(TextId::AiApiKey), text(settings.api_key.empty()
+                    ? TextId::NotConfigured : TextId::ConfiguredTapReplace),
+                [this] { edit_api_key(); });
+            if (_provider == AiProvider::Alibaba) {
+                add(text(TextId::AiBaseUrl), settings.base_url, [this] {
+                    edit_field(TextId::AiBaseUrl, ai_provider_config(_config, _provider).base_url,
+                               255, [this](const std::string &value) {
+                        _notice = ai_save_alibaba_url(value) ? "" : text(TextId::AiUrlInvalid);
+                    });
+                });
+            }
+            if (_provider == AiProvider::DeepSeek || _provider == AiProvider::Tencent) {
+                add(text(TextId::TestConnection), {}, [this] { test_connection(); });
+            }
+            if (_provider != AiProvider::DeepSeek) {
+                add(text(TextId::AiAddModel), {}, [this] {
+                    edit_field(TextId::AiModelId, {}, 96, [this](const std::string &value) {
+                        AiModelConfig model;
+                        model.id = value;
+                        if (!value.empty()) save_model(model, true);
+                    });
+                });
+            }
+            for (const auto &model : _config.models) {
+                if (model.provider != _provider) continue;
+                const auto ref = model.ref;
+                std::string detail = ai_protocol_name(model.protocol);
+                if (ref == _config.default_model && ai_text_chat_available(_config, model)) {
+                    detail += std::string(" / ") + text(TextId::DefaultModel);
+                }
+                add(ai_model_label(_config, ref), detail, [this, ref] { push(Page::Model, _provider, ref); });
+            }
+        } else if (_page == Page::Picker) {
+            for (const auto &model : _config.models) {
+                if (!ai_text_chat_available(_config, model)) continue;
+                const auto ref = model.ref;
+                add(ai_model_label(_config, ref), ai_provider_title(model.provider), [this, ref] {
+                    if (_pick) _pick(ref);
+                    ActivityManager::instance().pop();
+                });
+                if (ref == _model && !_shown) _focus = int(_rows.size()) - 1;
+            }
+            if (_rows.empty()) {
+                add(text(TextId::AiConfigureModel), text(TextId::AiModels),
+                    [] { launch_ai_model_settings(); });
+            }
+        } else if (_page == Page::TranslationLanguage) {
+            const auto selected = reader_translation::load_preferences().language;
+            for (unsigned i = 0; i < unsigned(reader_translation::Language::Count); ++i) {
+                const auto language = static_cast<reader_translation::Language>(i);
+                add(text(reader_translation::language_label(language)), {}, [this, language] {
+                    if (reader_translation::save_language(language)) {
+                        ActivityManager::instance().pop();
+                    } else {
+                        _notice = text(TextId::ModelSaveFailed);
+                        draw();
+                    }
+                });
+                if (language == selected && !_shown) _focus = static_cast<int>(i);
+            }
+        } else if (_page == Page::TranslationDisplay) {
+            using reader_translation::DisplayMode;
+            const auto selected = reader_translation::load_preferences().display_mode;
+            for (const auto mode : {DisplayMode::Translation, DisplayMode::TopBottom}) {
+                add(text(reader_translation::display_mode_label(mode)), {}, [this, mode] {
+                    if (reader_translation::save_display_mode(mode)) {
+                        ActivityManager::instance().pop();
+                    } else {
+                        _notice = text(TextId::ModelSaveFailed);
+                        draw();
+                    }
+                });
+                if (mode == selected && !_shown) _focus = int(_rows.size()) - 1;
+            }
+        } else if (const auto *model = ai_find_model(_config, _model)) {
+            const bool editable = _provider != AiProvider::DeepSeek;
+            if (_page == Page::Model) {
+                add(text(TextId::AiSetDefault),
+                    _config.default_model == _model && ai_text_chat_available(_config, *model)
+                        ? text(TextId::DefaultModel) : "", [this] {
+                    const auto *current = ai_find_model(_config, _model);
+                    if (!current || !ai_text_chat_available(_config, *current)) {
+                        _notice = text(TextId::AiConfigureModel);
+                    } else {
+                        _notice = deepseek_config_save_default_model(_model) ? "" : text(TextId::ModelSaveFailed);
+                    }
+                });
+                add(text(TextId::AiProtocol), ai_protocol_name(model->protocol), editable ? Action([this] {
+                    auto updated = *ai_find_model(_config, _model);
+                    updated.protocol = static_cast<AiProtocol>((unsigned(updated.protocol) + 1) % 3);
+                    save_model(updated, false);
+                }) : Action{});
+                add(text(TextId::AiInputs), modality_labels(model->input), editable ? Action([this] {
+                    push(Page::Inputs, _provider, _model);
+                }) : Action{});
+                add(text(TextId::AiOutputs), modality_labels(model->output), editable ? Action([this] {
+                    push(Page::Outputs, _provider, _model);
+                }) : Action{});
+                if (model->multimodal()) add(text(TextId::AiMultimodal), {});
+            } else {
+                constexpr TextId names[] = {TextId::AiText, TextId::AiImage, TextId::AiAudio, TextId::AiVideo};
+                const uint8_t mask = _page == Page::Inputs ? model->input : model->output;
+                for (unsigned i = 0; i < 4; ++i) {
+                    const uint8_t bit = 1u << i;
+                    add(text(names[i]), mask & bit ? text(TextId::On) : text(TextId::Off), [this, bit] {
+                        auto updated = *ai_find_model(_config, _model);
+                        auto &flags = _page == Page::Inputs ? updated.input : updated.output;
+                        flags ^= bit;
+                        save_model(updated, false);
+                    });
+                }
+            }
+        }
+        _focus = std::clamp(_focus, 0, std::max(0, int(_rows.size()) - 1));
+        keep_focus_visible();
+    }
+
+    static void connection_test_task(void *argument)
+    {
+        auto *handle = static_cast<std::shared_ptr<ConnectionTest> *>(argument);
+        auto job = std::move(*handle);
+        delete handle;
+        job->result = DeepSeekClient::validate(job->config, job->provider);
+        job->done.store(true, std::memory_order_release);
+        job.reset();
+        vTaskDelete(nullptr);
+    }
+
+    void test_connection()
+    {
+        deepseek_config_load(&_config);
+        if (ai_provider_config(_config, _provider).api_key.empty()) {
+            _notice = text(TextId::ApiKeyNotConfigured);
+            return;
+        }
         if (!ensure_wifi_configured_or_show_guide()) return;
-        DeepSeekConfig config;
-        deepseek_config_load(&config);
-        M5.Display.startWrite();
-        M5.Display.setEpdMode(epd_mode_t::epd_fast);
-        M5.Display.fillScreen(TFT_WHITE);
-        draw_header(ui_locale::text(ui_locale::TextId::DeepSeekSettings));
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::ValidatingApiKey),
-                                 M5.Display.width() / 2, 420, TFT_BLACK);
-        M5.Display.display();
-        M5.Display.endWrite();
-        M5.Display.waitDisplay();
-        DeepSeekClientResult result = DeepSeekClient::validate(config);
-        _message = ui_locale::localize_message(result.success ? result.content : result.error);
-        draw(false);
+        auto job = std::make_shared<ConnectionTest>();
+        job->config = _config;
+        job->provider = _provider;
+        auto *handle = new (std::nothrow) std::shared_ptr<ConnectionTest>(job);
+        // The validation worker can load Wi-Fi credentials from NVS.
+        if (!handle || xTaskCreatePinnedToCore(connection_test_task, "ai_key_test",
+                                               12288, handle, 4, nullptr, 0) != pdPASS) {
+            delete handle;
+            _notice = text(TextId::NetworkTaskStartFailed);
+            return;
+        }
+        _connection_test = std::move(job);
+        _notice = text(TextId::ValidatingApiKey);
     }
 
-    void draw_row(int y, const char *title, const std::string &detail, bool selected)
+    void activate()
     {
-        int width = M5.Display.width();
-        constexpr uint16_t fg = TFT_BLACK;
-        list_focus::draw(M5.Display, PAD, y, 140, selected);
-        M5.Display.drawFastHLine(PAD, y + 139, width - PAD * 2, TFT_BLACK);
-        system_font::draw_left(M5.Display, title, PAD + list_focus::text_inset(), y + 14, fg);
-        system_font::draw_left(M5.Display, detail, PAD + list_focus::text_inset(), y + 74, fg);
-        system_font::draw_right(M5.Display, ">", width - PAD - 20, y + 48, fg);
+        if (_rows.empty() || !_rows[_focus].action) return;
+        auto action = _rows[_focus].action;
+        // Picker actions may dismiss this activity.
+        if (_page == Page::Picker || _page == Page::TranslationLanguage ||
+            _page == Page::TranslationDisplay) {
+            action();
+            return;
+        }
+        action();
+        if (ActivityManager::instance().current() == this) {
+            if (!_connection_test) rebuild();
+            draw();
+        }
     }
 
-    void draw(bool quality)
+    void keep_focus_visible()
     {
-        DeepSeekConfig config;
-        bool has_key = deepseek_config_load(&config);
-        std::string key_detail = has_key ? ui_locale::text(ui_locale::TextId::ConfiguredTapReplace)
-                                         : ui_locale::text(ui_locale::TextId::NotConfigured);
-        M5.Display.startWrite();
-        M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_fast);
-        M5.Display.fillScreen(TFT_WHITE);
-        draw_header(ui_locale::text(ui_locale::TextId::DeepSeekSettings));
-        draw_row(HEADER_H, ui_locale::text(ui_locale::TextId::DeepSeekApiKey), key_detail, _focus == 0);
-        draw_row(HEADER_H + 160, ui_locale::text(ui_locale::TextId::DefaultModel), deepseek_model_label(config.default_model), _focus == 1);
-        draw_row(HEADER_H + 320, ui_locale::text(ui_locale::TextId::TestConnection), ui_locale::text(ui_locale::TextId::ValidateModelsHint), _focus == 2);
-        system_font::draw_center(M5.Display,
-                                 _message.empty() ? ui_locale::text(ui_locale::TextId::ApiKeyNvsHint) :
-                                                    system_font::ellipsize(_message, M5.Display.width() - 40),
-                                 M5.Display.width() / 2, HEADER_H + 500, TFT_BLACK);
-        M5.Display.display();
-        M5.Display.endWrite();
+        if (_focus < _scroll) _scroll = _focus;
+        if (_focus >= _scroll + visible_rows()) _scroll = _focus - visible_rows() + 1;
+        _scroll = std::clamp(_scroll, 0, std::max(0, int(_rows.size()) - visible_rows()));
+    }
+
+    void move(int delta)
+    {
+        if (_rows.empty()) return;
+        _focus = std::clamp(_focus + delta, 0, int(_rows.size()) - 1);
+        keep_focus_visible();
+        draw();
+    }
+
+    std::string title() const
+    {
+        switch (_page) {
+        case Page::Provider: return ai_provider_title(_provider);
+        case Page::Model: return ai_model_label(_config, _model);
+        case Page::Inputs: return text(TextId::AiInputs);
+        case Page::Outputs: return text(TextId::AiOutputs);
+        case Page::Picker: return text(TextId::AiChooseModel);
+        case Page::TranslationLanguage: return text(TextId::AiTranslationLanguage);
+        case Page::TranslationDisplay: return text(TextId::AiTranslationDisplay);
+        default: return text(TextId::AiModels);
+        }
+    }
+
+    void draw()
+    {
+        auto &gfx = M5.Display;
+        const int width = gfx.width();
+        const int height = row_height();
+        const int x = PAD + list_focus::text_inset();
+        const int text_width = width - x - PAD - 28;
+        gfx.startWrite();
+        gfx.setEpdMode(epd_mode_t::epd_text);
+        gfx.fillScreen(TFT_WHITE);
+        draw_header(title().c_str());
+        for (int row = 0; row < visible_rows() && _scroll + row < int(_rows.size()); ++row) {
+            const int index = _scroll + row;
+            const int y = HEADER_H + row * height;
+            const auto &item = _rows[index];
+            list_focus::draw(gfx, PAD, y, height, index == _focus);
+            system_font::draw_left(gfx, system_font::ellipsize(item.title, text_width), x, y + 6);
+            if (!item.detail.empty()) {
+                system_font::draw_left(gfx, system_font::ellipsize(item.detail, text_width),
+                                       x, y + 9 + system_font::line_height());
+            }
+            if (item.action) system_font::draw_right(gfx, ">", width - PAD, y + 6);
+            gfx.drawFastHLine(PAD, y + height - 1, width - PAD * 2, TFT_BLACK);
+        }
+        if (!_notice.empty()) {
+            system_font::draw_center(gfx, system_font::ellipsize(_notice, width - PAD * 2),
+                                     width / 2, gfx.height() - 66);
+        }
+        gfx.display();
+        gfx.endWrite();
     }
 };
 
@@ -1928,7 +2209,7 @@ private:
 
     void open_focused()
     {
-        if (_focus == 0) ActivityManager::instance().push(new DeepSeekSettingsActivity());
+        if (_focus == 0) ActivityManager::instance().push(new AiSettingsActivity());
         else if (_focus == 1) ActivityManager::instance().push(new MapSettingsActivity());
         else if (_focus == 2) launch_rss_online_settings();
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -1946,7 +2227,7 @@ private:
         AmapConfig amap;
         const bool map_configured = amap_config_load(&amap);
         const char *titles[] = {
-            text(TextId::DeepSeek), text(TextId::Map), text(TextId::RssNews),
+            text(TextId::AiModels), text(TextId::Map), text(TextId::RssNews),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(TextId::Xiaohongshu),
 #endif
@@ -1954,7 +2235,7 @@ private:
         const std::string details[] = {
             deepseek_configured
                 ? std::string(text(TextId::ApiKeyConfigured)) + ", " +
-                      deepseek_model_label(deepseek.default_model)
+                      ai_model_label(deepseek, deepseek.default_model)
                 : text(TextId::ApiKeyNotConfigured),
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
             load_rss_online_config().ready() ? text(TextId::ApiKeyConfigured) : text(TextId::ApiKeyNotConfigured),
@@ -2288,7 +2569,7 @@ private:
                   auto_standby_label(standby::auto_standby_minutes()));
 #endif
         draw_item(SETTINGS_FRONTLIGHT, text(TextId::Frontlight), std::to_string(frontlight_get_percent()) + "%");
-        std::string apps = std::string(text(TextId::DeepSeek)) + " / " + text(TextId::Map) +
+        std::string apps = std::string(text(TextId::AiModels)) + " / " + text(TextId::Map) +
             " / " + text(TextId::RssNews);
 #if CONFIG_IDF_TARGET_ESP32S31
         apps += std::string(" / ") + text(TextId::Xiaohongshu);
@@ -2368,6 +2649,27 @@ private:
 };
 
 }  // namespace
+
+void launch_ai_model_settings()
+{
+    ActivityManager::instance().push(new AiSettingsActivity());
+}
+
+void launch_reader_translation_language_picker()
+{
+    ActivityManager::instance().push(new AiSettingsActivity(AiSettingsActivity::Page::TranslationLanguage));
+}
+
+void launch_reader_translation_display_picker()
+{
+    ActivityManager::instance().push(new AiSettingsActivity(AiSettingsActivity::Page::TranslationDisplay));
+}
+
+void launch_ai_model_picker(DeepSeekModel selected, std::function<void(DeepSeekModel)> on_pick)
+{
+    ActivityManager::instance().push(new AiSettingsActivity(
+        AiSettingsActivity::Page::Picker, AiProvider::DeepSeek, selected, std::move(on_pick)));
+}
 
 void launch_settings()
 {

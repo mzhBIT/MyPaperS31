@@ -5,6 +5,9 @@
 #include "activities/ReaderBackgroundPickerActivity.h"
 #include "activities/TextInputActivity.h"
 #include "activities/ReaderOverlay.h"
+#include "activities/ReaderTranslationActivity.h"
+#include "deepseek/ReaderTranslation.h"
+#include "ui/ReaderTextSelection.h"
 #include "ui/ReaderAutoPage.h"
 #include "ui/ReaderPageAnimation.h"
 #include "activities/SettingActivity.h"
@@ -1411,6 +1414,7 @@ public:
         }
         poll_news_load();
         if (poll_article_image_loader()) return;
+        if (_selection.active()) { _selection.poll(); return; }
         if (_source_list_pending && !_news_load && !_source_menu_open && show_source_filter())
             start_news_load(NewsLoadKind::Open);
         if (_article_images_need_redraw && _view == View::Article &&
@@ -1444,7 +1448,8 @@ public:
         return _view == View::Article && !bing_wallpaper_mode()
             ? reader_book_cover_path(ReaderProfile::Rss) : nullptr;
     }
-    void on_standby_enter() override { _auto_page.reset(); }
+    void on_hide() override { _selection.dismiss(); }
+    void on_standby_enter() override { on_hide(); _auto_page.reset(); }
     void on_standby_resume() override { _auto_page.reset(); }
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
     bool on_cover_home_key() override { return _view == View::Article && on_key(APP_KEY_BACK); }
@@ -1452,9 +1457,15 @@ public:
         if (_view != View::Article || bing_wallpaper_mode()) return false;
         return on_key(_reader_overlay.visible() ? APP_KEY_BACK : APP_KEY_EXTRA);
     }
+    bool on_ai_key() override {
+        if (_entry != Entry::Feeds || _view != View::Article || _reader_overlay.visible()) return false;
+        translate_article();
+        return true;
+    }
     bool on_key(int key) override
     {
         _auto_page.reset();
+        if (_selection.handle_key(key)) return true;
         if (_feed_menu!=FeedMenu::None) return feed_menu_key(key);
         if (_source_menu_open) return source_menu_key(key);
         if (show_source_filter() && key == APP_KEY_EXTRA) {
@@ -1507,6 +1518,7 @@ public:
     bool on_touch(const TouchEvent &event) override
     {
         _auto_page.reset();
+        if (_selection.handle_touch(event)) return true;
         if (_feed_menu!=FeedMenu::None) return feed_menu_touch(event);
         if (_source_menu_open) return source_menu_touch(event);
         if (show_source_filter() && event.type == TouchEventType::Tap) {
@@ -1577,6 +1589,10 @@ public:
                 if (event.x < w / 3) switch_bing_wallpaper(-1);
                 else if (event.x > (w * 2) / 3) switch_bing_wallpaper(1);
                 else begin_wallpaper_save();
+                return true;
+            }
+            if (event.type == TouchEventType::LongPress) {
+                select_article_text(event.x, event.y);
                 return true;
             }
             const int swipe_page=reader_swipe_page_direction(event);
@@ -1884,7 +1900,14 @@ private:
     std::string _news_cursor;
     std::shared_ptr<NewsLoad> _news_load;
     std::unique_ptr<RssItem> _news_article;
+    struct ArticleTextRange { size_t first, end; };
+    struct ArticleTranslation { ArticleTextRange range; std::string text; };
     std::vector<EpubContentBlock> _article_body;
+    std::vector<ArticleTranslation> _article_translations;
+    std::string _translated_article_title;
+    std::vector<size_t> _comparison_starts;
+    int _comparison_divider_y = 0;
+    int _comparison_translation_y = 0;
     RssImageMode _news_article_mode = RssImageMode::NasGray4;
     int64_t _news_error_until = 0;
     bool _news_brief = false;
@@ -1906,6 +1929,7 @@ private:
     int64_t _image_task_retry_at = 0;
     std::vector<RssImageRef> _pending_image_refs;
     ReaderOverlay _reader_overlay;
+    ui::ReaderTextSelection _selection;
     int _swipe_animation=0;
     ReaderAutoPage _auto_page;
     ReaderFrameCache _article_frame;
@@ -3341,8 +3365,88 @@ private:
         show_item();
     }
 
+    bool has_article_translation() const
+    {
+        return !_translated_article_title.empty() || !_article_translations.empty();
+    }
+
+    void clear_article_translation()
+    {
+        _translated_article_title.clear();
+        _article_translations.clear();
+    }
+
+    void apply_article_translation(const std::vector<ArticleTextRange> &ranges, bool includes_title,
+                                   std::vector<std::string> sections)
+    {
+        const size_t body_start = includes_title ? 1 : 0;
+        if (sections.size() != body_start + ranges.size()) return;
+        clear_article_translation();
+        if (includes_title) _translated_article_title = std::move(sections.front());
+        _article_translations.reserve(ranges.size());
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            _article_translations.push_back({ranges[i], std::move(sections[body_start + i])});
+        }
+        g_page = 0;
+    }
+
+    void translate_article()
+    {
+        if (g_focus < 0 || g_focus >= static_cast<int>(g_items.size())) return;
+        _selection.dismiss(false);
+        _auto_page.reset();
+        if (has_article_translation()) {
+            clear_article_translation();
+            rebuild_article_lines(true);
+            draw_article();
+            return;
+        }
+
+        const auto &article = selected_article();
+        const auto title = trim_copy(article.title);
+        const bool includes_title = !title.empty();
+        std::vector<std::string> sections;
+        if (includes_title) sections.push_back(title);
+        std::vector<ArticleTextRange> ranges;
+        for (size_t i = 0; i < _article_body.size();) {
+            if (_article_body[i].type != EpubContentBlockType::Text) {
+                ++i;
+                continue;
+            }
+            const size_t first = i;
+            std::string section = _article_body[i++].text;
+            constexpr size_t section_bytes = 1400;
+            while (i < _article_body.size() && _article_body[i].type == EpubContentBlockType::Text &&
+                   !_article_body[i].heading &&
+                   section.size() + _article_body[i].text.size() + 2 <= section_bytes) {
+                if (!section.empty()) section += "\n\n";
+                section += _article_body[i++].text;
+            }
+            if (section.find_first_not_of(" \t\r\n") != std::string::npos) {
+                ranges.push_back({first, i});
+                sections.push_back(std::move(section));
+            }
+        }
+        if (ranges.empty()) {
+            const auto plain = normalize_article_text(article.text);
+            if (!plain.empty()) {
+                ranges.push_back({_article_body.size(), _article_body.size()});
+                sections.push_back(plain);
+            }
+        }
+        if (_image_load_busy) _cancel_image_load = true;
+        const auto generation = _article_generation;
+        launch_reader_translation(std::move(sections),
+            [this, ranges = std::move(ranges), includes_title, generation](std::vector<std::string> results) {
+                if (_view == View::Article && generation == _article_generation) {
+                    apply_article_translation(ranges, includes_title, std::move(results));
+                }
+            });
+    }
+
     void show_item()
     {
+        clear_article_translation();
         if (_image_load_busy) _cancel_image_load = true;
         ++_article_generation;
         const auto &article = selected_article();
@@ -3394,88 +3498,107 @@ private:
         ts.line_spacing = rs.line_spacing;
         ts.letter_spacing = rs.letter_spacing;
         reader_text_renderer().begin(ts);
-        std::vector<document_layout::Block> blocks;
+        using document_layout::Block;
+        using document_layout::BlockType;
+        using Blocks = std::vector<Block>;
+        Blocks blocks;
         uint64_t content_position = 0;
-        auto append_paragraphs = [&](const std::string &text, bool heading,
-                                     int final_gap, bool allow_indent) {
-            const size_t first_block = blocks.size();
+        auto append_paragraphs = [&](Blocks &destination, const std::string &text,
+                                     bool heading, int final_gap, bool allow_indent) {
+            const size_t first_block = destination.size();
             size_t start = 0;
             while (start <= text.size()) {
                 size_t end = text.find('\n', start);
                 if (end == std::string::npos) end = text.size();
-                std::string paragraph = trim_copy(text.substr(start, end - start));
+                auto paragraph = trim_copy(text.substr(start, end - start));
                 if (!paragraph.empty()) {
-                    document_layout::Block block;
-                    block.type = document_layout::BlockType::Paragraph;
+                    Block block;
                     block.text = std::move(paragraph);
                     block.content_position = content_position + start;
-                    block.blank_before = 0;
                     block.blank_after = 0;
                     block.heading = heading;
                     block.heading_level = heading ? 1 : 0;
                     block.allow_first_line_indent = !heading && allow_indent;
                     block.paragraph_spacing_after = !heading && allow_indent;
-                    blocks.push_back(std::move(block));
+                    destination.push_back(std::move(block));
                 }
                 if (end == text.size()) break;
                 start = end + 1;
             }
-            if (blocks.size() > first_block) {
-                blocks.back().blank_after = final_gap;
-            }
+            if (destination.size() > first_block) destination.back().blank_after = final_gap;
             content_position += text.size() + 1;
         };
-
-        append_paragraphs(item.title, true, 0, false);
-        if (!item.date.empty()) append_paragraphs(beijing_date(item.date), false, 1, false);
         auto append_image = [&](const ArticleImage &image) {
-            document_layout::Block block;
-            block.type = document_layout::BlockType::Image;
+            Block block;
+            block.type = BlockType::Image;
             block.resource = image.url;
             block.content_position = content_position++;
             block.blank_after = 0;
             blocks.push_back(std::move(block));
         };
-        // Keep enclosure-only images at the beginning; inline images keep their
-        // exact position between the parsed text blocks.
-        for (const auto &image : g_article_images) {
-            if (std::none_of(_article_body.begin(), _article_body.end(), [&](const auto &body) {
-                    return body.type == EpubContentBlockType::Image && body.href == image.source_url;
-                })) append_image(image);
-        }
-        bool has_body_text = false;
-        for (const auto &body : _article_body) {
-            if (body.type == EpubContentBlockType::Image) {
-                const auto image = std::find_if(g_article_images.begin(), g_article_images.end(),
-                    [&](const auto &entry) { return entry.source_url == body.href; });
-                if (image != g_article_images.end()) append_image(*image);
-            } else if (body.type == EpubContentBlockType::Text) {
-                document_layout::Block block;
-                block.text = body.text;
-                block.styles = body.styles;
-                block.content_position = content_position;
-                block.blank_before = body.blank_before;
-                block.blank_after = body.blank_after;
-                block.heading = body.heading;
-                block.heading_level = body.heading_level;
-                block.alignment = body.heading && body.alignment == ParagraphAlignment::Automatic
-                    ? ParagraphAlignment::Start : body.alignment;
-                block.allow_first_line_indent = !body.heading;
-                block.paragraph_spacing_after = !body.heading;
-                content_position += body.text.size() + 1;
-                blocks.push_back(std::move(block));
-                has_body_text = true;
-            } else if (body.type == EpubContentBlockType::HorizontalRule) {
-                document_layout::Block block;
-                block.type = document_layout::BlockType::HorizontalRule;
-                block.content_position = content_position++;
-                blocks.push_back(std::move(block));
+        auto append_text = [&](Blocks &destination, std::string text, const EpubContentBlock *source,
+                               bool preserve_inline_styles) {
+            Block block;
+            block.text = std::move(text);
+            block.content_position = content_position;
+            content_position += block.text.size() + 1;
+            if (source) {
+                block.blank_before = source->blank_before;
+                block.blank_after = source->blank_after;
+                block.heading = source->heading;
+                block.heading_level = source->heading_level;
+                block.alignment = source->alignment;
+                if (preserve_inline_styles) block.styles = source->styles;
             }
-        }
-        if (!has_body_text) {
-            const auto &body = item.text.empty() ? item.link : item.text;
-            append_paragraphs(normalize_article_text(body), false, 1, true);
-        }
+            if (block.heading && block.alignment == ParagraphAlignment::Automatic) {
+                block.alignment = ParagraphAlignment::Start;
+            }
+            block.allow_first_line_indent = !block.heading;
+            block.paragraph_spacing_after = !block.heading;
+            destination.push_back(std::move(block));
+        };
+        auto append_original = [&](size_t first, size_t end) {
+            for (; first < end; ++first) {
+                const auto &body = _article_body[first];
+                if (body.type == EpubContentBlockType::Image) {
+                    const auto image = std::find_if(g_article_images.begin(), g_article_images.end(),
+                        [&](const auto &entry) { return entry.source_url == body.href; });
+                    if (image != g_article_images.end()) append_image(*image);
+                } else if (body.type == EpubContentBlockType::Text) {
+                    append_text(blocks, body.text, &body, true);
+                } else if (body.type == EpubContentBlockType::HorizontalRule) {
+                    Block block;
+                    block.type = BlockType::HorizontalRule;
+                    block.content_position = content_position++;
+                    blocks.push_back(std::move(block));
+                }
+            }
+        };
+        auto append_translation = [&](Blocks &destination, const ArticleTranslation &group) {
+            const EpubContentBlock *source = group.range.first < group.range.end
+                ? &_article_body[group.range.first] : nullptr;
+            for (size_t start = 0; start < group.text.size();) {
+                size_t end = group.text.find('\n', start);
+                if (end == std::string::npos) end = group.text.size();
+                auto line = trim_copy(group.text.substr(start, end - start));
+                if (!line.empty()) {
+                    append_text(destination, std::move(line), source, false);
+                    source = nullptr;
+                }
+                start = end + 1;
+            }
+        };
+
+        auto append_enclosures = [&] {
+            // Enclosures precede the article. Inline images retain their source position.
+            for (const auto &image : g_article_images) {
+                if (std::none_of(_article_body.begin(), _article_body.end(), [&](const auto &body) {
+                        return body.type == EpubContentBlockType::Image && body.href == image.source_url;
+                    })) append_image(image);
+            }
+        };
+        const auto date = beijing_date(item.date);
+        const auto &title = _translated_article_title.empty() ? item.title : _translated_article_title;
 
         int line_height = reader_text_renderer().lineHeight();
         if (line_height <= 0) line_height = 48;
@@ -3506,13 +3629,113 @@ private:
             }
             return false;
         };
-        g_article_pages = document_layout::paginate(blocks, options);
+        const bool was_comparing = !_comparison_starts.empty();
+        const bool compare = has_article_translation() &&
+            reader_translation::load_preferences().display_mode == reader_translation::DisplayMode::TopBottom;
+        _comparison_starts.clear();
+        if (compare) {
+            constexpr int pane_gap = 22;
+            const int pane_height = std::max(1, (content_height(rs) - pane_gap) / 2);
+            const int top = article_header_height() + rs.margin_top;
+            _comparison_divider_y = top + pane_height + pane_gap / 2;
+            _comparison_translation_y = top + pane_height + pane_gap;
+            options.content_height = pane_height;
 
-        int pages = article_page_count();
-        if (reset_page) g_page = 0;
+            Blocks translated;
+            append_paragraphs(blocks, item.title, true, 0, false);
+            append_paragraphs(translated, title, true, 0, false);
+            align_comparison_titles(blocks, translated, options);
+            append_paragraphs(blocks, date, false, 1, false);
+            append_paragraphs(translated, date, false, 1, false);
+            append_enclosures();
+
+            // Each group owns both versions of the same passage. Advance to the next group
+            // together, even if the text on one side takes more pages to fit.
+            g_article_pages.clear();
+            if (_article_translations.empty()) {
+                append_original(0, _article_body.size());
+                append_comparison_pages(document_layout::paginate(blocks, options),
+                                        document_layout::paginate(translated, options));
+            }
+            size_t index = 0;
+            for (size_t group_index = 0; group_index < _article_translations.size(); ++group_index) {
+                const auto &group = _article_translations[group_index];
+                const bool last = group_index + 1 == _article_translations.size();
+                const size_t end = last ? _article_body.size() : group.range.end;
+                append_original(index, end);
+                if (group.range.first == group.range.end) {
+                    append_paragraphs(blocks, normalize_article_text(item.text), false, 1, true);
+                }
+                append_translation(translated, group);
+                append_comparison_pages(document_layout::paginate(blocks, options),
+                                        document_layout::paginate(translated, options));
+                blocks.clear();
+                translated.clear();
+                index = end;
+            }
+        } else {
+            append_paragraphs(blocks, title, true, 0, false);
+            append_paragraphs(blocks, date, false, 1, false);
+            append_enclosures();
+            if (_article_translations.empty()) {
+                append_original(0, _article_body.size());
+                if (std::none_of(_article_body.begin(), _article_body.end(), [](const auto &body) {
+                        return body.type == EpubContentBlockType::Text;
+                    })) {
+                    const auto &body = item.text.empty() ? item.link : item.text;
+                    append_paragraphs(blocks, normalize_article_text(body), false, 1, true);
+                }
+            } else {
+                size_t index = 0;
+                for (const auto &group : _article_translations) {
+                    append_original(index, group.range.first);
+                    append_translation(blocks, group);
+                    index = group.range.end;
+                }
+                append_original(index, _article_body.size());
+            }
+            g_article_pages = document_layout::paginate(blocks, options);
+        }
+
+        const int pages = article_page_count();
+        if (reset_page || was_comparing != compare) g_page = 0;
         else if (g_page >= pages) g_page = pages - 1;
-        ESP_LOGI(TAG, "article layout blocks=%u pages=%d images=%u",
-                 (unsigned)blocks.size(), pages, (unsigned)g_article_images.size());
+        ESP_LOGI(TAG, "article layout pages=%d images=%u comparison=%d",
+                 pages, (unsigned)g_article_images.size(), compare ? 1 : 0);
+    }
+
+    static void align_comparison_titles(std::vector<document_layout::Block> &original,
+                                        std::vector<document_layout::Block> &translation,
+                                        const document_layout::Options &options)
+    {
+        if (original.empty() || translation.empty()) return;
+        const auto title_lines = [&](const auto &blocks) {
+            int lines = 0;
+            for (const auto &block : blocks) {
+                lines += static_cast<int>(
+                    options.layout_paragraph(options.text_context, block.text, options.content_width, 0).size());
+            }
+            return lines;
+        };
+        const int difference = title_lines(original) - title_lines(translation);
+        if (difference > 0) translation.back().blank_after += difference;
+        else if (difference < 0) original.back().blank_after -= difference;
+    }
+
+    void append_comparison_pages(document_layout::Pages original, document_layout::Pages translation)
+    {
+        const size_t count = std::max(original.size(), translation.size());
+        for (size_t i = 0; i < count; ++i) {
+            document_layout::Page page;
+            if (i < original.size()) page = std::move(original[i]);
+            _comparison_starts.push_back(page.size());
+            if (i < translation.size()) {
+                auto &translated = translation[i];
+                page.reserve(page.size() + translated.size());
+                for (auto &part : translated) page.push_back(std::move(part));
+            }
+            g_article_pages.push_back(std::move(page));
+        }
     }
 
     bool bing_wallpaper_mode() const
@@ -3801,7 +4024,8 @@ private:
         ReaderStyle rs = reader_style_get(ReaderProfile::Rss);
         int lh = reader_text_renderer().lineHeight();
         if (lh <= 0) lh = 48;
-        int y = cursor ? *cursor : article_header_height() + rs.margin_top;
+        const int top = article_header_height() + rs.margin_top;
+        int y = cursor ? *cursor : top;
         const int content_width = std::max(100, (int)gfx.width() - rs.margin_left - rs.margin_right);
         auto draw_underline = [&](int ux, int uy, int uw, int line_height) {
             ReaderStyle style = reader_style_get(ReaderProfile::Rss);
@@ -3835,10 +4059,28 @@ private:
         if (!cursor && !page_text.empty()) reader_text_renderer().preparePage(page_text);
 
         if (page) {
+            const bool compare = static_cast<size_t>(page_index) < _comparison_starts.size();
+            const size_t translation_start = compare ? _comparison_starts[page_index] : page->size();
+            int32_t clip_x = 0, clip_y = 0, clip_w = 0, clip_h = 0;
+            auto clip_pane = [&](bool lower) {
+                const int start = lower ? _comparison_translation_y : top;
+                const int end = lower ? top + content_height(rs) : _comparison_divider_y;
+                const int32_t clipped_y = std::max<int32_t>(clip_y, start);
+                gfx.setClipRect(clip_x, clipped_y, clip_w,
+                    std::max<int32_t>(0, std::min<int32_t>(clip_y + clip_h, end) - clipped_y));
+            };
+            if (compare) {
+                gfx.getClipRect(&clip_x, &clip_y, &clip_w, &clip_h);
+                clip_pane(first >= translation_start);
+            }
             CooperativeYield cooperative_yield;
             const size_t end = cursor ? std::min(page->size(), first + 1) : page->size();
             for (size_t i = first; i < end; ++i) {
                 cooperative_yield.ifDue();
+                if (compare && i == translation_start) {
+                    y = _comparison_translation_y;
+                    clip_pane(true);
+                }
                 const auto &layout_item = (*page)[i];
                 if (layout_item.type == document_layout::PageItemType::Text) {
                     if (!layout_item.text.empty()) {
@@ -3891,12 +4133,14 @@ private:
                     y += layout_item.height;
                 }
             }
+            if (compare) gfx.setClipRect(clip_x, clip_y, clip_w, clip_h);
         }
         if (cursor) *cursor = y;
     }
 
     void draw_article(int direction = 0)
     {
+        _selection.dismiss(false);
         _article_images_need_redraw = false;
         if (direction && _image_load_busy && _image_load_generation == _article_generation &&
             _image_load_page != g_page && !_cancel_image_load && page_has_pending_images(g_page))
@@ -3916,6 +4160,11 @@ private:
         if (!imported) reader_background_draw(M5.Display, M5.Display.width(), M5.Display.height(), ReaderProfile::Rss);
         if (article_header_visible() || _reader_overlay.visible()) draw_topbar(status_title());
         if (!imported) draw_article_content(M5.Display, g_page);
+        if (!_comparison_starts.empty()) {
+            const auto style = reader_style_get(ReaderProfile::Rss);
+            M5.Display.drawFastHLine(style.margin_left, _comparison_divider_y,
+                                    content_width(style), TFT_BLACK);
+        }
         char pct[24];
         int pages = article_page_count();
         std::snprintf(pct, sizeof(pct), "%d/%d", g_page + 1, pages);
@@ -3930,6 +4179,46 @@ private:
         M5.Display.display();
         M5.Display.endWrite();
         if (mode != default_mode) M5.Display.setEpdMode(default_mode);
+    }
+
+    void select_article_text(int x, int y)
+    {
+        if (g_page < 0 || static_cast<size_t>(g_page) >= g_article_pages.size()) return;
+        const ReaderStyle style = reader_style_get(ReaderProfile::Rss);
+        const auto &page = g_article_pages[g_page];
+        size_t first = 0;
+        size_t stop = page.size();
+        int top = article_header_height() + style.margin_top;
+        int bottom = top + content_height(style);
+        if (static_cast<size_t>(g_page) < _comparison_starts.size()) {
+            if (y >= _comparison_translation_y) {
+                first = _comparison_starts[g_page];
+                top = _comparison_translation_y;
+            } else {
+                stop = _comparison_starts[g_page];
+                bottom = _comparison_divider_y;
+            }
+        }
+        if (y < top || y >= bottom) return;
+        auto &renderer = reader_text_renderer();
+        const int line_height = renderer.lineHeight() > 0 ? renderer.lineHeight() : 48;
+        int row = top;
+        CooperativeYield cooperative;
+        for (size_t i = first; i < stop && row < bottom; ++i) {
+            cooperative.ifDue();
+            const auto &item = page[i];
+            const bool text_or_space = item.type == document_layout::PageItemType::Text ||
+                                       item.type == document_layout::PageItemType::Space;
+            const int height = item.height > 0 || !text_or_space ? item.height : line_height;
+            if (item.type == document_layout::PageItemType::Text && !item.text.empty()) {
+                const int extent = item.justify ? item.width : renderer.measureUtf8Styled(item.text, item.styles);
+                _selection.add_line(item.text, item.styles, style.margin_left + item.aligned_offset(extent),
+                    row, std::min(height, bottom - row), item.justify ? item.width : 0,
+                    false, item.soft_wrap);
+            }
+            row += height;
+        }
+        _selection.begin(x, y, true);
     }
 
     void next_article_page()
@@ -3980,6 +4269,8 @@ private:
             }
             if (_image_load_busy) _cancel_image_load = true;
             _article_body.clear();
+            clear_article_translation();
+            _comparison_starts.clear();
             _view = View::Items;
             redraw_list();
             return true;

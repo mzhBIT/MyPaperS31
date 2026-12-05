@@ -2,6 +2,8 @@
 #include "activities/ActivityManager.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
 #include "activities/ReaderOverlay.h"
+#include "ui/ReaderTextSelection.h"
+#include "utils/CooperativeYield.h"
 #include "ui/ReaderAutoPage.h"
 #include "ui/ReaderPageAnimation.h"
 #include "ui/ReaderOpening.h"
@@ -461,6 +463,7 @@ public:
     }
 
     void on_hide() override {
+        _selection.dismiss();
         tick_weread_active_time();
         _weread_visible = false;
         _weread_session.allow_io(false);
@@ -479,6 +482,7 @@ public:
 
     void loop() override
     {
+        if (_selection.active()) { _selection.poll(); tick_weread_active_time(); return; }
         const bool allowed = _ok && !_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending &&
             (_page_index + 1 < _page_count || _spine_index + 1 < g_epub.spine_count());
@@ -509,6 +513,7 @@ public:
     bool on_key(int key) override
     {
         _auto_page.reset();
+        if (_selection.handle_key(key)) return true;
         note_weread_reader_activity();
         int w = M5.Display.width();
         int h = M5.Display.height();
@@ -566,6 +571,7 @@ public:
     bool on_touch(const TouchEvent &event) override
     {
         _auto_page.reset();
+        if (_selection.handle_touch(event)) return true;
         note_weread_reader_activity();
         int w = M5.Display.width();
         int h = M5.Display.height();
@@ -602,8 +608,7 @@ public:
             return true;
         }
         if (event.type == TouchEventType::LongPress) {
-            _overlay.open(ReaderOverlay::Tab::Chapters);
-            _overlay.redraw();
+            select_text(event.x, event.y);
             return true;
         }
         if (!_ok) return false;
@@ -2998,6 +3003,37 @@ private:
         return item.aligned_offset(extent);
     }
 
+    void select_text(int x, int y)
+    {
+        if (!_ok || _page_index < 0 || static_cast<size_t>(_page_index) >= _pages.size() ||
+            x < content_x() || x >= content_x() + content_width() ||
+            y < content_y() || y >= content_y() + content_height()) return;
+        const auto &page = _pages[static_cast<size_t>(_page_index)];
+        if (page.empty()) return;
+        auto &renderer = reader_text_renderer();
+        const bool vertical = page.front().vertical;
+        const int line_height = renderer.lineHeight() > 0 ? renderer.lineHeight() : 48;
+        int row = content_y(), right = content_x() + content_width();
+        CooperativeYield cooperative;
+        for (const auto &item : page) {
+            if (vertical ? right <= content_x() : row >= M5.Display.height()) break;
+            cooperative.ifDue();
+            const int height = item.height > 0 ? item.height : line_height;
+            if (item.type == PageItemType::Text) {
+                const int axis = text_axis_offset(renderer, item);
+                const int justify = item.justify && (!vertical || item.alignment == ParagraphAlignment::Justify)
+                    ? item.width : 0;
+                _selection.add_line(item.text, item.styles,
+                    vertical ? right - height : content_x() + axis,
+                    vertical ? content_y() + axis : row,
+                    height, justify, vertical, item.soft_wrap);
+            }
+            right -= item.type == PageItemType::Image ? item.width : height;
+            row += item.height > 0 || item.type != PageItemType::Space ? item.height : line_height;
+        }
+        _selection.begin(x, y);
+    }
+
     bool footnote_at(int touch_x, int touch_y,
                      document_layout::PageItem::FootnoteRef *result)
     {
@@ -3614,6 +3650,7 @@ private:
 
     void redraw(int w, int h)
     {
+        _selection.dismiss(false);
         // A queued display consumes _buf asynchronously. Do not overwrite it
         // before its target snapshot and physical commit are complete.
         M5.Display.waitDisplay();
@@ -3690,6 +3727,7 @@ private:
 
     void redraw_all(epd_mode_t mode = epub_reader_epd_mode())
     {
+        _selection.dismiss(false);
         M5.Display.waitDisplay();
         int w = M5.Display.width();
         int h = M5.Display.height();
@@ -3730,6 +3768,7 @@ private:
     }
 
     ReaderOverlay _overlay;
+    ui::ReaderTextSelection _selection;
     ReaderAutoPage _auto_page;
     int _page_turn_direction = 0;
 };

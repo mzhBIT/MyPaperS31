@@ -29,6 +29,7 @@ public:
     // arbitrary app's UP/DOWN focus keys or send BOOT to an unrelated action.
     virtual bool on_navigation_key(int /*direction*/) { return false; }
     virtual bool on_reader_menu_key() { return false; }
+    virtual bool on_ai_key() { return false; }
     virtual bool on_cover_home_key() { return false; }
     // Dedicated volume keys must not be interpreted as focus/page navigation.
     // Return true after applying the delta and updating this page's volume UI.

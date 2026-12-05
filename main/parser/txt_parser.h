@@ -14,6 +14,7 @@ struct TxtPageLine {
     uint16_t x_offset = 0;
     uint16_t height = 0;
     bool justify = false;
+    bool soft_wrap = false;
 };
 
 struct TxtPage {

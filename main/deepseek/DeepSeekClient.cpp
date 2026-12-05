@@ -1,5 +1,6 @@
 #include "deepseek/DeepSeekClient.h"
 
+#include "weread/WereadJson.h"
 #include "wifi/wifi_setting.h"
 #include "wifi/WifiRequestPowerGuard.h"
 
@@ -22,8 +23,7 @@
 namespace {
 
 constexpr const char *TAG = "DEEPSEEK_API";
-constexpr const char *CHAT_URL = "https://api.deepseek.com/chat/completions";
-constexpr const char *MODELS_URL = "https://api.deepseek.com/models";
+constexpr int HTTP_TIMEOUT_MS = 30000;
 // A 4 MiB source image expands to about 5.34 MiB in Base64. This remains well
 // under DeepSeek's 48 MiB inline limit while keeping PSRAM use bounded.
 constexpr size_t MAX_REQUEST_BYTES = 6 * 1024 * 1024;
@@ -81,9 +81,10 @@ bool retryable_connect(esp_err_t error, const TransportFailure &failure)
                               error == ESP_ERR_HTTP_WRITE_DATA)));
 }
 
-esp_http_client_handle_t open_connection(const DeepSeekConfig &config, const char *url,
+esp_http_client_handle_t open_connection(const std::string &api_key, AiProtocol protocol, bool streaming,
+                                         const char *url,
                                          esp_http_client_method_t method, size_t body_bytes,
-                                         const volatile bool *cancel, ConnectionTrace *trace,
+                                         const std::atomic_bool *cancel, ConnectionTrace *trace,
                                          DeepSeekClientResult *result)
 {
     constexpr unsigned attempts = 2;
@@ -96,17 +97,18 @@ esp_http_client_handle_t open_connection(const DeepSeekConfig &config, const cha
         wifi_ps_type_t ps = WIFI_PS_NONE;
         const auto sta = esp_wifi_sta_get_ap_info(&ap);
         const auto ps_error = esp_wifi_get_ps(&ps);
-        ESP_LOGI(TAG, "%s connect: attempt=%u/%u IPv4 TLS1.2 HTTP/1.1 STA=%s rssi=%d ps=%d/%s internal=%u largest=%u PSRAM=%u",
-                 trace->operation, attempt, attempts, esp_err_to_name(sta), int(ap.rssi), int(ps),
+        ESP_LOGI(TAG, "%s connect: attempt=%u/%u timeout=%d ms IPv4 TLS1.2 HTTP/1.1 STA=%s rssi=%d ps=%d/%s internal=%u largest=%u PSRAM=%u",
+                 trace->operation, attempt, attempts, HTTP_TIMEOUT_MS, esp_err_to_name(sta), int(ap.rssi), int(ps),
                  esp_err_to_name(ps_error), unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                  unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         esp_http_client_config_t http_config = {};
         http_config.url = url;
         http_config.method = method;
-        http_config.timeout_ms = 30000;
+        http_config.timeout_ms = HTTP_TIMEOUT_MS;
         http_config.crt_bundle_attach = esp_crt_bundle_attach;
-        http_config.user_agent = "MyPaper DeepSeek";
+        http_config.user_agent = "MyPaper AI";
+        http_config.disable_auto_redirect = true;
         http_config.addr_type = HTTP_ADDR_TYPE_INET;
         http_config.tls_version = ESP_HTTP_CLIENT_TLS_VER_TLS_1_2;
 #if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MBEDTLS_SSL_ALPN
@@ -119,12 +121,27 @@ esp_http_client_handle_t open_connection(const DeepSeekConfig &config, const cha
         http_config.user_data = trace;
         auto client = esp_http_client_init(&http_config);
         if (!client) { result->error = "Failed to create HTTPS client"; return nullptr; }
-        const std::string authorization = "Bearer " + config.api_key;
-        esp_http_client_set_header(client, "Authorization", authorization.c_str());
+        esp_err_t auth_result;
+        if (protocol == AiProtocol::Messages) {
+            auth_result = esp_http_client_set_header(client, "x-api-key", api_key.c_str());
+            if (auth_result == ESP_OK) {
+                auth_result = esp_http_client_set_header(client, "anthropic-version", "2023-06-01");
+            }
+        } else {
+            const std::string authorization = "Bearer " + api_key;
+            auth_result = esp_http_client_set_header(client, "Authorization", authorization.c_str());
+        }
+        if (auth_result != ESP_OK) {
+            ESP_LOGW(TAG, "%s authentication header setup failed: %s",
+                     trace->operation, esp_err_to_name(auth_result));
+            result->error = std::string("HTTPS request failed: ") + esp_err_to_name(auth_result);
+            esp_http_client_cleanup(client);
+            return nullptr;
+        }
         esp_http_client_set_header(client, "Connection", "close");
         if (method == HTTP_METHOD_POST) {
             esp_http_client_set_header(client, "Content-Type", "application/json");
-            esp_http_client_set_header(client, "Accept", "text/event-stream");
+            esp_http_client_set_header(client, "Accept", streaming ? "text/event-stream" : "application/json");
         }
         const auto err = esp_http_client_open(client, static_cast<int>(body_bytes));
         if (err == ESP_OK) { result->error.clear(); return client; }
@@ -215,59 +232,299 @@ bool base64_image(const std::string &path, std::string *encoded, std::string *er
     return ok;
 }
 
-bool encoded_message(const DeepSeekMessage &message, std::string *out, std::string *error)
+bool encoded_message(const DeepSeekMessage &message, const AiModelConfig &model,
+                     std::string *out, std::string *error)
 {
+    *out = "{\"role\":\"" + json_escape(message.role) + "\",\"content\":";
+    const auto text = json_escape(message.content);
     if (message.image_path.empty()) {
-        *out = "{\"role\":\"" + json_escape(message.role) +
-               "\",\"content\":\"" + json_escape(message.content) + "\"}";
+        *out += "\"" + text + "\"}";
         return true;
+    }
+    if (!ai_supports_chat_image(model)) {
+        *error = "This model does not accept images";
+        return false;
     }
     std::string image;
     if (!base64_image(message.image_path, &image, error)) return false;
-    *out = "{\"role\":\"" + json_escape(message.role) + "\",\"content\":[{\"type\":\"text\",\"text\":\"" +
-           json_escape(message.content) + "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" +
-           image + "\"}}]}";
+    switch (model.protocol) {
+    case AiProtocol::Responses:
+        *out += "[{\"type\":\"input_text\",\"text\":\"" + text +
+                "\"},{\"type\":\"input_image\",\"image_url\":\"" + image + "\"}]}";
+        break;
+    case AiProtocol::Messages: {
+        const auto data = image.find(',') + 1;
+        *out += "[{\"type\":\"text\",\"text\":\"" + text +
+                "\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"";
+        *out += image_mime_type(message.image_path);
+        *out += "\",\"data\":\"";
+        out->append(image, data, std::string::npos);
+        *out += "\"}}]}";
+        break;
+    }
+    default:
+        *out += "[{\"type\":\"text\",\"text\":\"" + text +
+                "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + image + "\"}}]}";
+        break;
+    }
     return true;
 }
 
-bool build_request(DeepSeekModel model, bool thinking,
+bool build_request(const AiModelConfig &model, bool thinking,
                    const std::vector<DeepSeekMessage> &messages,
+                   const std::string &instructions, unsigned max_output_tokens,
                    std::string *body, std::string *error)
 {
     std::vector<std::string> encoded;
     encoded.reserve(messages.size());
-    size_t used = 320;
+    size_t used = 512;
     for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-        if (!it->image_path.empty() && model != DeepSeekModel::Flash) {
-            *error = "Image understanding requires Flash";
-            return false;
-        }
         std::string item;
-        if (!encoded_message(*it, &item, error)) return false;
+        if (!encoded_message(*it, model, &item, error)) return false;
         if (used + item.size() + 1 > MAX_REQUEST_BYTES) break;
         used += item.size() + 1;
         encoded.push_back(std::move(item));
     }
     std::reverse(encoded.begin(), encoded.end());
-    if (!encoded.empty()) {
-        size_t first_index = messages.size() - encoded.size();
-        if (messages[first_index].role == "assistant") encoded.erase(encoded.begin());
+    if (!encoded.empty() && messages[messages.size() - encoded.size()].role == "assistant") {
+        encoded.erase(encoded.begin());
+    }
+    if (encoded.empty()) {
+        *error = "Conversation is empty";
+        return false;
     }
 
     body->clear();
     body->reserve(used);
-    *body = "{\"model\":\"";
-    *body += deepseek_model_id(model);
-    *body += "\",\"messages\":[";
+    *body = "{\"model\":\"" + json_escape(model.id) + "\"";
+    if (!instructions.empty() && model.protocol != AiProtocol::Chat) {
+        *body += model.protocol == AiProtocol::Responses ? ",\"instructions\":\"" : ",\"system\":\"";
+        *body += json_escape(instructions) + "\"";
+    }
+    *body += model.protocol == AiProtocol::Responses ? ",\"input\":[" : ",\"messages\":[";
+    const bool chat_instructions = !instructions.empty() && model.protocol == AiProtocol::Chat;
+    if (chat_instructions) {
+        *body += "{\"role\":\"system\",\"content\":\"" + json_escape(instructions) + "\"}";
+    }
     for (size_t i = 0; i < encoded.size(); ++i) {
-        if (i) body->push_back(',');
+        if (i || chat_instructions) body->push_back(',');
         *body += encoded[i];
     }
-    *body += thinking
-                ? "],\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"high\","
-                : "],\"thinking\":{\"type\":\"disabled\"},";
-    *body += "\"stream\":true,\"max_tokens\":2048}";
+    if (model.provider == AiProvider::DeepSeek) {
+        *body += thinking
+                    ? "],\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"high\","
+                    : "],\"thinking\":{\"type\":\"disabled\"},";
+        *body += "\"stream\":true,\"max_tokens\":";
+    } else {
+        *body += "]";
+        const bool hunyuan_translation = !instructions.empty() && !thinking &&
+            model.provider == AiProvider::Tencent && (model.id == "hy4-flash" || model.id == "hy4");
+        if (hunyuan_translation && model.protocol != AiProtocol::Responses) {
+            *body += ",\"thinking\":{\"type\":\"disabled\"}";
+        }
+        if (!instructions.empty() && !thinking && model.provider == AiProvider::Alibaba &&
+            model.protocol == AiProtocol::Chat && model.id == "qwen-plus") {
+            *body += ",\"enable_thinking\":false";
+        }
+        *body += model.protocol == AiProtocol::Responses ? ",\"stream\":false,\"max_output_tokens\":"
+                                                         : ",\"stream\":false,\"max_tokens\":";
+    }
+    *body += std::to_string(max_output_tokens) + "}";
     return true;
+}
+
+std::string chat_url(const AiProviderConfig &provider, const AiModelConfig &model)
+{
+    if (model.protocol == AiProtocol::Responses) return provider.base_url + "/responses";
+    if (model.protocol == AiProtocol::Messages) {
+        if (model.provider == AiProvider::Alibaba) {
+            const auto path = provider.base_url.find('/', sizeof("https://") - 1);
+            return provider.base_url.substr(0, path) + "/apps/anthropic/v1/messages";
+        }
+        return provider.base_url + "/messages";
+    }
+    return provider.base_url + "/chat/completions";
+}
+
+bool json_member_string(std::string_view object, const char *key, std::string *value)
+{
+    std::string_view raw;
+    return weread::json::member(object, key, &raw) && weread::json::string(raw, value);
+}
+
+void append_text_blocks(std::string_view message, const char *type, std::string *output)
+{
+    std::string_view content;
+    if (!weread::json::member(message, "content", &content)) return;
+    weread::json::ObjectIterator blocks(content);
+    std::string_view block;
+    while (blocks.next(&block)) {
+        std::string kind;
+        std::string text;
+        if (json_member_string(block, "type", &kind) && kind == type &&
+            json_member_string(block, "text", &text)) {
+            *output += text;
+        }
+    }
+}
+
+void decode_cloud_reply(AiProtocol protocol, std::string_view json, DeepSeekClientResult *result)
+{
+    auto *content = &result->content;
+    std::string reason;
+    if (protocol == AiProtocol::Messages) {
+        json_member_string(json, "stop_reason", &reason);
+        result->truncated = reason == "max_tokens";
+        if (reason == "refusal" || reason == "tool_use") {
+            result->error = "Model response was interrupted";
+            return;
+        }
+        append_text_blocks(json, "text", content);
+        return;
+    }
+    std::string_view items;
+    if (protocol == AiProtocol::Responses) {
+        if (json_member_string(json, "status", &reason) && reason == "incomplete") {
+            std::string_view details;
+            if (weread::json::member(json, "incomplete_details", &details) &&
+                json_member_string(details, "reason", &reason) && reason != "max_output_tokens") {
+                result->error = "Model response was interrupted";
+                return;
+            }
+            result->truncated = true;
+        }
+        if (weread::json::member(json, "output", &items)) {
+            weread::json::ObjectIterator output(items);
+            std::string_view item;
+            while (output.next(&item)) {
+                std::string kind;
+                if (json_member_string(item, "type", &kind) && kind == "message") {
+                    append_text_blocks(item, "output_text", content);
+                }
+            }
+        }
+        if (content->empty()) json_member_string(json, "output_text", content);
+    } else if (weread::json::member(json, "choices", &items)) {
+        weread::json::ObjectIterator choices(items);
+        std::string_view choice;
+        std::string_view message;
+        if (choices.next(&choice) && weread::json::member(choice, "message", &message)) {
+            json_member_string(choice, "finish_reason", &reason);
+            result->truncated = reason == "length";
+            if (reason == "content_filter" || reason == "tool_calls") {
+                result->error = "Model response was interrupted";
+                return;
+            }
+            if (!json_member_string(message, "content", content)) {
+                append_text_blocks(message, "text", content);
+            }
+        }
+    }
+}
+
+bool tencent_request_id(std::string_view value)
+{
+    if (value.size() != 36) return false;
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (value[i] != '-') return false;
+        } else if (!std::isxdigit(static_cast<unsigned char>(value[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void read_tencent_auth_error(esp_http_client_handle_t client, AiProtocol protocol,
+                             const std::atomic_bool *cancel, DeepSeekClientResult *result)
+{
+    constexpr size_t ERROR_LIMIT = 4096;
+    result->error = "TokenHub authentication rejected (HTTP 401)";
+    esp_http_client_set_timeout_ms(client, 2000);
+    std::string json;
+    char buffer[512];
+    while ((!cancel || !*cancel) && json.size() < ERROR_LIMIT) {
+        const int count = esp_http_client_read(client, buffer,
+                                               std::min(sizeof(buffer), ERROR_LIMIT - json.size()));
+        if (count <= 0) break;
+        json.append(buffer, count);
+        if (esp_http_client_is_complete_data_received(client)) break;
+    }
+    if (cancel && *cancel) {
+        result->canceled = true;
+        result->error = "Canceled";
+        return;
+    }
+
+    std::string_view error;
+    if (!weread::json::member(json, "error", &error)) return;
+    const char *known_code = "-";
+    std::string code;
+    if (protocol == AiProtocol::Messages) {
+        if (json_member_string(error, "type", &code) && code == "authentication_error") {
+            known_code = "authentication_error";
+        }
+    } else if (json_member_string(error, "code", &code)) {
+        if (code == "401001") {
+            known_code = "401001";
+            result->error = "TokenHub did not recognize the credentials (401001)";
+        } else if (code == "401002") {
+            known_code = "401002";
+            result->error = "TokenHub API Key is invalid or for another region (401002)";
+        } else if (code == "401003") {
+            known_code = "401003";
+            result->error = "TokenHub API Key has expired (401003)";
+        } else if (code == "401004") {
+            known_code = "401004";
+            result->error = "TokenHub API Key is disabled (401004)";
+        } else if (code == "401005") {
+            known_code = "401005";
+            result->error = "TokenHub signature verification failed (401005)";
+        }
+    }
+    std::string request_id;
+    json_member_string(error, protocol == AiProtocol::Messages ? "reqid" : "request_id",
+                       &request_id);
+    ESP_LOGW(TAG, "TokenHub authentication rejected: HTTP 401 code=%s request_id=%s",
+             known_code, tencent_request_id(request_id) ? request_id.c_str() : "-");
+}
+
+void read_cloud_reply(esp_http_client_handle_t client, const AiModelConfig &model,
+                      const std::atomic_bool *cancel, DeepSeekClientResult *result)
+{
+    constexpr size_t MAX_REPLY_BYTES = 256 * 1024;
+    if (result->http_status == 401 && model.provider == AiProvider::Tencent) {
+        read_tencent_auth_error(client, model.protocol, cancel, result);
+        return;
+    }
+    if (result->http_status < 200 || result->http_status >= 300) {
+        result->error = "HTTP " + std::to_string(result->http_status);
+        return;
+    }
+    std::string json;
+    char buffer[2048];
+    while (!cancel || !*cancel) {
+        const int count = esp_http_client_read(client, buffer, sizeof(buffer));
+        if (count <= 0) break;
+        if (json.size() + count > MAX_REPLY_BYTES) {
+            result->error = "Model response exceeds device limit";
+            return;
+        }
+        json.append(buffer, count);
+    }
+    if (cancel && *cancel) {
+        result->canceled = true;
+        result->error = "Canceled";
+    } else if (!esp_http_client_is_complete_data_received(client)) {
+        result->error = "Model response was interrupted";
+    } else {
+        decode_cloud_reply(model.protocol, json, result);
+        if (result->error.empty()) {
+            result->empty_text = result->content.find_first_not_of(" \t\r\n") == std::string::npos;
+            result->success = !result->empty_text;
+            if (result->empty_text) result->error = "Model returned no text";
+        }
+    }
 }
 
 int hex_value(char c)
@@ -355,16 +612,27 @@ bool json_string_value(const std::string &json, const char *key, std::string *va
     return false;
 }
 
-bool consume_sse_line(const std::string &line, std::string *content)
+bool consume_sse_line(const std::string &line, DeepSeekClientResult *result)
 {
     if (line.rfind("data:", 0) != 0) return false;
     size_t pos = 5;
     while (pos < line.size() && line[pos] == ' ') ++pos;
     if (line.compare(pos, 6, "[DONE]") == 0) return true;
+    const auto json = line.substr(pos);
+    std::string reason;
+    if (json_string_value(json, "finish_reason", &reason)) {
+        if (reason == "length") result->truncated = true;
+        if (reason == "content_filter" || reason == "tool_calls") {
+            result->error = "Model response was interrupted";
+        }
+    }
     std::string delta;
-    if (json_string_value(line.substr(pos), "content", &delta) &&
-        content->size() + delta.size() <= MAX_RESPONSE_BYTES) {
-        content->append(delta);
+    if (json_string_value(json, "content", &delta)) {
+        if (result->content.size() + delta.size() <= MAX_RESPONSE_BYTES) {
+            result->content.append(delta);
+        } else {
+            result->truncated = true;
+        }
     }
     return false;
 }
@@ -401,11 +669,14 @@ std::string take_utf8_prefix(std::string *text, size_t codepoints)
 
 }  // namespace
 
-DeepSeekClientResult DeepSeekClient::validate(const DeepSeekConfig &config)
+DeepSeekClientResult DeepSeekClient::validate(const DeepSeekConfig &config, AiProvider provider)
 {
     DeepSeekClientResult result;
-    if (config.api_key.empty()) {
-        result.error = "DeepSeek API key is not configured";
+    const bool tencent = provider == AiProvider::Tencent;
+    if (!tencent && provider != AiProvider::DeepSeek) return result;
+    const auto &settings = ai_provider_config(config, provider);
+    if (settings.api_key.empty()) {
+        result.error = tencent ? "API Key is not configured" : "DeepSeek API key is not configured";
         return result;
     }
     esp_err_t wifi_err = wifi_setting_connect_saved(CONFIG_WIFI_SETTING_CONNECT_TIMEOUT_MS);
@@ -417,16 +688,32 @@ DeepSeekClientResult DeepSeekClient::validate(const DeepSeekConfig &config)
 
     wifi::RequestPowerGuard power_guard(TAG);
     ConnectionTrace trace;
-    trace.operation = "models";
-    auto client = open_connection(config, MODELS_URL, HTTP_METHOD_GET, 0, nullptr, &trace, &result);
+    trace.operation = tencent ? "TokenHub models" : "models";
+    const std::string url = settings.base_url + "/models";
+    auto client = open_connection(settings.api_key, AiProtocol::Chat, false, url.c_str(),
+                                  HTTP_METHOD_GET, 0, nullptr, &trace, &result);
     if (!client) return result;
     if (esp_http_client_fetch_headers(client) < 0) {
         log_transport_failure(client, ESP_FAIL, trace, "response-headers");
-        result.error = "DeepSeek response was interrupted";
+        result.error = tencent ? "Model response was interrupted" : "DeepSeek response was interrupted";
         esp_http_client_cleanup(client);
         return result;
     }
     result.http_status = esp_http_client_get_status_code(client);
+    if (tencent) {
+        ESP_LOGI(TAG, "TokenHub Guangzhou GET /v1/models: HTTP %d", result.http_status);
+        if (result.http_status == 200) {
+            result.success = true;
+            result.content = "TokenHub Guangzhou API Key verified";
+        } else if (result.http_status == 401) {
+            read_tencent_auth_error(client, AiProtocol::Chat, nullptr, &result);
+        } else {
+            result.error = "HTTP " + std::to_string(result.http_status);
+        }
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return result;
+    }
     char buffer[1024];
     std::string body;
     while (body.size() < 16 * 1024) {
@@ -469,13 +756,16 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
                                           DeepSeekModel model,
                                           bool thinking,
                                           const std::vector<DeepSeekMessage> &messages,
-                                          const volatile bool *cancel_requested,
+                                          const std::atomic_bool *cancel_requested,
                                           DeepSeekStreamCallback stream_callback,
-                                          void *stream_context)
+                                          void *stream_context,
+                                          const std::string &instructions,
+                                          unsigned max_output_tokens)
 {
     DeepSeekClientResult result;
-    if (config.api_key.empty()) {
-        result.error = "DeepSeek API key is not configured";
+    const auto *entry = ai_find_model(config, model);
+    if (!entry || !ai_text_chat_available(config, *entry)) {
+        result.error = "Configure this text model and its provider first";
         return result;
     }
     if (messages.empty()) {
@@ -498,10 +788,14 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
 
     wifi::RequestPowerGuard power_guard(TAG);
     std::string request;
-    if (!build_request(model, thinking, messages, &request, &result.error)) return result;
+    if (!build_request(*entry, thinking, messages, instructions, max_output_tokens, &request, &result.error)) return result;
+    const auto &provider = ai_provider_config(config, entry->provider);
+    const bool streaming = entry->provider == AiProvider::DeepSeek;
+    const auto url = chat_url(provider, *entry);
     ConnectionTrace trace;
     trace.operation = "chat";
-    auto client = open_connection(config, CHAT_URL, HTTP_METHOD_POST, request.size(),
+    auto client = open_connection(provider.api_key, entry->protocol, streaming, url.c_str(),
+                                  HTTP_METHOD_POST, request.size(),
                                   cancel_requested, &trace, &result);
     if (!client) return result;
     size_t offset = 0;
@@ -532,7 +826,13 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
     }
     result.http_status = esp_http_client_get_status_code(client);
     ESP_LOGI(TAG, "response status=%d model=%s", result.http_status,
-             deepseek_model_id(model));
+             entry->id.c_str());
+    if (!streaming) {
+        read_cloud_reply(client, *entry, cancel_requested, &result);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return result;
+    }
 
     char buffer[2048];
     std::string pending;
@@ -556,7 +856,7 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
                 pending.erase(0, newline + 1);
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 const size_t content_before = result.content.size();
-                stream_done = consume_sse_line(line, &result.content) || stream_done;
+                stream_done = consume_sse_line(line, &result) || stream_done;
                 if (result.content.size() > content_before) {
                     stream_batch.append(result.content, content_before,
                                         result.content.size() - content_before);
@@ -601,7 +901,9 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
         result.error = "DeepSeek response was interrupted";
         return result;
     }
-    if (result.content.empty()) {
+    if (!result.error.empty()) return result;
+    result.empty_text = result.content.find_first_not_of(" \t\r\n") == std::string::npos;
+    if (result.empty_text) {
         result.error = "DeepSeek returned an empty response";
         return result;
     }

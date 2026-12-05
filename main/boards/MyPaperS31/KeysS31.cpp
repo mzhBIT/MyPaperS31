@@ -190,7 +190,7 @@ bool dispatch_one() {
         switch (event.key) {
         case Key::Boot:
             if (event.gesture == Gesture::Click) activity->on_reader_menu_key();
-            // AI assistant is not implemented. Do not reinterpret long press.
+            else if (event.gesture == Gesture::LongPress) activity->on_ai_key();
             break;
         case Key::Home:
             if (event.gesture == Gesture::Click && activity->on_cover_home_key()) break;

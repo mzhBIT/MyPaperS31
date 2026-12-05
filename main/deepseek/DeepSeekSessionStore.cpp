@@ -203,7 +203,7 @@ bool DeepSeekSessionStore::list(std::vector<DeepSeekSessionMeta> *sessions) cons
     return true;
 }
 
-bool DeepSeekSessionStore::create(DeepSeekModel model, bool thinking,
+bool DeepSeekSessionStore::create(const AiModelConfig &model, bool thinking,
                                   DeepSeekSessionMeta *session) const
 {
     if (!session) return false;
@@ -216,7 +216,8 @@ bool DeepSeekSessionStore::create(DeepSeekModel model, bool thinking,
     *session = {};
     session->id = id;
     session->title = "New Chat";
-    session->model = model;
+    session->model = model.ref;
+    session->model_id = model.id;
     session->thinking = thinking;
     session->created = stamp;
     session->updated = stamp;
@@ -235,11 +236,14 @@ bool DeepSeekSessionStore::load_meta(const std::string &id, DeepSeekSessionMeta 
     for (auto &line : lines) ok = ok && read_line(file, &line);
     std::string thinking;
     bool has_thinking = ok && read_line(file, &thinking);
+    std::string model_id;
+    if (has_thinking) read_line(file, &model_id);
     fclose(file);
     if (!ok) return false;
     result.id = field_unescape(lines[0]);
     result.title = field_unescape(lines[1]);
-    result.model = lines[2] == "deepseek-v4-pro" ? DeepSeekModel::Pro : DeepSeekModel::Flash;
+    result.model = ai_model_from_storage_id(lines[2]);
+    result.model_id = field_unescape(model_id);
     result.created = strtoull(lines[3].c_str(), nullptr, 10);
     result.updated = strtoull(lines[4].c_str(), nullptr, 10);
     if (has_thinking) result.thinking = thinking == "1";
@@ -319,10 +323,11 @@ bool DeepSeekSessionStore::append_message(DeepSeekSessionMeta *session,
     return true;
 }
 
-bool DeepSeekSessionStore::set_model(DeepSeekSessionMeta *session, DeepSeekModel model) const
+bool DeepSeekSessionStore::set_model(DeepSeekSessionMeta *session, const AiModelConfig &model) const
 {
     if (!session) return false;
-    session->model = model;
+    session->model = model.ref;
+    session->model_id = model.id;
     session->updated = rtc_stamp();
     return save_meta(*session);
 }
@@ -346,13 +351,14 @@ bool DeepSeekSessionStore::save_meta(const DeepSeekSessionMeta &session) const
                  temp.c_str(), errno, strerror(errno));
         return false;
     }
-    int written = fprintf(file, "%s\n%s\n%s\n%llu\n%llu\n%d\n",
+    int written = fprintf(file, "%s\n%s\n%s\n%llu\n%llu\n%d\n%s\n",
                           field_escape(session.id).c_str(),
                           field_escape(session.title).c_str(),
-                          deepseek_model_id(session.model),
+                          ai_model_storage_id(session.model).c_str(),
                           static_cast<unsigned long long>(session.created),
                           static_cast<unsigned long long>(session.updated),
-                          session.thinking ? 1 : 0);
+                          session.thinking ? 1 : 0,
+                          field_escape(session.model_id).c_str());
     bool ok = written > 0 && fclose(file) == 0;
     if (!ok) {
         ESP_LOGE(TAG, "write metadata failed path=%s errno=%d (%s)",

@@ -76,6 +76,7 @@ struct PageItem {
     ParagraphAlignment alignment = ParagraphAlignment::Automatic;
     bool vertical = false;
     bool vertical_ruby_lane = false;
+    bool soft_wrap = false;
 
     bool position_aligned() const
     {

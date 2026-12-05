@@ -26,6 +26,7 @@ public:
         Settings,
         Beauty,
         Chapters,
+        Ai,
     };
 
     enum class Action {
@@ -80,6 +81,10 @@ private:
 
     Geometry geometry() const;
     void select_tab(Tab tab);
+    Tab tab_at(int index) const;
+    int tab_count() const { return m_chapters_enabled ? 4 : 3; }
+    void activate_ai_setting();
+    int ai_setting_count() const { return m_profile == ReaderProfile::Rss ? 3 : 2; }
     void adjust_setting(int delta);
     int beauty_base_index(int index) const;
     bool is_public_comments_row(int index) const;
@@ -98,6 +103,7 @@ private:
     void draw_beauty(const Geometry &g);
     void draw_chapters(const Geometry &g);
     void draw_tabs(const Geometry &g);
+    void draw_ai(const Geometry &g);
     void open_fonts();
     void return_from_fonts();
     void choose_font();
@@ -121,6 +127,8 @@ private:
     bool m_script_load_failed = false;
     Tab m_tab = Tab::Settings;
     int m_setting_focus = 0;
+    int m_ai_focus = 0;
+    bool m_ai_save_failed = false;
     bool m_right_margin_focus = false;
     int m_chapter_focus = 0;
     int m_chapter_scroll = 0;

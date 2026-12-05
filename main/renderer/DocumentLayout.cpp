@@ -69,6 +69,7 @@ struct Builder {
         PageItem item;
         item.type = PageItemType::Text;
         item.text = line.text;
+        item.soft_wrap = !line.paragraph_last && !line.hard_break;
         item.height = line_extent(line, block, options.line_height);
         if (!block.source_points.empty()) {
             auto point = std::upper_bound(block.source_points.begin(), block.source_points.end(),

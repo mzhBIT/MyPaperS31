@@ -98,7 +98,8 @@ void fixture() {
     nvs.clear();handles.clear();operations.clear();failure.clear();ignore_erase.clear();
     deinit_calls=0;sd_failure=false;driver_live=s_wifi_initialized=false;s_power_mode=1;
     nvs["wifi_cfg"]={{"ssid","old-router"},{"password","test-password"},{"power_mode","1"}};
-    nvs["ds_chat"]={{"api_key","test-deepseek-key"},{"model","1"}};
+    nvs["ds_chat"]={{"api_key","test-deepseek-key"},{"model","1"},
+                    {"tx_key","test-tencent-key"},{"ali_key","test-alibaba-key"}};
     nvs["amap"]={{"api_key","test-map-key"},{"last_zoom","16"}};
     nvs["weread"]={{"cookies","login"},{"api_key","session-token"}};
     nvs["stocks"]={{"watchlist","my-list"}};

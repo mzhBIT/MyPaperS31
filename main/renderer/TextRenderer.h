@@ -71,6 +71,12 @@ public:
     std::vector<text_layout::Line> layoutUtf8VerticalParagraphStyled(
         const std::string &text, const std::vector<inline_style::Span> &styles,
         int max_height, int first_column_indent = 0);
+    struct TextStop {
+        size_t byte;
+        int offset;
+    };
+    std::vector<TextStop> textStops(const std::string &text,
+        const std::vector<inline_style::Span> &styles, int justify_extent, bool vertical);
     int verticalCellAdvance() const;
     int verticalRubyLaneWidth() const;
     int measureUtf8Vertical(const std::string &text) const;
@@ -164,6 +170,8 @@ private:
     const Advance *getAdvance(uint32_t codepoint);
     bool loadGlyph(uint32_t codepoint, Glyph &out);
     const Glyph *getGlyph(uint32_t codepoint);
+    std::vector<int> lineJustification(const std::string &text,
+        const std::vector<inline_style::Span> &styles, int justify_width);
     size_t nextUtf8(const std::string &text, size_t pos, uint32_t &codepoint) const;
     std::string codepointToUtf8(uint32_t codepoint) const;
     void drawGlyph(lgfx::LGFXBase &gfx, const Glyph &glyph, int x, int baseline_y,

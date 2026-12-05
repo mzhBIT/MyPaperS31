@@ -104,7 +104,7 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Radio, go_radio},
         {ui_locale::TextId::Settings, go_settings},
         {ui_locale::TextId::Map, go_map},
-        {ui_locale::TextId::DeepSeek, go_deepseek},
+        {ui_locale::TextId::AiModels, go_deepseek},
         {ui_locale::TextId::WeRead, go_weread},
     },
     {

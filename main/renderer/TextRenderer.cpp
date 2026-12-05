@@ -2561,18 +2561,9 @@ void TextRenderer::drawGlyphStyled(lgfx::LGFXBase &gfx, const Glyph &glyph,
     }
 }
 
-void TextRenderer::drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &text,
-                                      const std::vector<inline_style::Span> &styles,
-                                      int x, int y, uint16_t color, int justify_width, bool stronger_bold)
+std::vector<int> TextRenderer::lineJustification(const std::string &text,
+    const std::vector<inline_style::Span> &styles, int justify_width)
 {
-    if (!_ft_ready && !_bin_ready) {
-        ESP_LOGE(TAG, "drawUtf8Line skipped: font not ready");
-        return;
-    }
-
-    int cursor = x;
-    const int line_scale = inline_style::max_font_scale(styles, 0, text.size());
-    const int baseline_y = y + inline_style::scaled(baseline(), line_scale);
     std::vector<uint32_t> codepoints;
     codepoints.reserve(text.size() / 2 + 1);
     int cjk_count = 0;
@@ -2631,6 +2622,59 @@ void TextRenderer::drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &te
         distribute(word_gaps, std::max(2, measureCodepointForLayout(' ')));
         distribute(cjk_gaps, std::max(1, _style.font_size / 4));
     }
+    return gap_extra;
+}
+
+std::vector<TextRenderer::TextStop> TextRenderer::textStops(const std::string &text,
+    const std::vector<inline_style::Span> &styles, int justify_extent, bool vertical)
+{
+    const auto gaps = lineJustification(text, styles, vertical ? 0 : justify_extent);
+    const int vertical_spare = vertical && justify_extent > 0
+        ? std::max(0, justify_extent - measureUtf8VerticalStyled(text, styles)) : 0;
+    const int vertical_gaps = static_cast<int>(gaps.size());
+    std::vector<TextStop> stops;
+    stops.reserve(gaps.size() + 2);
+    size_t first_style = 0;
+    uint32_t previous = 0;
+    int offset = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t byte = pos;
+        uint32_t cp = 0;
+        pos = nextUtf8(text, pos, cp);
+        if (cp == '\r' || cp == '\n') continue;
+        if (!vertical && previous) offset += measureKerningForLayout(previous, cp);
+        stops.push_back({byte, offset});
+        const int scale = inline_style::scale_of(inline_style::at(styles, byte, first_style));
+        const int advance = vertical ? verticalCellAdvance() : measureCodepoint(cp);
+        offset += vertical ? std::max(1, inline_style::scaled(advance, scale))
+                           : inline_style::scaled(advance, scale);
+        const size_t gap = stops.size() - 1;
+        if (gap < gaps.size()) {
+            if (vertical)
+                offset += vertical_spare / vertical_gaps + (static_cast<int>(gap) < vertical_spare % vertical_gaps);
+            else
+                offset += _style.letter_spacing + gaps[gap];
+        }
+        previous = cp;
+    }
+    stops.push_back({text.size(), offset});
+    return stops;
+}
+
+void TextRenderer::drawStyledUtf8Line(lgfx::LGFXBase &gfx, const std::string &text,
+                                      const std::vector<inline_style::Span> &styles,
+                                      int x, int y, uint16_t color, int justify_width, bool stronger_bold)
+{
+    if (!_ft_ready && !_bin_ready) {
+        ESP_LOGE(TAG, "drawUtf8Line skipped: font not ready");
+        return;
+    }
+
+    int cursor = x;
+    const int line_scale = inline_style::max_font_scale(styles, 0, text.size());
+    const int baseline_y = y + inline_style::scaled(baseline(), line_scale);
+    const auto gap_extra = lineJustification(text, styles, justify_width);
+    const int glyph_count = static_cast<int>(gap_extra.size()) + 1;
     int glyph_index = 0;
     uint32_t previous_cp = 0;
     size_t style_index = 0;

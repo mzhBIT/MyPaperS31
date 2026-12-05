@@ -2,6 +2,8 @@
 
 #include "activities/Activity.h"
 #include "ime/PinyinEngine.h"
+#include "ui/AppStatusBar.h"
+#include "ui/Clipboard.h"
 #include "ui/NineKeyKeyboard.h"
 #include "ui/SystemFont.h"
 #include "ui/TextCursorView.h"
@@ -87,6 +89,7 @@ struct TextInputOverlay::Impl {
     bool nine_key = false;
     bool shown = false;
     bool secret_visible = false;
+    bool clipboard_open = false;
 
     int candidate_y() const { return layout.keys_y - 144; }
     int candidate_h() const { return 136; }
@@ -369,6 +372,125 @@ struct TextInputOverlay::Impl {
         return true;
     }
 
+    enum class ClipboardAction { Copy, Cut, Paste, Clear };
+
+    struct ClipboardButton {
+        ClipboardAction action;
+        ui_locale::TextId label;
+    };
+
+    static constexpr ClipboardButton clipboard_buttons[] = {
+        {ClipboardAction::Copy, ui_locale::TextId::ClipboardCopyAll},
+        {ClipboardAction::Cut, ui_locale::TextId::ClipboardCutAll},
+        {ClipboardAction::Paste, ui_locale::TextId::ClipboardPaste},
+        {ClipboardAction::Clear, ui_locale::TextId::ClipboardClear},
+    };
+
+    void open_clipboard(int x, int y)
+    {
+        if (y < editor_y() || y >= editor_y() + editor_h() ||
+            x < 36 || x >= M5.Display.width() - 36) return;
+        clipboard_open = true;
+        message.clear();
+        draw();
+    }
+
+    int clipboard_first_button() const { return options.secret ? 2 : 0; }
+    int clipboard_button_width() const
+    {
+        return (M5.Display.width() - 72) / (4 - clipboard_first_button());
+    }
+
+    bool clipboard_enabled(ClipboardAction action) const
+    {
+        if (action == ClipboardAction::Paste)
+            return !clipboard::empty() && (!options.secret || clipboard::single_line());
+        if (action == ClipboardAction::Clear) return !clipboard::empty();
+        if (options.secret) return false;
+        return chinese ? (!committed.empty() || !active_composition().empty()) : !keyboard->empty();
+    }
+
+    void draw_clipboard_buttons() const
+    {
+        const int first = clipboard_first_button();
+        const int width = clipboard_button_width();
+        const int px = std::min(24, system_font::pixel_size());
+        for (int i = first; i < 4; ++i) {
+            const auto &button = clipboard_buttons[i];
+            const int x = 36 + (i - first) * width;
+            const bool enabled = clipboard_enabled(button.action);
+            const uint16_t ink = enabled ? TFT_BLACK : TFT_DARKGRAY;
+            const auto label = app_status_bar::fit(ui_locale::text(button.label), width - 16, px);
+            if (enabled) M5.Display.drawRoundRect(x, buttons_y(), width - 6, buttons_h(), 6, TFT_BLACK);
+            const int text_x = x + (width - 6 - system_font::measure(label, px)) / 2;
+            system_font::draw_left_sized(M5.Display, label, text_x,
+                system_font::centered_y(label, buttons_y() + buttons_h() / 2, px), px, ink);
+        }
+    }
+
+    void close_clipboard()
+    {
+        clipboard_open = false;
+        draw();
+    }
+
+    void clipboard_tap(int x, int y)
+    {
+        using ui_locale::TextId;
+        const int first = clipboard_first_button();
+        const int width = clipboard_button_width();
+        if (y >= buttons_y() && y < buttons_y() + buttons_h() &&
+            x >= 36 && x < 36 + (4 - first) * width) {
+            const auto action = clipboard_buttons[first + (x - 36) / width].action;
+            if (!clipboard_enabled(action)) return;
+            if (action == ClipboardAction::Clear) {
+                clipboard::clear();
+                message = ui_locale::text(TextId::ClipboardCleared);
+            } else {
+                apply_clipboard(action);
+            }
+        }
+        close_clipboard();
+    }
+
+    void apply_clipboard(ClipboardAction action)
+    {
+        using ui_locale::TextId;
+        std::string text = chinese ? committed : keyboard->text();
+        size_t cursor = chinese ? committed_cursor : keyboard->cursor();
+        if (chinese && !active_composition().empty()) {
+            auto pending = active_candidate(0);
+            if (pending.empty()) pending = active_composition();
+            if (!utf8::insert(&text, &cursor, pending, committed_limit())) {
+                message = ui_locale::text(TextId::TextTooLong);
+                return;
+            }
+        }
+        if (action == ClipboardAction::Paste) {
+            if (!clipboard::paste_into(text, cursor, committed_limit(), !options.secret)) {
+                message = ui_locale::text(TextId::TextTooLong);
+                return;
+            }
+        } else {
+            if (!clipboard::copy(text)) {
+                message = ui_locale::text(TextId::TextTooLong);
+                return;
+            }
+            message = ui_locale::text(TextId::ClipboardCopied);
+            if (action == ClipboardAction::Copy) return;
+            text.clear();
+            cursor = 0;
+        }
+        if (chinese) {
+            committed = std::move(text);
+            committed_cursor = cursor;
+            clear_composition();
+        } else {
+            keyboard->set_text(text);
+            keyboard->set_cursor(cursor);
+        }
+    }
+
     bool button_tap(int x, int y, bool *submit) const
     {
         if (y < buttons_y() || y >= buttons_y() + buttons_h()) return false;
@@ -484,6 +606,10 @@ struct TextInputOverlay::Impl {
                                      TFT_BLACK);
         }
 
+        if (clipboard_open) {
+            draw_clipboard_buttons();
+            return;
+        }
         const int gap = 16;
         const int button_w = (dialog_w - 36 - gap) / 2;
         const int left_x = dialog_x + 18;
@@ -659,6 +785,7 @@ void TextInputOverlay::open(const TextInputOptions &options,
     _impl->chinese = options.start_in_chinese;
     _impl->nine_key = load_nine_key_preference();
     _impl->secret_visible = false;
+    _impl->clipboard_open = false;
     if (!_impl->chinese) _impl->keyboard->set_text(_impl->committed);
     _impl->shown = true;
     _impl->draw();
@@ -685,6 +812,15 @@ void TextInputOverlay::cancel()
 bool TextInputOverlay::handle_touch(const TouchEvent &event)
 {
     if (!_impl->shown) return false;
+    if (_impl->clipboard_open) {
+        if (event.type == TouchEventType::Back) _impl->close_clipboard();
+        else if (event.type == TouchEventType::Tap) _impl->clipboard_tap(event.x, event.y);
+        return true;
+    }
+    if (event.type == TouchEventType::LongPress) {
+        _impl->open_clipboard(event.x, event.y);
+        return true;
+    }
     if (event.type == TouchEventType::Back) {
         cancel();
         return true;
@@ -737,6 +873,10 @@ bool TextInputOverlay::handle_touch(const TouchEvent &event)
 bool TextInputOverlay::handle_key(int key)
 {
     if (!_impl->shown) return false;
+    if (_impl->clipboard_open) {
+        if (key == APP_KEY_BACK) _impl->close_clipboard();
+        return true;
+    }
     if (key == APP_KEY_BACK) {
         cancel();
     } else if (key == APP_KEY_UP && _impl->chinese) {
