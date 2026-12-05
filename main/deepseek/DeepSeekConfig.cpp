@@ -13,15 +13,50 @@ namespace {
 
 constexpr char TAG[] = "AI_CONFIG";
 constexpr char NVS_NAMESPACE[] = "ds_chat";
+constexpr char SPEECH_MODEL_KEY[] = "asr_model_id";
 constexpr const char *KEYS[] = {"api_key", "tx_key", "ali_key"};
 constexpr size_t MAX_API_KEY_BYTES = 255;
 constexpr uint8_t TENCENT_FIRST = 16;
 constexpr uint8_t ALIBABA_FIRST = 64;
+constexpr uint8_t DEEPSEEK_FIRST = 96;
 constexpr uint8_t MODEL_SLOTS = 32;
+constexpr char REMOVED_PRESET[] = "-";
 
-uint8_t first_slot(AiProvider provider)
+struct ModelPreset {
+    DeepSeekModel ref;
+    AiProvider provider;
+    const char *id;
+    uint8_t input;
+};
+
+constexpr ModelPreset PRESETS[] = {
+    {DeepSeekModel::Flash, AiProvider::DeepSeek, "deepseek-flash", AiText | AiImage | AiDocument},
+    {DeepSeekModel::Pro, AiProvider::DeepSeek, "deepseek-v4-pro", AiText},
+    {static_cast<DeepSeekModel>(TENCENT_FIRST), AiProvider::Tencent, "hy4-flash", AiText},
+    {static_cast<DeepSeekModel>(ALIBABA_FIRST), AiProvider::Alibaba, "qwen-plus", AiText},
+};
+
+const ModelPreset *find_preset(DeepSeekModel ref)
 {
-    return provider == AiProvider::Tencent ? TENCENT_FIRST : ALIBABA_FIRST;
+    for (const auto &preset : PRESETS) {
+        if (preset.ref == ref) return &preset;
+    }
+    return nullptr;
+}
+
+uint8_t first_custom_slot(AiProvider provider)
+{
+    switch (provider) {
+    case AiProvider::DeepSeek: return DEEPSEEK_FIRST;
+    case AiProvider::Tencent: return TENCENT_FIRST + 1;
+    case AiProvider::Alibaba: return ALIBABA_FIRST + 1;
+    }
+    return 0;
+}
+
+unsigned end_custom_slot(AiProvider provider)
+{
+    return first_custom_slot(provider) + MODEL_SLOTS - (provider != AiProvider::DeepSeek);
 }
 
 std::string read_string(nvs_handle_t handle, const char *key, size_t max_bytes)
@@ -81,28 +116,53 @@ void model_key(uint8_t slot, char (&key)[12])
     std::snprintf(key, sizeof(key), "ai_m%u", unsigned(slot));
 }
 
-void load_cloud_models(nvs_handle_t handle, AiProvider provider, DeepSeekConfig *config)
+AiProtocol last_protocol(AiProvider provider)
 {
-    const uint8_t first = first_slot(provider);
-    for (unsigned i = first; i < first + MODEL_SLOTS; ++i) {
-        char key[12];
-        model_key(i, key);
-        const auto value = handle ? read_string(handle, key, 99) : std::string{};
+    switch (provider) {
+    case AiProvider::DeepSeek: return AiProtocol::Chat;
+    case AiProvider::Alibaba: return AiProtocol::DashScopeAsr;
+    default: return AiProtocol::Messages;
+    }
+}
+
+std::string load_model_record(nvs_handle_t handle, DeepSeekModel ref)
+{
+    char key[12];
+    model_key(static_cast<uint8_t>(ref), key);
+    return handle ? read_string(handle, key, 99) : std::string{};
+}
+
+bool apply_model_record(const std::string &value, AiModelConfig *model)
+{
+    if (value.size() < 4 || value[0] < '0' || value[0] > '0' + unsigned(last_protocol(model->provider)) ||
+        value[1] < 'A' || value[1] > 'A' + AI_INPUT_TYPES ||
+        value[2] < 'A' || value[2] > 'A' + AI_MEDIA_TYPES) return false;
+    const auto id = value.substr(3);
+    if (!model->id.empty() && model->id != id) return false;
+    model->protocol = static_cast<AiProtocol>(value[0] - '0');
+    model->input = value[1] - 'A';
+    model->output = value[2] - 'A';
+    model->id = id;
+    return true;
+}
+
+void load_models(nvs_handle_t handle, AiProvider provider, DeepSeekConfig *config)
+{
+    for (const auto &preset : PRESETS) {
+        if (preset.provider != provider) continue;
+        const auto value = load_model_record(handle, preset.ref);
+        if (value == REMOVED_PRESET) continue;
+        AiModelConfig model{preset.ref, provider, preset.id, AiProtocol::Chat, preset.input, AiText};
+        apply_model_record(value, &model);
+        config->models.push_back(std::move(model));
+    }
+    for (unsigned i = first_custom_slot(provider); i < end_custom_slot(provider); ++i) {
         AiModelConfig model;
         model.ref = static_cast<DeepSeekModel>(i);
         model.provider = provider;
-        if (value.size() >= 4 && value[0] >= '0' && value[0] <= '2' &&
-            value[1] >= 'A' && value[1] <= 'P' && value[2] >= 'A' && value[2] <= 'P') {
-            model.protocol = static_cast<AiProtocol>(value[0] - '0');
-            model.input = value[1] - 'A';
-            model.output = value[2] - 'A';
-            model.id = value.substr(3);
-        } else if (i == first) {
-            model.id = provider == AiProvider::Tencent ? "hy4-flash" : "qwen-plus";
-        } else {
-            continue;
+        if (apply_model_record(load_model_record(handle, model.ref), &model)) {
+            config->models.push_back(std::move(model));
         }
-        config->models.push_back(std::move(model));
     }
 }
 
@@ -115,11 +175,6 @@ bool deepseek_config_load(DeepSeekConfig *config)
     config->providers[0].base_url = "https://api.deepseek.com";
     config->providers[1].base_url = "https://tokenhub.tencentmaas.com/v1";
     config->providers[2].base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1";
-    config->models = {
-        {DeepSeekModel::Flash, AiProvider::DeepSeek, "deepseek-flash", AiProtocol::Chat,
-         AiText | AiImage, AiText},
-        {DeepSeekModel::Pro, AiProvider::DeepSeek, "deepseek-v4-pro"},
-    };
     nvs_handle_t handle = 0;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
         for (size_t i = 0; i < config->providers.size(); ++i) {
@@ -129,14 +184,16 @@ bool deepseek_config_load(DeepSeekConfig *config)
         auto url = read_string(handle, "ali_url", 255);
         if (!url.empty()) config->providers[2].base_url = std::move(url);
     }
-    load_cloud_models(handle, AiProvider::Tencent, config);
-    load_cloud_models(handle, AiProvider::Alibaba, config);
+    load_models(handle, AiProvider::DeepSeek, config);
+    load_models(handle, AiProvider::Tencent, config);
+    load_models(handle, AiProvider::Alibaba, config);
     if (handle) {
         uint8_t model = 0;
         if (nvs_get_u8(handle, "model", &model) == ESP_OK &&
             ai_find_model(*config, static_cast<DeepSeekModel>(model))) {
             config->default_model = static_cast<DeepSeekModel>(model);
         }
+        config->speech_model_id = read_string(handle, SPEECH_MODEL_KEY, 96);
         nvs_close(handle);
     }
     const auto *preferred = ai_find_model(*config, config->default_model);
@@ -148,6 +205,32 @@ bool deepseek_config_load(DeepSeekConfig *config)
         }
     }
     return false;
+}
+
+bool ai_supports_speech_transcription(const AiModelConfig &model)
+{
+    return model.provider == AiProvider::Alibaba && model.protocol == AiProtocol::DashScopeAsr &&
+           (model.input & AiAudio) && (model.output & AiText);
+}
+
+const AiModelConfig *ai_selected_speech_model(const DeepSeekConfig &config)
+{
+    if (config.speech_model_id.empty()) return nullptr;
+    for (const auto &model : config.models) {
+        if (model.id == config.speech_model_id && ai_supports_speech_transcription(model)) return &model;
+    }
+    return nullptr;
+}
+
+bool ai_save_speech_model(const std::string &id)
+{
+    if (!id.empty()) {
+        DeepSeekConfig config;
+        deepseek_config_load(&config);
+        config.speech_model_id = id;
+        if (!ai_selected_speech_model(config)) return false;
+    }
+    return save_string(SPEECH_MODEL_KEY, id) == ESP_OK;
 }
 
 esp_err_t ai_save_api_key(AiProvider provider, const std::string &key)
@@ -185,31 +268,72 @@ bool ai_save_alibaba_url(const std::string &url)
 
 bool ai_save_model(AiProvider provider, const AiModelConfig &model, bool add)
 {
-    if (provider == AiProvider::DeepSeek || model.id.empty() || model.id.size() > 96 ||
-        !visible_ascii(model.id) || model.input > 15 || model.output > 15 ||
-        unsigned(model.protocol) > unsigned(AiProtocol::Messages)) return false;
+    if (!first_custom_slot(provider) || model.id.empty() || model.id.size() > 96 ||
+        !visible_ascii(model.id) || model.input > AI_INPUT_TYPES || model.output > AI_MEDIA_TYPES ||
+        unsigned(model.protocol) > unsigned(last_protocol(provider))) return false;
     DeepSeekConfig config;
     deepseek_config_load(&config);
-    const unsigned first = first_slot(provider);
-    unsigned slot = static_cast<unsigned>(model.ref);
+    auto ref = model.ref;
+    const ModelPreset *preset = nullptr;
     if (!add) {
-        const auto *existing = ai_find_model(config, model.ref);
-        if (!existing || existing->id != model.id) return false;
+        const auto *existing = ai_find_model(config, ref);
+        if (!existing || existing->provider != provider || existing->id != model.id) return false;
     } else {
-        slot = first;
-        while (slot < first + MODEL_SLOTS &&
-               ai_find_model(config, static_cast<DeepSeekModel>(slot))) ++slot;
-    }
-    if (slot < first || slot >= first + MODEL_SLOTS) return false;
-    for (const auto &entry : config.models) {
-        if (entry.provider == provider && static_cast<unsigned>(entry.ref) != slot &&
-            entry.id == model.id) return false;
+        for (const auto &entry : config.models) {
+            if (entry.provider == provider && entry.id == model.id) return false;
+        }
+        for (const auto &candidate : PRESETS) {
+            if (candidate.provider == provider && candidate.id == model.id) {
+                preset = &candidate;
+                break;
+            }
+        }
+        if (preset) {
+            ref = preset->ref;
+        } else {
+            unsigned slot = first_custom_slot(provider);
+            while (slot < end_custom_slot(provider) &&
+                   ai_find_model(config, static_cast<DeepSeekModel>(slot))) ++slot;
+            if (slot == end_custom_slot(provider)) return false;
+            ref = static_cast<DeepSeekModel>(slot);
+        }
     }
     char key[12];
-    model_key(slot, key);
+    model_key(static_cast<uint8_t>(ref), key);
+    const uint8_t input = preset ? preset->input : model.input;
     std::string value{char('0' + unsigned(model.protocol)),
-                      char('A' + model.input), char('A' + model.output)};
+                      char('A' + input), char('A' + model.output)};
     return save_string(key, value + model.id) == ESP_OK;
+}
+
+bool ai_remove_model(AiProvider provider, DeepSeekModel ref)
+{
+    DeepSeekConfig config;
+    deepseek_config_load(&config);
+    const auto *model = ai_find_model(config, ref);
+    if (!model || model->provider != provider) return false;
+
+    nvs_handle_t handle = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return false;
+    esp_err_t error = ESP_OK;
+    uint8_t chosen = 0;
+    if (nvs_get_u8(handle, "model", &chosen) == ESP_OK && chosen == static_cast<uint8_t>(ref)) {
+        // A custom model slot can be reused. Clear the old preference before
+        // removing its entry so a future model cannot inherit that preference.
+        error = nvs_erase_key(handle, "model");
+    }
+    if (error == ESP_OK && provider == AiProvider::Alibaba && model->id == config.speech_model_id) {
+        error = nvs_erase_key(handle, SPEECH_MODEL_KEY);
+    }
+    if (error == ESP_OK) {
+        char key[12];
+        model_key(static_cast<uint8_t>(ref), key);
+        error = find_preset(ref) ? nvs_set_str(handle, key, REMOVED_PRESET)
+                                 : nvs_erase_key(handle, key);
+    }
+    if (error == ESP_OK) error = nvs_commit(handle);
+    nvs_close(handle);
+    return error == ESP_OK;
 }
 
 bool deepseek_config_save_default_model(DeepSeekModel model)
@@ -232,7 +356,8 @@ const AiModelConfig *ai_find_model(const DeepSeekConfig &config, DeepSeekModel r
 
 bool ai_text_chat_available(const DeepSeekConfig &config, const AiModelConfig &model)
 {
-    return (model.input & AiText) && (model.output & AiText) &&
+    return model.protocol != AiProtocol::DashScopeAsr &&
+           (model.input & AiText) && (model.output & AiText) &&
            !ai_provider_config(config, model.provider).api_key.empty();
 }
 
@@ -276,6 +401,7 @@ const char *ai_protocol_name(AiProtocol protocol)
     switch (protocol) {
     case AiProtocol::Responses: return "Responses";
     case AiProtocol::Messages: return "Messages";
+    case AiProtocol::DashScopeAsr: return "DashScope ASR";
     default: return "Chat Completions";
     }
 }

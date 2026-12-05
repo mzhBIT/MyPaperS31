@@ -360,10 +360,12 @@ def initialize(path):
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(articles)")}
             if "content_style_version" not in columns:
                 conn.execute("ALTER TABLE articles ADD COLUMN content_style_version INTEGER NOT NULL DEFAULT 0")
-            # Re-read current upstream entries even if the previous feed was unchanged.
-            conn.execute("UPDATE source_status SET etag='', last_modified=''")
             conn.execute("UPDATE articles SET extract_attempted=0 WHERE extracted > 0 AND content_style_version=0")
-            conn.execute("PRAGMA user_version=2")
+        if version < 3:
+            # Re-ingest current entries with the corrected feed decoder even
+            # when the upstream feed has not changed since the last request.
+            conn.execute("UPDATE source_status SET etag='', last_modified=''")
+            conn.execute("PRAGMA user_version=3")
 
 
 def timestamp_for(entry, now, previous):
@@ -584,8 +586,15 @@ def refresh_source(path, source, categories, *, register=False, verify=False):
         if source_format == "thepaper":
             entries = parse_thepaper_entries(data)
         else:
-            feed = feedparser.parse(data, sanitize_html=False,
-                                    response_headers={"content-location": final})
+            content_type = headers.get("Content-Type", "")
+            if not re.search(r"(?:^|;)\s*charset\s*=", content_type, re.I):
+                # With a Content-Location but no Content-Type, feedparser
+                # defaults XML without a declaration to ISO-8859-1.
+                # application/xml preserves XML's normal UTF-8 default.
+                content_type = "application/xml"
+            feed = feedparser.parse(data, sanitize_html=False, response_headers={
+                "content-location": final, "content-type": content_type,
+            })
             entries = feed.entries
             if register:
                 if not feed.version:

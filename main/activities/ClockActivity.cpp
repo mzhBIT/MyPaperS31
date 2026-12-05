@@ -3,6 +3,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/StatusBarActivity.h"
 #include "clock/PomodoroTimer.h"
+#include "clock/CountdownTimer.h"
 #include "ui/UiLocale.h"
 
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -26,6 +27,7 @@ constexpr int inset = 48;
 constexpr int digit_width = 32;
 constexpr int colon_width = 12;
 constexpr int digit_height = 48;
+constexpr int tab_height = 76;
 
 pomodoro::Timer timer;
 
@@ -35,13 +37,31 @@ struct Rect {
 };
 
 struct Layout {
-    int width = M5.Display.width();
-    int content = M5.Display.height() - header;
-    int scale = std::max(1, std::min((width - 2 * inset) / (digit_width*4 + colon_width), content / 260));
-    int dial_x = (width - (digit_width*4 + colon_width)*scale) / 2;
-    int dial_y = at(29);
+    explicit Layout(bool countdown)
+        : width(M5.Display.width()), content(M5.Display.height() - header - tab_height),
+          dial_cells(countdown ? 8 : 5),
+          dial_width(2 * digit_width * (countdown ? 3 : 2) + colon_width * (countdown ? 2 : 1)),
+          scale(std::max(1, std::min((width - 2 * inset) / dial_width, content / 260))),
+          dial_x((width - dial_width * scale) / 2), dial_y(at(29)) {}
+
+    int width, content, dial_cells, dial_width, scale, dial_x, dial_y;
 
     int at(int percent) const { return header + content * percent / 100; }
+
+    Rect tab(int index) const {
+        const int half = width / 2;
+        return {index * half, header + content, index ? width - half : half, tab_height};
+    }
+
+    int field_center(int index) const {
+        return dial_x + (digit_width + index * (2 * digit_width + colon_width)) * scale;
+    }
+
+    Rect adjust(int field, bool increase) const {
+        const int height = std::min(62, content * 8 / 100);
+        const int y = at(increase ? 19 : 49) - height / 2;
+        return {field_center(field) - 42, y, 84, height};
+    }
 
     Rect button(int index) const {
         constexpr int gap = 18;
@@ -63,13 +83,19 @@ TextId phase_label(Phase phase)
     return TextId::PomodoroFocus;
 }
 
-void centered(TextId id, int center_x, int center_y, int width, int px,
+void centered(const char *value, int center_x, int center_y, int width, int px,
               uint16_t foreground = TFT_BLACK, uint16_t background = TFT_WHITE)
 {
-    const auto label = app_status_bar::fit(text(id), width, px);
+    const auto label = app_status_bar::fit(value, width, px);
     system_font::draw_on_background(M5.Display, label,
         center_x - system_font::measure(label, px) / 2,
         system_font::centered_y(label, center_y, px), px, foreground, background);
+}
+
+void centered(TextId id, int center_x, int center_y, int width, int px,
+              uint16_t foreground = TFT_BLACK, uint16_t background = TFT_WHITE)
+{
+    centered(text(id), center_x, center_y, width, px, foreground, background);
 }
 
 class ClockActivity final : public StatusBarActivity {
@@ -78,6 +104,9 @@ public:
     {
         const auto now = esp_timer_get_time();
         timer.update(now);
+        const auto current = countdown::snapshot();
+        _countdown = current.alerting || current.state == countdown::State::Running ||
+                     current.state == countdown::State::Paused;
         draw_page(now);
     }
 
@@ -92,16 +121,21 @@ public:
     void loop() override
     {
         const auto now = esp_timer_get_time();
-        if (timer.update(now)) _dirty = true;
+        const bool phase_changed = timer.update(now);
+        if (!_countdown && phase_changed) _dirty = true;
+        const auto current = countdown::snapshot();
+        if (_countdown && (current.state != _last_timer_state || current.alerting != _last_alerting))
+            _dirty = true;
 #if CONFIG_IDF_TARGET_ESP32S31
         // A visible running countdown is active use, like audio playback.
         // Manual standby still goes through the board's normal power path.
-        if (timer.running() && now - _last_active >= second_us) {
+        const bool running = _countdown ? current.state == countdown::State::Running : timer.running();
+        if (running && now - _last_active >= second_us) {
             mypaper::board::s31::standby::note_user_activity();
             _last_active = now;
         }
 #endif
-        const int seconds = timer.remaining_seconds(now);
+        const int seconds = _countdown ? current.seconds : timer.remaining_seconds(now);
         if (!M5.Display.displayBusy() && !touch_input_needs_fast_poll()) {
             if (_dirty) draw_page(now);
             else if (seconds != _last_seconds) draw_tick(seconds);
@@ -113,8 +147,24 @@ public:
     {
         if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
         if (status_bar_touch(event)) return true;
-        if (event.type != TouchEventType::Tap) return false;
-        const Layout layout;
+        const bool tap = event.type == TouchEventType::Tap;
+        if (!tap && event.type != TouchEventType::LongPress) return false;
+        const Layout layout(_countdown);
+        if (tap && layout.tab(0).contains(event.x, event.y)) { select_tab(false); return true; }
+        if (tap && layout.tab(1).contains(event.x, event.y)) { select_tab(true); return true; }
+        if (_countdown && countdown::snapshot().state == countdown::State::Ready) {
+            for (int field = 0; field < 3; ++field) {
+                for (const bool increase : {true, false}) {
+                    if (!layout.adjust(field, increase).contains(event.x, event.y)) continue;
+                    const int step = tap ? 1 : 10;
+                    countdown::adjust(static_cast<countdown::Field>(field), increase ? step : -step);
+                    _start_failed = false;
+                    _dirty = true;
+                    return true;
+                }
+            }
+        }
+        if (!tap) return false;
         for (int index = 0; index < 2; ++index) {
             if (!layout.button(index).contains(event.x, event.y)) continue;
             _focus = -1;
@@ -129,6 +179,9 @@ public:
         switch (key) {
             case APP_KEY_BACK:
                 ActivityManager::instance().pop();
+                return true;
+            case APP_KEY_EXTRA:
+                select_tab(!_countdown);
                 return true;
             case APP_KEY_OK:
                 activate(_focus == 1 ? 1 : 0);
@@ -151,17 +204,34 @@ public:
 
 private:
     bool _shown = false, _dirty = true;
+    bool _countdown = false, _last_alerting = false, _start_failed = false;
+    countdown::State _last_timer_state = countdown::State::Ready;
     int _focus = -1, _last_seconds = -1;
 #if CONFIG_IDF_TARGET_ESP32S31
     int64_t _last_active = -second_us;
 #endif
-    std::array<char, 5> _digits{};
+    std::array<char, 8> _digits{};
+
+    void select_tab(bool countdown)
+    {
+        if (countdown == _countdown) return;
+        _countdown = countdown;
+        _focus = -1;
+        _dirty = true;
+    }
 
     void activate(int index)
     {
-        const auto now = esp_timer_get_time();
-        if (index == 0) timer.toggle(now);
-        else timer.reset(now);
+        if (_countdown) {
+            _start_failed = false;
+            if (index == 1) countdown::reset();
+            else if (_last_alerting) countdown::silence();
+            else _start_failed = !countdown::toggle();
+        } else {
+            const auto now = esp_timer_get_time();
+            if (index == 0) timer.toggle(now);
+            else timer.reset(now);
+        }
         _dirty = true;
     }
 
@@ -169,10 +239,20 @@ private:
     Rect draw_digits(const Layout &layout, int seconds, bool full)
     {
         auto &display = M5.Display;
-        const int minutes = seconds / 60;
-        const int remainder = seconds % 60;
-        const std::array<char, 5> value{char('0' + minutes/10), char('0' + minutes%10), ':',
-                                        char('0' + remainder/10), char('0' + remainder%10)};
+        char value[8];
+        const auto write_pair = [](char *out, int number) {
+            out[0] = char('0' + number / 10 % 10);
+            out[1] = char('0' + number % 10);
+        };
+        int offset = 0;
+        if (_countdown) {
+            write_pair(value, seconds / 3600);
+            value[2] = ':';
+            offset = 3;
+        }
+        write_pair(value + offset, seconds / 60 % 60);
+        value[offset + 2] = ':';
+        write_pair(value + offset + 3, seconds % 60);
         const auto style = display.getTextStyle();
         display.setTextSize(layout.scale);
         display.setTextDatum(lgfx::datum_t::top_left);
@@ -181,8 +261,8 @@ private:
         const int y = layout.dial_y;
         int x = layout.dial_x;
         Rect changed{0, y, 0, height};
-        for (size_t index = 0; index < value.size(); ++index) {
-            const int width = (index == 2 ? colon_width : digit_width) * layout.scale;
+        for (int index = 0; index < layout.dial_cells; ++index) {
+            const int width = (value[index] == ':' ? colon_width : digit_width) * layout.scale;
             if (full || _digits[index] != value[index]) {
                 display.fillRect(x, y, width, height, TFT_WHITE);
                 const char glyph[] = {value[index], '\0'};
@@ -202,21 +282,15 @@ private:
     {
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
-        const auto changed = draw_digits(Layout{}, seconds, false);
+        const auto changed = draw_digits(Layout(_countdown), seconds, false);
         if (changed.w) M5.Display.display(changed.x, changed.y, changed.w, changed.h);
         M5.Display.endWrite();
     }
 
-    void draw_page(int64_t now)
+    void draw_pomodoro(const Layout &layout, int64_t now, int px)
     {
-        const Layout layout;
         const int mid = layout.width / 2;
-        const int px = system_font::pixel_size();
         auto &display = M5.Display;
-        display.startWrite();
-        display.setEpdMode(epd_mode_t::epd_text);
-        display.fillScreen(TFT_WHITE);
-        draw_header(text(TextId::PomodoroClock));
         centered(phase_label(timer.phase()), mid, layout.at(20), layout.width-2*inset, std::min(px+8, 48));
         draw_digits(layout, timer.remaining_seconds(now), true);
 
@@ -238,8 +312,37 @@ private:
             }
         }
 
-        const TextId primary = timer.running() ? TextId::PomodoroPause :
-            timer.state() == State::Paused ? TextId::PomodoroResume : TextId::PomodoroStart;
+    }
+
+    void draw_countdown(const Layout &layout, const countdown::Snapshot &current, int px)
+    {
+        auto &display = M5.Display;
+        draw_digits(layout, current.seconds, true);
+        if (current.state == countdown::State::Ready) {
+            constexpr TextId fields[] = {TextId::ClockHours, TextId::ClockMinutes, TextId::ClockSeconds};
+            for (int field = 0; field < 3; ++field) {
+                for (const bool increase : {true, false}) {
+                    const auto box = layout.adjust(field, increase);
+                    display.drawRoundRect(box.x, box.y, box.w, box.h, 8, TFT_BLACK);
+                    centered(increase ? "+" : "-", layout.field_center(field),
+                             box.y + box.h / 2, box.w - 12, px);
+                }
+                centered(fields[field], layout.field_center(field), layout.at(60),
+                         2 * digit_width * layout.scale, px);
+            }
+        } else if (current.state == countdown::State::Paused || current.state == countdown::State::Finished) {
+            centered(current.state == countdown::State::Paused ? TextId::Paused : TextId::ClockTimerDone,
+                     layout.width / 2, layout.at(53), layout.width - 2 * inset, px);
+        }
+        if (_start_failed) {
+            centered(TextId::ClockTimerUnavailable, layout.width / 2, layout.at(69),
+                     layout.width - 2 * inset, px);
+        }
+    }
+
+    void draw_buttons(const Layout &layout, TextId primary, int px)
+    {
+        auto &display = M5.Display;
         const TextId labels[] = {primary, TextId::PomodoroReset};
         for (int index = 0; index < 2; ++index) {
             const auto box = layout.button(index);
@@ -251,6 +354,46 @@ private:
             if (_focus == index)
                 display.fillRect(box.x + box.w/2 - 18, box.y + box.h + 8, 36, 4, TFT_BLACK);
         }
+    }
+
+    void draw_tabs(const Layout &layout, int px)
+    {
+        auto &display = M5.Display;
+        constexpr TextId labels[] = {TextId::ClockPomodoroTab, TextId::ClockTimerTab};
+        display.drawFastHLine(0, layout.tab(0).y, layout.width, TFT_BLACK);
+        for (int index = 0; index < 2; ++index) {
+            const auto box = layout.tab(index);
+            const int mid = box.x + box.w / 2;
+            centered(labels[index], mid, box.y + box.h / 2, box.w - 24, std::min(px, 42));
+            if (index == int(_countdown)) display.fillRect(mid - 26, box.y + box.h - 9, 52, 4, TFT_BLACK);
+        }
+    }
+
+    void draw_page(int64_t now)
+    {
+        const Layout layout(_countdown);
+        const int px = system_font::pixel_size();
+        auto &display = M5.Display;
+        display.startWrite();
+        display.setEpdMode(epd_mode_t::epd_text);
+        display.fillScreen(TFT_WHITE);
+        draw_header(text(TextId::Clock));
+        TextId primary = TextId::PomodoroStart;
+        if (_countdown) {
+            const auto current = countdown::snapshot();
+            _last_timer_state = current.state;
+            _last_alerting = current.alerting;
+            draw_countdown(layout, current, px);
+            if (current.alerting) primary = TextId::ClockSilence;
+            else if (current.state == countdown::State::Running) primary = TextId::PomodoroPause;
+            else if (current.state == countdown::State::Paused) primary = TextId::PomodoroResume;
+        } else {
+            draw_pomodoro(layout, now, px);
+            if (timer.running()) primary = TextId::PomodoroPause;
+            else if (timer.state() == State::Paused) primary = TextId::PomodoroResume;
+        }
+        draw_buttons(layout, primary, px);
+        draw_tabs(layout, px);
         display.display();
         display.endWrite();
         _dirty = false;

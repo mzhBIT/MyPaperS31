@@ -97,7 +97,7 @@ const Profile& profile() {
                       bit(Capability::SdCard) | bit(Capability::Wifi) |
                       bit(Capability::Speaker) |
                       bit(Capability::Frontlight) | bit(Capability::FrontlightCct) |
-                      bit(Capability::BatteryGauge) | bit(Capability::Rtc) |
+                      bit(Capability::BatteryGauge) | bit(Capability::Rtc) | bit(Capability::Vibration) |
                       bit(Capability::UsbMsc) | bit(Capability::UsbAudio)
 #if CONFIG_MYPAPER_S31_CELLULAR
                       | bit(Capability::Modem)

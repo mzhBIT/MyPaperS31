@@ -498,7 +498,8 @@ const char *ai_provider_title(AiProvider provider)
 
 class AiSettingsActivity final : public StatusBarActivity {
 public:
-    enum class Page { Providers, Provider, Model, Inputs, Outputs, Picker, TranslationLanguage, TranslationDisplay };
+    enum class Page { Providers, Provider, Model, Inputs, Outputs, Picker, TranslationLanguage, TranslationDisplay,
+                      SpeechModel, RemoveModel };
 
     explicit AiSettingsActivity(Page page = Page::Providers,
                                 AiProvider provider = AiProvider::DeepSeek,
@@ -539,7 +540,7 @@ public:
     {
         if (status_bar_touch(event) || _connection_test) return true;
         if (event.type == TouchEventType::Back) {
-            ActivityManager::instance().pop();
+            go_back();
             return true;
         }
         if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
@@ -561,7 +562,7 @@ public:
     {
         if (_connection_test) return true;
         if (key == APP_KEY_BACK) {
-            ActivityManager::instance().pop();
+            go_back();
         } else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
             move(key == APP_KEY_UP ? -1 : 1);
         } else if (key == APP_KEY_OK) {
@@ -612,14 +613,29 @@ private:
         ActivityManager::instance().push(new AiSettingsActivity(page, provider, model));
     }
 
+    void go_back()
+    {
+        if (_page == Page::RemoveModel) {
+            _page = Page::Model;
+            _notice.clear();
+            rebuild();
+            draw();
+        } else {
+            ActivityManager::instance().pop();
+        }
+    }
+
+    static constexpr TextId modality_names[] = {
+        TextId::AiText, TextId::AiImage, TextId::AiAudio, TextId::AiVideo, TextId::AiDocument,
+    };
+
     std::string modality_labels(uint8_t mask) const
     {
-        constexpr TextId names[] = {TextId::AiText, TextId::AiImage, TextId::AiAudio, TextId::AiVideo};
         std::string detail;
-        for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned i = 0; i < std::size(modality_names); ++i) {
             if (!(mask & (1u << i))) continue;
             if (!detail.empty()) detail += " / ";
-            detail += text(names[i]);
+            detail += text(modality_names[i]);
         }
         return detail.empty() ? "—" : detail;
     }
@@ -674,6 +690,11 @@ private:
                         ? TextId::ApiKeyNotConfigured : TextId::ApiKeyConfigured),
                     [this, provider] { push(Page::Provider, provider); });
             }
+#if CONFIG_IDF_TARGET_ESP32S31
+            const auto *speech_model = ai_selected_speech_model(_config);
+            add(text(TextId::AiSpeechModel), speech_model ? speech_model->id.c_str() : text(TextId::Off),
+                [this] { push(Page::SpeechModel, AiProvider::Alibaba); });
+#endif
         } else if (_page == Page::Provider) {
             const auto &settings = ai_provider_config(_config, _provider);
             add(text(TextId::AiApiKey), text(settings.api_key.empty()
@@ -690,15 +711,13 @@ private:
             if (_provider == AiProvider::DeepSeek || _provider == AiProvider::Tencent) {
                 add(text(TextId::TestConnection), {}, [this] { test_connection(); });
             }
-            if (_provider != AiProvider::DeepSeek) {
-                add(text(TextId::AiAddModel), {}, [this] {
-                    edit_field(TextId::AiModelId, {}, 96, [this](const std::string &value) {
-                        AiModelConfig model;
-                        model.id = value;
-                        if (!value.empty()) save_model(model, true);
-                    });
+            add(text(TextId::AiAddModel), {}, [this] {
+                edit_field(TextId::AiModelId, {}, 96, [this](const std::string &value) {
+                    AiModelConfig model;
+                    model.id = value;
+                    if (!value.empty()) save_model(model, true);
                 });
-            }
+            });
             for (const auto &model : _config.models) {
                 if (model.provider != _provider) continue;
                 const auto ref = model.ref;
@@ -721,6 +740,25 @@ private:
             if (_rows.empty()) {
                 add(text(TextId::AiConfigureModel), text(TextId::AiModels),
                     [] { launch_ai_model_settings(); });
+            }
+        } else if (_page == Page::SpeechModel) {
+            const auto select = [this](const std::string &id) {
+                if (ai_save_speech_model(id)) {
+                    ActivityManager::instance().pop();
+                } else {
+                    _notice = text(TextId::ModelSaveFailed);
+                    draw();
+                }
+            };
+            add(text(TextId::Off), {}, [select] { select({}); });
+            for (const auto &model : _config.models) {
+                if (!ai_supports_speech_transcription(model)) continue;
+                add(model.id, ai_provider_title(model.provider), [select, id = model.id] { select(id); });
+                if (model.id == _config.speech_model_id && !_shown) _focus = int(_rows.size()) - 1;
+            }
+            if (_rows.size() == 1) {
+                add(text(TextId::AiConfigureModel), ai_protocol_name(AiProtocol::DashScopeAsr),
+                    [this] { push(Page::Provider, AiProvider::Alibaba); });
             }
         } else if (_page == Page::TranslationLanguage) {
             const auto selected = reader_translation::load_preferences().language;
@@ -751,8 +789,17 @@ private:
                 if (mode == selected && !_shown) _focus = int(_rows.size()) - 1;
             }
         } else if (const auto *model = ai_find_model(_config, _model)) {
-            const bool editable = _provider != AiProvider::DeepSeek;
-            if (_page == Page::Model) {
+            if (_page == Page::RemoveModel) {
+                add(text(TextId::Cancel), {}, [this] { go_back(); });
+                add(text(TextId::AiRemoveModel), ai_model_label(_config, _model), [this] {
+                    if (ai_remove_model(_provider, _model)) {
+                        ActivityManager::instance().pop();
+                    } else {
+                        _notice = text(TextId::AiRemoveModelFailed);
+                        draw();
+                    }
+                });
+            } else if (_page == Page::Model) {
                 add(text(TextId::AiSetDefault),
                     _config.default_model == _model && ai_text_chat_available(_config, *model)
                         ? text(TextId::DefaultModel) : "", [this] {
@@ -763,24 +810,41 @@ private:
                         _notice = deepseek_config_save_default_model(_model) ? "" : text(TextId::ModelSaveFailed);
                     }
                 });
-                add(text(TextId::AiProtocol), ai_protocol_name(model->protocol), editable ? Action([this] {
+                add(text(TextId::AiProtocol), ai_protocol_name(model->protocol), _provider != AiProvider::DeepSeek ? Action([this] {
                     auto updated = *ai_find_model(_config, _model);
-                    updated.protocol = static_cast<AiProtocol>((unsigned(updated.protocol) + 1) % 3);
+                    const auto previous = updated.protocol;
+                    const auto last = _provider == AiProvider::Alibaba ? AiProtocol::DashScopeAsr
+                                                                      : AiProtocol::Messages;
+                    updated.protocol = previous == last ? AiProtocol::Chat
+                        : static_cast<AiProtocol>(unsigned(previous) + 1);
+                    if (updated.protocol == AiProtocol::DashScopeAsr) {
+                        updated.input = AiAudio;
+                        updated.output = AiText;
+                    } else if (previous == AiProtocol::DashScopeAsr) {
+                        updated.input = AiText;
+                        updated.output = AiText;
+                    }
                     save_model(updated, false);
                 }) : Action{});
-                add(text(TextId::AiInputs), modality_labels(model->input), editable ? Action([this] {
+                add(text(TextId::AiInputs), modality_labels(model->input), [this] {
                     push(Page::Inputs, _provider, _model);
-                }) : Action{});
-                add(text(TextId::AiOutputs), modality_labels(model->output), editable ? Action([this] {
+                });
+                add(text(TextId::AiOutputs), modality_labels(model->output), [this] {
                     push(Page::Outputs, _provider, _model);
-                }) : Action{});
+                });
                 if (model->multimodal()) add(text(TextId::AiMultimodal), {});
+                add(text(TextId::AiRemoveModel), {}, [this] {
+                    _page = Page::RemoveModel;
+                    _focus = _scroll = 0;
+                    _notice.clear();
+                });
             } else {
-                constexpr TextId names[] = {TextId::AiText, TextId::AiImage, TextId::AiAudio, TextId::AiVideo};
-                const uint8_t mask = _page == Page::Inputs ? model->input : model->output;
-                for (unsigned i = 0; i < 4; ++i) {
+                const bool inputs = _page == Page::Inputs;
+                const uint8_t mask = inputs ? model->input : model->output;
+                const unsigned count = inputs ? std::size(modality_names) : std::size(modality_names) - 1;
+                for (unsigned i = 0; i < count; ++i) {
                     const uint8_t bit = 1u << i;
-                    add(text(names[i]), mask & bit ? text(TextId::On) : text(TextId::Off), [this, bit] {
+                    add(text(modality_names[i]), mask & bit ? text(TextId::On) : text(TextId::Off), [this, bit] {
                         auto updated = *ai_find_model(_config, _model);
                         auto &flags = _page == Page::Inputs ? updated.input : updated.output;
                         flags ^= bit;
@@ -833,7 +897,8 @@ private:
         auto action = _rows[_focus].action;
         // Picker actions may dismiss this activity.
         if (_page == Page::Picker || _page == Page::TranslationLanguage ||
-            _page == Page::TranslationDisplay) {
+            _page == Page::TranslationDisplay || _page == Page::SpeechModel ||
+            _page == Page::RemoveModel) {
             action();
             return;
         }
@@ -869,6 +934,8 @@ private:
         case Page::Picker: return text(TextId::AiChooseModel);
         case Page::TranslationLanguage: return text(TextId::AiTranslationLanguage);
         case Page::TranslationDisplay: return text(TextId::AiTranslationDisplay);
+        case Page::SpeechModel: return text(TextId::AiSpeechModel);
+        case Page::RemoveModel: return text(TextId::AiRemoveModel);
         default: return text(TextId::AiModels);
         }
     }

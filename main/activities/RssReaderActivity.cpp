@@ -53,6 +53,9 @@
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <sdkconfig.h>
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "boards/MyPaperS31/AccelerometerS31.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1332,6 +1335,9 @@ public:
     ~RssReaderActivity() override
     {
         stop_article_image_loader();
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (bing_wallpaper_mode()) leave_wallpaper_view();
+#endif
         if (!bing_wallpaper_mode()) reader_text_renderer().releaseFontStreamCache();
         if (_image_result_queue) {
             vQueueDelete(_image_result_queue);
@@ -1342,6 +1348,9 @@ public:
 
     void on_create() override
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (bing_wallpaper_mode()) _wallpaper_base_rotation = M5.Display.getRotation();
+#endif
         if (!bing_wallpaper_mode()) {
             _reader_overlay.set_profile(ReaderProfile::Rss);
             // Snapshot all preferences together on the first RSS visit.
@@ -1414,6 +1423,9 @@ public:
         }
         poll_news_load();
         if (poll_article_image_loader()) return;
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (poll_wallpaper_orientation()) return;
+#endif
         if (_selection.active()) { _selection.poll(); return; }
         if (_source_list_pending && !_news_load && !_source_menu_open && show_source_filter())
             start_news_load(NewsLoadKind::Open);
@@ -1448,8 +1460,23 @@ public:
         return _view == View::Article && !bing_wallpaper_mode()
             ? reader_book_cover_path(ReaderProfile::Rss) : nullptr;
     }
-    void on_hide() override { _selection.dismiss(); }
-    void on_standby_enter() override { on_hide(); _auto_page.reset(); }
+    void on_hide() override
+    {
+        _selection.dismiss();
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (bing_wallpaper_mode()) leave_wallpaper_view();
+#endif
+    }
+
+    void on_standby_enter() override
+    {
+        _selection.dismiss();
+        _auto_page.reset();
+#if CONFIG_IDF_TARGET_ESP32S31
+        // Keep the display orientation for the standby framebuffer snapshot.
+        if (bing_wallpaper_mode()) stop_wallpaper_motion();
+#endif
+    }
     void on_standby_resume() override { _auto_page.reset(); }
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
     bool on_cover_home_key() override { return _view == View::Article && on_key(APP_KEY_BACK); }
@@ -1576,6 +1603,15 @@ public:
 
         if (_view == View::Article) {
             if (bing_wallpaper_mode()) {
+#if CONFIG_IDF_TARGET_ESP32S31
+                if (event.type == TouchEventType::LongPress) {
+                    _wallpaper_manual_orientation = true;
+                    stop_wallpaper_motion();
+                    const bool landscape = M5.Display.width() > M5.Display.height();
+                    if (set_wallpaper_rotation(landscape ? 0 : 1)) draw_article();
+                    return true;
+                }
+#endif
                 if (event.type == TouchEventType::SwipeLeft) {
                     switch_bing_wallpaper(1);
                     return true;
@@ -1914,6 +1950,16 @@ private:
     bool _discard_news_load = false;
     bool _confirm_wallpaper_save = false;
     int _wallpaper_save_choice = 0;
+#if CONFIG_IDF_TARGET_ESP32S31
+    mypaper::board::s31::Accelerometer _wallpaper_accel;
+    mypaper::board::s31::GravityOrientation _wallpaper_candidate =
+        mypaper::board::s31::GravityOrientation::Unknown;
+    int64_t _wallpaper_sample_us = 0;
+    int64_t _wallpaper_candidate_us = 0;
+    uint8_t _wallpaper_base_rotation = 0;
+    bool _wallpaper_accel_attempted = false;
+    bool _wallpaper_manual_orientation = false;
+#endif
     int _feed_focus = 0;
     int _feed_scroll = 0;
     int _non_quality_refresh_count = 0;
@@ -3743,6 +3789,71 @@ private:
         return _entry == Entry::BingWallpaper;
     }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+    void stop_wallpaper_motion()
+    {
+        _wallpaper_accel.stop();
+        _wallpaper_accel_attempted = false;
+        _wallpaper_candidate = mypaper::board::s31::GravityOrientation::Unknown;
+        _wallpaper_sample_us = 0;
+    }
+
+    bool set_wallpaper_rotation(int turn)
+    {
+        const uint8_t rotation = ((_wallpaper_base_rotation + turn) & 3) |
+                                 (_wallpaper_base_rotation & 4);
+        if (M5.Display.getRotation() == rotation) return false;
+        M5.Display.waitDisplay();
+        M5.Display.setRotation(rotation);
+        touch_input_cancel_until_release();
+        return true;
+    }
+
+    void leave_wallpaper_view()
+    {
+        stop_wallpaper_motion();
+        _wallpaper_manual_orientation = false;
+        set_wallpaper_rotation(0);
+    }
+
+    bool poll_wallpaper_orientation()
+    {
+        using namespace mypaper::board::s31;
+        if (!bing_wallpaper_mode() || _view != View::Article || _wallpaper_manual_orientation)
+            return false;
+        if (_confirm_wallpaper_save || touch_input_contact().down) {
+            _wallpaper_candidate = GravityOrientation::Unknown;
+            return false;
+        }
+        constexpr int64_t sample_interval_us = 200000;
+        constexpr int64_t stable_us = 800000;
+        const int64_t now = esp_timer_get_time();
+        const int64_t interval = now - _wallpaper_sample_us;
+        if (interval < sample_interval_us || M5.Display.displayBusy()) return false;
+        if (interval > 2 * sample_interval_us) _wallpaper_candidate = GravityOrientation::Unknown;
+        _wallpaper_sample_us = now;
+        if (!_wallpaper_accel_attempted) {
+            _wallpaper_accel_attempted = true;
+            _wallpaper_accel.start();
+            return false;
+        }
+        GravitySample sample;
+        const auto candidate = _wallpaper_accel.read(sample)
+            ? gravity_orientation(sample) : GravityOrientation::Unknown;
+        if (candidate != _wallpaper_candidate) {
+            _wallpaper_candidate = candidate;
+            _wallpaper_candidate_us = now;
+            return false;
+        }
+        if (candidate == GravityOrientation::Unknown || now - _wallpaper_candidate_us < stable_us ||
+            !set_wallpaper_rotation(static_cast<int>(candidate))) return false;
+        ESP_LOGI(TAG, "Bing wallpaper rotation=%u gravity=%d,%d,%d mg",
+                 unsigned(M5.Display.getRotation()), sample.x, sample.y, sample.z);
+        draw_article();
+        return true;
+    }
+#endif
+
     void draw_bing_wallpaper()
     {
         if (g_article_images.empty() || g_article_images.front().path.empty()) {
@@ -3761,7 +3872,7 @@ private:
         int screen_h = M5.Display.height();
         const int content_h = std::max(1, screen_h - ARTICLE_TOP_H);
         const int line_h = std::max(1, system_font::line_height());
-        constexpr int caption_gap = 24;
+        const int caption_gap = screen_w > screen_h ? 16 : 24;
         const int max_caption_lines = std::max(0, (content_h / 2 - caption_gap) / line_h);
         const auto &item = g_items[g_focus];
         const auto caption = wrap_text_lines(item.body_html.empty() ? item.text : strip_html(item.body_html),
@@ -3775,7 +3886,7 @@ private:
         int draw_w = std::max(1, (int)((float)image.width * scale + 0.5f));
         int draw_h = std::max(1, (int)((float)image.height * scale + 0.5f));
         int x = std::max(0, (screen_w - draw_w) / 2);
-        int y = ARTICLE_TOP_H + std::max(0, (image_h - draw_h) / 2);
+        int y = ARTICLE_TOP_H + std::max(0, (content_h - draw_h - caption_h) / 2);
 
         bool ok = draw_article_image_file(M5.Display, image, x, y,
                                           draw_w, draw_h, scale);
@@ -4271,6 +4382,9 @@ private:
             _article_body.clear();
             clear_article_translation();
             _comparison_starts.clear();
+#if CONFIG_IDF_TARGET_ESP32S31
+            if (bing_wallpaper_mode()) leave_wallpaper_view();
+#endif
             _view = View::Items;
             redraw_list();
             return true;

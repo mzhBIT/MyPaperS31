@@ -11,7 +11,7 @@
    python -c "import secrets; print(secrets.token_hex(32))"
    ```
 
-3. 在 **Container Manager → 映像 → 导入**，选择交付的 `mypaper-rss-reader-1.7.0-amd64.tar.gz`。也可以通过 SSH 执行 `sudo docker load -i mypaper-rss-reader-1.7.0-amd64.tar.gz`。该包适用于 x86-64 群晖。ARM 群晖需要构建同架构镜像，在已启用 SSH 的群晖项目目录执行以下命令。也可用它在 x86-64 群晖从源码构建。
+3. 在 **Container Manager → 映像 → 导入**，选择交付的 `mypaper-rss-reader-1.7.1-amd64.tar.gz`。也可以通过 SSH 执行 `sudo docker load -i mypaper-rss-reader-1.7.1-amd64.tar.gz`。该包适用于 x86-64 群晖。ARM 群晖需要构建同架构镜像，在已启用 SSH 的群晖项目目录执行以下命令。也可用它在 x86-64 群晖从源码构建。
 
    ```sh
    sudo docker compose -f compose.yaml -f compose.build.yaml build rss-reader
@@ -56,11 +56,13 @@ sudo docker compose --env-file .env -f compose.yaml up -d
 
 ## 从旧版本升级
 
-导入 1.7.0 镜像后，把现有项目内的 `compose.yaml` 替换为本版，已有 1.6.0 配置时继续使用原来的 `sources.json`。若从更早版本升级，可以合入新版的澎湃新闻源和「时事」分类。如果 `.env` 里显式配置了 `RSS_IMAGE`，将其更新为 `mypaper/rss-reader:1.7.0`。沿用群晖上的 `.env`、项目名称、数据卷和 SakuraFrp 地址。原项目是 `rss` 时，可进入其目录运行下方命令。Container Manager 中也可以重新部署同一项目。
+导入 1.7.1 镜像后，把现有项目内的 `compose.yaml` 替换为本版，已有 1.6.0 或 1.7.0 配置时继续使用原来的 `sources.json`。若从更早版本升级，可以合入新版的澎湃新闻源和「时事」分类。如果 `.env` 里显式配置了 `RSS_IMAGE`，将其更新为 `mypaper/rss-reader:1.7.1`。沿用群晖上的 `.env`、项目名称、数据卷和 SakuraFrp 地址。原项目是 `rss` 时，可进入其目录运行下方命令。Container Manager 中也可以重新部署同一项目。
 
 ```sh
 sudo docker compose -p rss --env-file .env up -d --force-recreate rss-reader
 ```
+
+1.7.1 修复了缺少 XML 编码声明的 UTF-8 订阅被误解码的问题。首次启动会重新拉取当前订阅，修正上游仍在返回的条目标题。
 
 从设备已添加的订阅直接进入。新版固件在列表末尾上滑时取下一批旧消息，列表顶部下滑时重新查看群晖已经采集到的最新消息。上游仍由群晖按采集间隔拉取。
 
@@ -131,6 +133,6 @@ sudo docker compose -p rss --env-file .env -f compose.yaml -f compose.build.yaml
 ```sh
 python -m pip install -r requirements.txt
 python -m unittest -v test_server
-docker build --platform linux/amd64 -t mypaper/rss-reader:1.7.0 .
-docker save mypaper/rss-reader:1.7.0 | gzip > mypaper-rss-reader-1.7.0-amd64.tar.gz
+docker build --platform linux/amd64 -t mypaper/rss-reader:1.7.1 .
+docker save mypaper/rss-reader:1.7.1 | gzip > mypaper-rss-reader-1.7.1-amd64.tar.gz
 ```

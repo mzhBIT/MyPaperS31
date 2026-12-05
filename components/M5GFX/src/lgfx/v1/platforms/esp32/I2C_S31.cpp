@@ -26,7 +26,7 @@ cpp::result<void, error_t> init(int n, int sda, int scl) {
   c.scl_io_num = static_cast<gpio_num_t>(scl);
   c.clk_source = I2C_CLK_SRC_DEFAULT; c.glitch_ignore_cnt = 7;
   c.flags.enable_internal_pullup = true;
-  p.lock = xSemaphoreCreateMutex();
+  p.lock = xSemaphoreCreateRecursiveMutex();
   if (!p.lock) return checked(ESP_ERR_NO_MEM);
   auto e = i2c_new_master_bus(&c, &p.bus);
   if (e != ESP_OK) { vSemaphoreDelete(p.lock); p.lock = nullptr; return checked(e); }
@@ -48,17 +48,17 @@ cpp::result<void, error_t> release(int n) {
   if (n < 0 || n >= SOC_I2C_NUM) return checked(ESP_ERR_INVALID_ARG);
   auto& p = ports[n];
   if (!p.bus) return {};
-  xSemaphoreTake(p.lock, portMAX_DELAY);
+  xSemaphoreTakeRecursive(p.lock, portMAX_DELAY);
   auto e = i2c_del_master_bus(p.bus);
   if (e == ESP_OK) p.bus = nullptr;
-  xSemaphoreGive(p.lock);
+  xSemaphoreGiveRecursive(p.lock);
   return checked(e);
 }
 cpp::result<void, error_t> transactionWriteRead(int n, int addr,
     const uint8_t* w, uint8_t wn, uint8_t* r, size_t rn, uint32_t freq) {
   if (n < 0 || n >= SOC_I2C_NUM || !ports[n].bus) return checked(ESP_ERR_INVALID_STATE);
   auto& p = ports[n];
-  if (xSemaphoreTake(p.lock, pdMS_TO_TICKS(100)) != pdTRUE) {
+  if (xSemaphoreTakeRecursive(p.lock, pdMS_TO_TICKS(100)) != pdTRUE) {
     if (addr == 0x20 || addr == 0x68)
       ESP_LOGW("I2C_S31", "port=%d addr=%02x bus lock timeout (100 ms)", n, addr);
     return checked(ESP_ERR_TIMEOUT);
@@ -90,7 +90,7 @@ cpp::result<void, error_t> transactionWriteRead(int n, int addr,
       last_error[device] = now; reported[device] = true;
     }
   }
-  xSemaphoreGive(p.lock); return checked(e);
+  xSemaphoreGiveRecursive(p.lock); return checked(e);
 }
 cpp::result<void, error_t> transactionWrite(int n, int addr, const uint8_t* w, uint8_t wn, uint32_t f) {
   return transactionWriteRead(n, addr, w, wn, nullptr, 0, f);
@@ -105,8 +105,24 @@ cpp::result<uint8_t, error_t> readRegister8(int n, int addr, uint8_t reg, uint32
   return v;
 }
 cpp::result<void, error_t> writeRegister8(int n, int addr, uint8_t reg, uint8_t v, uint8_t mask, uint32_t f) {
-  if (mask) { auto old = readRegister8(n, addr, reg, f); if (old.has_error()) return cpp::fail(old.error()); v |= old.value() & mask; }
-  uint8_t w[] = {reg, v}; return transactionWrite(n, addr, w, 2, f);
+  if (!mask) {
+    const uint8_t w[] = {reg, v};
+    return transactionWrite(n, addr, w, sizeof(w), f);
+  }
+  if (n < 0 || n >= SOC_I2C_NUM || !ports[n].bus) return checked(ESP_ERR_INVALID_STATE);
+  auto& p = ports[n];
+  // The motor, PA and panel share a TCA output register. Retain the bus
+  // lock across the read and write so their masked updates cannot race.
+  if (xSemaphoreTakeRecursive(p.lock, pdMS_TO_TICKS(100)) != pdTRUE) return checked(ESP_ERR_TIMEOUT);
+  const auto old = readRegister8(n, addr, reg, f);
+  if (old.has_error()) {
+    xSemaphoreGiveRecursive(p.lock);
+    return cpp::fail(old.error());
+  }
+  const uint8_t w[] = {reg, static_cast<uint8_t>(v | (old.value() & mask))};
+  const auto result = transactionWrite(n, addr, w, sizeof(w), f);
+  xSemaphoreGiveRecursive(p.lock);
+  return result;
 }
 // Pin switching during autodetection is not used on the fixed S31 Board.
 i2c_temporary_switcher_t::i2c_temporary_switcher_t(int n, int sda, int scl) : _i2c_port(n) { init(n, sda, scl); }

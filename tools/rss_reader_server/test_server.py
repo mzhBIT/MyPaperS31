@@ -367,6 +367,32 @@ class ServerTest(unittest.TestCase):
         self.assertIn("<strong>world</strong>", description)
         self.assertIn(".gray4", description)
 
+    def test_feed_encoding_upgrade_refetches_and_relays_chinese_title(self):
+        source = self.config["sources"][0]
+        title = "韩国年度出口额首破万亿美元，三星、SK 海力士高管获最高产业界勋章"
+        feed = RSS.decode("utf-8").replace("<title>One</title>", f"<title>{title}</title>")
+        with database(self.path) as conn:
+            conn.execute("UPDATE articles SET title='legacy corrupted title' WHERE source='ithome'")
+            conn.execute("UPDATE source_status SET etag='old', last_modified='old' WHERE source='ithome'")
+            conn.execute("PRAGMA user_version=2")
+
+        initialize(self.path)
+
+        for encoding, content_type in (("utf-8", "text/xml"), ("gb18030", "text/xml; charset=gb18030")):
+            with self.subTest(encoding=encoding):
+                with patch("feeds.fetch", return_value=(
+                    200, {"Content-Type": content_type}, feed.encode(encoding), source["url"]
+                )) as fetch:
+                    count = refresh_source(self.path, source, self.config["categories"], verify=True)
+                self.assertEqual(count, 1)
+                self.assertEqual(fetch.call_args.args[2], {})
+                item = self.api("items?source=ithome").json["items"][0]
+                self.assertEqual(item["title"], title)
+                rss = f"/rss/{FEED_KEY}/source-ithome.xml"
+                for query in ("brief=1", f"article={item['id']}"):
+                    response = self.client.get(f"{rss}?{query}")
+                    self.assertEqual(ET.fromstring(response.data).findtext("./channel/item/title"), title)
+
     def test_cached_extraction_restores_inline_styles_after_upgrade(self):
         source = self.config["sources"][0]
         with database(self.path) as conn:

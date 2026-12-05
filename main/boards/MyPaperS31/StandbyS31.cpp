@@ -3,6 +3,7 @@
 #include "Pins.h"
 #include "activities/ActivityManager.h"
 #include "audio/audio_radio.h"
+#include "clock/CountdownTimer.h"
 #include "frontlight/frontlight.h"
 #include "input/touch_input.h"
 #include "time/network_time.h"
@@ -122,15 +123,30 @@ esp_err_t sleep_until_power() {
     for (unsigned wake = 0; wake < 32; ++wake) {
         ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
         if (ret != ESP_OK) break;
+        const auto timer_deadline = countdown::wake_deadline_us();
+        if (timer_deadline) {
+            const auto left = timer_deadline - esp_timer_get_time();
+            if (left <= 0) {
+                esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
+                return ESP_OK; // Timer completed during standby preparation.
+            }
+            ret = esp_sleep_enable_timer_wakeup(left);
+            if (ret != ESP_OK) break;
+        }
         hold_pins(true); // Keep SD powered/mounted; retain idle bus levels.
         std::fflush(stdout);
         ret = esp_light_sleep_start();
         hold_pins(false);
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
+        if (timer_deadline) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
         rtc_gpio_hold_dis(irq);
         rtc_gpio_deinit(irq);
         gpio_config(&config);
         if (ret != ESP_OK) break;
+        if (timer_deadline && esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+            ESP_LOGI(TAG, "countdown timer wake");
+            return ESP_OK;
+        }
         if (!read_power(&down)) { ret = ESP_FAIL; break; }
         if (down) {
             ESP_LOGI(TAG, "power wake; same process/RAM retained");
@@ -191,6 +207,11 @@ void request_shutdown() {
 }
 bool service() {
     const bool automatic = !pending;
+    if (countdown::alert_active()) {
+        if (automatic) note_user_activity();
+        else countdown::silence();
+        return false;
+    }
     if (automatic) {
         if (idle_minutes == 0) return false;
         if (keys::input_active() || audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING) {
@@ -274,6 +295,7 @@ bool service() {
     reader_book_cover_release();
     standby_wallpaper_release();
     if (ret == ESP_OK && shutting_down) {
+        countdown::reset();
         frontlight_set_suspended(true);
         snapshot.reset(); // No return to the old activity after closing apps.
         manager.close_apps_for_shutdown(); // Save local progress and reading time.

@@ -15,6 +15,8 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <memory>
+#include <type_traits>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -24,8 +26,8 @@ namespace {
 
 constexpr const char *TAG = "DEEPSEEK_API";
 constexpr int HTTP_TIMEOUT_MS = 30000;
-// A 4 MiB source image expands to about 5.34 MiB in Base64. This remains well
-// under DeepSeek's 48 MiB inline limit while keeping PSRAM use bounded.
+// A 4 MiB source image expands to about 5.34 MiB in Base64, so request
+// budgeting includes the expansion even though encoding is streamed.
 constexpr size_t MAX_REQUEST_BYTES = 6 * 1024 * 1024;
 constexpr size_t MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
 constexpr size_t MAX_RESPONSE_BYTES = 256 * 1024;
@@ -131,6 +133,9 @@ esp_http_client_handle_t open_connection(const std::string &api_key, AiProtocol 
             const std::string authorization = "Bearer " + api_key;
             auth_result = esp_http_client_set_header(client, "Authorization", authorization.c_str());
         }
+        if (auth_result == ESP_OK && protocol == AiProtocol::DashScopeAsr) {
+            auth_result = esp_http_client_set_header(client, "X-DashScope-SSE", "disable");
+        }
         if (auth_result != ESP_OK) {
             ESP_LOGW(TAG, "%s authentication header setup failed: %s",
                      trace->operation, esp_err_to_name(auth_result));
@@ -198,139 +203,255 @@ const char *image_mime_type(const std::string &path)
     return nullptr;
 }
 
-bool base64_image(const std::string &path, std::string *encoded, std::string *error)
+void base64_triplet(const uint8_t *bytes, size_t count, char *encoded)
 {
-    const char *mime = image_mime_type(path);
-    struct stat st = {};
-    if (!mime || stat(path.c_str(), &st) != 0 || st.st_size <= 0) {
-        *error = "Attached image cannot be opened";
-        return false;
-    }
-    if (static_cast<size_t>(st.st_size) > MAX_INLINE_IMAGE_BYTES) {
-        *error = "Attached image exceeds the 4 MiB device limit";
-        return false;
-    }
-    FILE *file = fopen(path.c_str(), "rb");
-    if (!file) { *error = "Attached image cannot be read"; return false; }
     static constexpr char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    encoded->clear();
-    encoded->reserve(std::strlen(mime) + 32 + (static_cast<size_t>(st.st_size) + 2) / 3 * 4);
-    *encoded = std::string("data:") + mime + ";base64,";
-    uint8_t bytes[3];
-    while (true) {
-        const size_t count = fread(bytes, 1, sizeof(bytes), file);
-        if (!count) break;
-        encoded->push_back(table[bytes[0] >> 2]);
-        encoded->push_back(table[((bytes[0] & 0x03) << 4) | (count > 1 ? bytes[1] >> 4 : 0)]);
-        encoded->push_back(count > 1 ? table[((bytes[1] & 0x0f) << 2) | (count > 2 ? bytes[2] >> 6 : 0)] : '=');
-        encoded->push_back(count > 2 ? table[bytes[2] & 0x3f] : '=');
-        if (count < sizeof(bytes)) break;
-    }
-    const bool ok = !ferror(file);
-    fclose(file);
-    if (!ok) { encoded->clear(); *error = "Attached image read failed"; }
-    return ok;
+    const unsigned first = bytes[0];
+    const unsigned second = count > 1 ? bytes[1] : 0;
+    const unsigned third = count > 2 ? bytes[2] : 0;
+    encoded[0] = table[first >> 2];
+    encoded[1] = table[((first & 3) << 4) | (second >> 4)];
+    encoded[2] = count > 1 ? table[((second & 15) << 2) | (third >> 6)] : '=';
+    encoded[3] = count > 2 ? table[third & 63] : '=';
 }
 
-bool encoded_message(const DeepSeekMessage &message, const AiModelConfig &model,
-                     std::string *out, std::string *error)
+struct RequestMessage {
+    const DeepSeekMessage *message = nullptr;
+    const char *image_mime = nullptr;
+    size_t image_bytes = 0;
+    size_t body_bytes = 0;
+};
+
+struct ChatRequest {
+    std::string prefix;
+    std::string suffix;
+    std::vector<RequestMessage> messages; // Newest first, sent in reverse order.
+    size_t body_bytes = 0;
+    bool has_system_message = false;
+};
+
+template <typename Write>
+bool write_json_string(std::string_view value, const Write &write)
 {
-    *out = "{\"role\":\"" + json_escape(message.role) + "\",\"content\":";
-    const auto text = json_escape(message.content);
-    if (message.image_path.empty()) {
-        *out += "\"" + text + "\"}";
-        return true;
+    if (!write("\"")) return false;
+    static constexpr char hex[] = "0123456789abcdef";
+    size_t start = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const auto c = static_cast<unsigned char>(value[i]);
+        if (c >= 0x20 && c != '\\' && c != '"') continue;
+        if (!write(value.substr(start, i - start))) return false;
+        switch (c) {
+        case '\n': if (!write("\\n")) return false; break;
+        case '\r': if (!write("\\r")) return false; break;
+        case '\t': if (!write("\\t")) return false; break;
+        case '\\': if (!write("\\\\")) return false; break;
+        case '"':  if (!write("\\\"")) return false; break;
+        default: {
+            const char escaped[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+            if (!write({escaped, sizeof(escaped)})) return false;
+            break;
+        }
+        }
+        start = i + 1;
     }
-    if (!ai_supports_chat_image(model)) {
-        *error = "This model does not accept images";
-        return false;
-    }
-    std::string image;
-    if (!base64_image(message.image_path, &image, error)) return false;
-    switch (model.protocol) {
-    case AiProtocol::Responses:
-        *out += "[{\"type\":\"input_text\",\"text\":\"" + text +
-                "\"},{\"type\":\"input_image\",\"image_url\":\"" + image + "\"}]}";
-        break;
-    case AiProtocol::Messages: {
-        const auto data = image.find(',') + 1;
-        *out += "[{\"type\":\"text\",\"text\":\"" + text +
-                "\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"";
-        *out += image_mime_type(message.image_path);
-        *out += "\",\"data\":\"";
-        out->append(image, data, std::string::npos);
-        *out += "\"}}]}";
-        break;
-    }
-    default:
-        *out += "[{\"type\":\"text\",\"text\":\"" + text +
-                "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + image + "\"}}]}";
-        break;
-    }
-    return true;
+    return write(value.substr(start)) && write("\"");
 }
 
-bool build_request(const AiModelConfig &model, bool thinking,
-                   const std::vector<DeepSeekMessage> &messages,
-                   const std::string &instructions, unsigned max_output_tokens,
-                   std::string *body, std::string *error)
+template <typename Write, typename Image>
+bool write_message(const RequestMessage &item, AiProtocol protocol, const Write &write, const Image &image)
 {
-    std::vector<std::string> encoded;
-    encoded.reserve(messages.size());
-    size_t used = 512;
-    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
-        std::string item;
-        if (!encoded_message(*it, model, &item, error)) return false;
-        if (used + item.size() + 1 > MAX_REQUEST_BYTES) break;
-        used += item.size() + 1;
-        encoded.push_back(std::move(item));
-    }
-    std::reverse(encoded.begin(), encoded.end());
-    if (!encoded.empty() && messages[messages.size() - encoded.size()].role == "assistant") {
-        encoded.erase(encoded.begin());
-    }
-    if (encoded.empty()) {
-        *error = "Conversation is empty";
+    const auto &message = *item.message;
+    if (!write("{\"role\":") || !write_json_string(message.role, write) || !write(",\"content\":")) {
         return false;
     }
+    if (!item.image_mime) return write_json_string(message.content, write) && write("}");
 
-    body->clear();
-    body->reserve(used);
-    *body = "{\"model\":\"" + json_escape(model.id) + "\"";
+    if (protocol == AiProtocol::Messages) {
+        return write("[{\"type\":\"text\",\"text\":") && write_json_string(message.content, write) &&
+               write("},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"") &&
+               write(item.image_mime) && write("\",\"data\":\"") && image(item) && write("\"}}]}");
+    }
+    if (protocol == AiProtocol::Responses) {
+        return write("[{\"type\":\"input_text\",\"text\":") && write_json_string(message.content, write) &&
+               write("},{\"type\":\"input_image\",\"image_url\":\"data:") &&
+               write(item.image_mime) && write(";base64,") && image(item) && write("\"}]}");
+    }
+    return write("[{\"type\":\"text\",\"text\":") && write_json_string(message.content, write) &&
+           write("},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:") &&
+           write(item.image_mime) && write(";base64,") && image(item) && write("\"}}]}");
+}
+
+bool plan_chat_request(const AiModelConfig &model, bool thinking,
+                       const std::vector<DeepSeekMessage> &messages,
+                       const std::string &instructions, unsigned max_output_tokens,
+                       ChatRequest *request, std::string *error)
+{
+    auto &prefix = request->prefix;
+    auto &suffix = request->suffix;
+    prefix = "{\"model\":\"" + json_escape(model.id) + "\"";
     if (!instructions.empty() && model.protocol != AiProtocol::Chat) {
-        *body += model.protocol == AiProtocol::Responses ? ",\"instructions\":\"" : ",\"system\":\"";
-        *body += json_escape(instructions) + "\"";
+        prefix += model.protocol == AiProtocol::Responses ? ",\"instructions\":\"" : ",\"system\":\"";
+        prefix += json_escape(instructions) + "\"";
     }
-    *body += model.protocol == AiProtocol::Responses ? ",\"input\":[" : ",\"messages\":[";
-    const bool chat_instructions = !instructions.empty() && model.protocol == AiProtocol::Chat;
-    if (chat_instructions) {
-        *body += "{\"role\":\"system\",\"content\":\"" + json_escape(instructions) + "\"}";
+    prefix += model.protocol == AiProtocol::Responses ? ",\"input\":[" : ",\"messages\":[";
+    request->has_system_message = !instructions.empty() && model.protocol == AiProtocol::Chat;
+    if (request->has_system_message) {
+        prefix += "{\"role\":\"system\",\"content\":\"" + json_escape(instructions) + "\"}";
     }
-    for (size_t i = 0; i < encoded.size(); ++i) {
-        if (i || chat_instructions) body->push_back(',');
-        *body += encoded[i];
-    }
+
     if (model.provider == AiProvider::DeepSeek) {
-        *body += thinking
-                    ? "],\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"high\","
-                    : "],\"thinking\":{\"type\":\"disabled\"},";
-        *body += "\"stream\":true,\"max_tokens\":";
+        suffix = thinking
+                     ? "],\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":\"high\","
+                     : "],\"thinking\":{\"type\":\"disabled\"},";
+        suffix += "\"stream\":true,\"max_tokens\":";
     } else {
-        *body += "]";
+        suffix = "]";
         const bool hunyuan_translation = !instructions.empty() && !thinking &&
             model.provider == AiProvider::Tencent && (model.id == "hy4-flash" || model.id == "hy4");
         if (hunyuan_translation && model.protocol != AiProtocol::Responses) {
-            *body += ",\"thinking\":{\"type\":\"disabled\"}";
+            suffix += ",\"thinking\":{\"type\":\"disabled\"}";
         }
         if (!instructions.empty() && !thinking && model.provider == AiProvider::Alibaba &&
             model.protocol == AiProtocol::Chat && model.id == "qwen-plus") {
-            *body += ",\"enable_thinking\":false";
+            suffix += ",\"enable_thinking\":false";
         }
-        *body += model.protocol == AiProtocol::Responses ? ",\"stream\":false,\"max_output_tokens\":"
-                                                         : ",\"stream\":false,\"max_tokens\":";
+        suffix += model.protocol == AiProtocol::Responses ? ",\"stream\":false,\"max_output_tokens\":"
+                                                          : ",\"stream\":false,\"max_tokens\":";
     }
-    *body += std::to_string(max_output_tokens) + "}";
+    suffix += std::to_string(max_output_tokens) + "}";
+
+    size_t used = prefix.size() + suffix.size();
+    if (used >= MAX_REQUEST_BYTES) {
+        *error = "Conversation is empty";
+        return false;
+    }
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        RequestMessage item;
+        item.message = &*it;
+        if (!it->image_path.empty()) {
+            if (!ai_supports_chat_image(model)) {
+                *error = "This model does not accept images";
+                return false;
+            }
+            item.image_mime = image_mime_type(it->image_path);
+            struct stat st = {};
+            if (!item.image_mime || stat(it->image_path.c_str(), &st) != 0 || st.st_size <= 0) {
+                *error = "Attached image cannot be opened";
+                return false;
+            }
+            if (static_cast<size_t>(st.st_size) > MAX_INLINE_IMAGE_BYTES) {
+                *error = "Attached image exceeds the 4 MiB device limit";
+                return false;
+            }
+            item.image_bytes = static_cast<size_t>(st.st_size);
+        }
+        const auto count = [&](std::string_view data) {
+            item.body_bytes += data.size();
+            return true;
+        };
+        const auto count_image = [&](const RequestMessage &attachment) {
+            item.body_bytes += ((attachment.image_bytes + 2) / 3) * 4;
+            return true;
+        };
+        write_message(item, model.protocol, count, count_image);
+        const size_t separator = !request->messages.empty() || request->has_system_message;
+        if (item.body_bytes + separator > MAX_REQUEST_BYTES - used) break;
+        used += item.body_bytes + separator;
+        request->messages.push_back(item);
+    }
+    if (!request->messages.empty() && request->messages.back().message->role == "assistant") {
+        used -= request->messages.back().body_bytes +
+                (request->messages.size() > 1 || request->has_system_message);
+        request->messages.pop_back();
+    }
+    if (request->messages.empty()) {
+        *error = "Conversation is empty";
+        return false;
+    }
+    request->body_bytes = used;
     return true;
+}
+
+template <typename Write>
+bool write_image(const RequestMessage &item, const Write &write, std::string *error)
+{
+    const std::unique_ptr<FILE, decltype(&fclose)> file(
+        fopen(item.message->image_path.c_str(), "rb"), fclose);
+    if (!file) {
+        *error = "Attached image cannot be read";
+        return false;
+    }
+
+    // The raw block is a multiple of three, so only the last block adds padding.
+    uint8_t raw[768];
+    char encoded[sizeof(raw) / 3 * 4];
+    for (size_t remaining = item.image_bytes; remaining;) {
+        const size_t count = std::min(remaining, sizeof(raw));
+        if (fread(raw, 1, count, file.get()) != count) {
+            *error = "Attached image read failed";
+            return false;
+        }
+        size_t used = 0;
+        for (size_t i = 0; i < count; i += 3) {
+            base64_triplet(raw + i, std::min<size_t>(count - i, 3), encoded + used);
+            used += 4;
+        }
+        if (!write({encoded, used})) return false;
+        remaining -= count;
+    }
+    if (fgetc(file.get()) != EOF || ferror(file.get())) {
+        *error = "Attached image read failed";
+        return false;
+    }
+    return true;
+}
+
+bool send_chat_request(esp_http_client_handle_t client, const ChatRequest &request, AiProtocol protocol,
+                       const std::atomic_bool *cancel, const ConnectionTrace &trace,
+                       DeepSeekClientResult *result)
+{
+    char buffer[2048];
+    size_t buffered = 0;
+    const auto flush = [&] {
+        size_t offset = 0;
+        while (offset < buffered) {
+            if (cancel && cancel->load()) {
+                result->canceled = true;
+                result->error = "Canceled";
+                return false;
+            }
+            const int written = esp_http_client_write(client, buffer + offset, buffered - offset);
+            if (written <= 0) {
+                log_transport_failure(client, ESP_FAIL, trace, "request-body");
+                result->error = std::string("HTTPS request failed: ") + esp_err_to_name(ESP_FAIL);
+                return false;
+            }
+            offset += static_cast<size_t>(written);
+        }
+        buffered = 0;
+        return true;
+    };
+    const auto write = [&](std::string_view data) {
+        while (!data.empty()) {
+            const size_t count = std::min(data.size(), sizeof(buffer) - buffered);
+            std::memcpy(buffer + buffered, data.data(), count);
+            buffered += count;
+            data.remove_prefix(count);
+            if (buffered == sizeof(buffer) && !flush()) return false;
+        }
+        return true;
+    };
+    const auto image = [&](const RequestMessage &item) {
+        return write_image(item, write, &result->error);
+    };
+    if (!write(request.prefix)) return false;
+    bool separator = request.has_system_message;
+    for (auto it = request.messages.rbegin(); it != request.messages.rend(); ++it) {
+        if (separator && !write(",")) return false;
+        if (!write_message(*it, protocol, write, image)) return false;
+        separator = true;
+    }
+    return write(request.suffix) && flush();
 }
 
 std::string chat_url(const AiProviderConfig &provider, const AiModelConfig &model)
@@ -350,6 +471,49 @@ bool json_member_string(std::string_view object, const char *key, std::string *v
 {
     std::string_view raw;
     return weread::json::member(object, key, &raw) && weread::json::string(raw, value);
+}
+
+void write_le32(uint8_t *dest, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i) dest[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+template <typename Write>
+bool upload_wav_base64(const int16_t *pcm, size_t samples, unsigned rate,
+                       const Write &write)
+{
+    uint8_t header[] = {
+        'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+        1,0, 1,0, 0,0,0,0, 0,0,0,0, 2,0, 16,0, 'd','a','t','a', 0,0,0,0,
+    };
+    const size_t pcm_bytes = samples * sizeof(*pcm);
+    write_le32(header + 4, 36 + pcm_bytes);
+    write_le32(header + 24, rate);
+    write_le32(header + 28, rate * sizeof(*pcm));
+    write_le32(header + 40, pcm_bytes);
+
+    // Complete the last header triplet with the first little-endian PCM byte.
+    // Keep subsequent upload chunks divisible by three so Base64 padding only
+    // appears at the end of the data URI.
+    const auto *audio = reinterpret_cast<const uint8_t *>(pcm);
+    char encoded[2048];
+    size_t used = 0;
+    for (size_t i = 0; i + 3 <= sizeof(header); i += 3) {
+        base64_triplet(header + i, 3, encoded + used);
+        used += 4;
+    }
+    const uint8_t junction[] = {header[42], header[43], audio[0]};
+    base64_triplet(junction, 3, encoded + used);
+    used += 4;
+    for (size_t offset = 1; offset < pcm_bytes; offset += 3) {
+        if (used == sizeof(encoded)) {
+            if (!write(encoded, used)) return false;
+            used = 0;
+        }
+        base64_triplet(audio + offset, std::min<size_t>(3, pcm_bytes - offset), encoded + used);
+        used += 4;
+    }
+    return write(encoded, used);
 }
 
 void append_text_blocks(std::string_view message, const char *type, std::string *output)
@@ -752,6 +916,115 @@ DeepSeekClientResult DeepSeekClient::validate(const DeepSeekConfig &config, AiPr
     return result;
 }
 
+DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
+                                                const int16_t *pcm, size_t sample_count,
+                                                unsigned sample_rate,
+                                                const std::atomic_bool *cancel)
+{
+    DeepSeekClientResult result;
+    const auto *model = ai_selected_speech_model(config);
+    const auto &provider = ai_provider_config(config, AiProvider::Alibaba);
+    if (!model || provider.api_key.empty() || !pcm || !sample_count ||
+        sample_count > MAX_REQUEST_BYTES / 4 || !sample_rate) {
+        result.error = "Speech transcription request is invalid";
+        return result;
+    }
+
+    wifi::RequestPowerGuard wifi_guard(TAG);
+    const auto path = provider.base_url.find('/', sizeof("https://") - 1);
+    const auto url = provider.base_url.substr(0, path) +
+        "/api/v1/services/aigc/multimodal-generation/generation";
+    const std::string prefix = std::string("{\"model\":\"") + json_escape(model->id) +
+        "\",\"input\":{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\","
+        "\"input_audio\":{\"data\":\"data:audio/wav;base64,";
+    const std::string suffix = "\"}}]}]},\"parameters\":{\"format\":\"wav\",\"sample_rate\":\"" +
+        std::to_string(sample_rate) + "\"}}";
+    const size_t wav_bytes = 44 + sample_count * sizeof(*pcm);
+    const size_t body_bytes = prefix.size() + ((wav_bytes + 2) / 3) * 4 + suffix.size();
+    ConnectionTrace trace;
+    trace.operation = "speech transcription";
+    auto client = open_connection(provider.api_key, model->protocol, false, url.c_str(),
+                                  HTTP_METHOD_POST, body_bytes, cancel, &trace, &result);
+    if (!client) return result;
+    const std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>,
+                          decltype(&esp_http_client_cleanup)> cleanup(client, esp_http_client_cleanup);
+    const auto canceled = [&] {
+        if (!cancel || !cancel->load()) return false;
+        result.canceled = true;
+        result.error = "Canceled";
+        return true;
+    };
+    const auto write = [&](const char *data, size_t bytes) {
+        while (bytes) {
+            if (canceled()) return false;
+            const int written = esp_http_client_write(client, data, bytes);
+            if (written <= 0) {
+                log_transport_failure(client, ESP_FAIL, trace, "request-body");
+                result.error = "Speech transcription upload failed";
+                return false;
+            }
+            data += written;
+            bytes -= written;
+        }
+        return true;
+    };
+    if (!write(prefix.data(), prefix.size()) || !upload_wav_base64(pcm, sample_count, sample_rate, write) ||
+        !write(suffix.data(), suffix.size()) || canceled()) return result;
+
+    if (esp_http_client_fetch_headers(client) < 0) {
+        log_transport_failure(client, ESP_FAIL, trace, "response-headers");
+        result.error = "Speech transcription response was interrupted";
+        return result;
+    }
+    result.http_status = esp_http_client_get_status_code(client);
+    ESP_LOGI(TAG, "speech transcription status=%d model=%s bytes=%u",
+             result.http_status, model->id.c_str(), unsigned(body_bytes));
+    if (result.http_status < 200 || result.http_status >= 300) {
+        result.error = "HTTP " + std::to_string(result.http_status);
+        return result;
+    }
+    std::string json;
+    char buffer[2048];
+    while (!canceled()) {
+        const int count = esp_http_client_read(client, buffer, sizeof(buffer));
+        if (count <= 0) break;
+        if (json.size() + count > MAX_RESPONSE_BYTES) {
+            result.error = "Model response exceeds device limit";
+            return result;
+        }
+        json.append(buffer, count);
+    }
+    if (canceled()) return result;
+    if (!esp_http_client_is_complete_data_received(client)) {
+        result.error = "Speech transcription response was interrupted";
+        return result;
+    }
+
+    std::string_view output;
+    if (!weread::json::member(json, "output", &output) ||
+        !json_member_string(output, "text", &result.content)) {
+        std::string code;
+        if (json_member_string(json, "code", &code) &&
+            !code.empty() && code.size() <= 64 &&
+            code.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
+                std::string::npos) {
+            result.error = "Speech transcription failed: " + code;
+            return result;
+        }
+        result.content.clear();
+    }
+    const size_t first = result.content.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        result.empty_text = true;
+        result.error = "No speech recognized";
+        return result;
+    }
+    result.content.erase(result.content.find_last_not_of(" \t\r\n") + 1);
+    result.content.erase(0, first);
+    result.success = true;
+    return result;
+}
+
 DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
                                           DeepSeekModel model,
                                           bool thinking,
@@ -786,38 +1059,25 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
         return result;
     }
 
+    ChatRequest request;
+    if (!plan_chat_request(*entry, thinking, messages, instructions, max_output_tokens,
+                           &request, &result.error)) return result;
     wifi::RequestPowerGuard power_guard(TAG);
-    std::string request;
-    if (!build_request(*entry, thinking, messages, instructions, max_output_tokens, &request, &result.error)) return result;
     const auto &provider = ai_provider_config(config, entry->provider);
     const bool streaming = entry->provider == AiProvider::DeepSeek;
     const auto url = chat_url(provider, *entry);
     ConnectionTrace trace;
     trace.operation = "chat";
     auto client = open_connection(provider.api_key, entry->protocol, streaming, url.c_str(),
-                                  HTTP_METHOD_POST, request.size(),
+                                  HTTP_METHOD_POST, request.body_bytes,
                                   cancel_requested, &trace, &result);
     if (!client) return result;
-    size_t offset = 0;
-    while (offset < request.size()) {
-        if (cancel_requested && *cancel_requested) {
-            result.canceled = true;
-            result.error = "Canceled";
-            esp_http_client_cleanup(client);
-            return result;
-        }
-        const int written = esp_http_client_write(client, request.data() + offset,
-                                                  request.size() - offset);
-        if (written <= 0) {
-            log_transport_failure(client, ESP_FAIL, trace, "request-body");
-            result.error = std::string("HTTPS request failed: ") + esp_err_to_name(ESP_FAIL);
-            esp_http_client_cleanup(client);
-            return result;
-        }
-        offset += static_cast<size_t>(written);
+    if (!send_chat_request(client, request, entry->protocol, cancel_requested, trace, &result)) {
+        esp_http_client_cleanup(client);
+        return result;
     }
     ESP_LOGI(TAG, "chat body sent: bytes=%u time=%lld ms; awaiting response",
-             unsigned(offset), static_cast<long long>((esp_timer_get_time()-trace.begin_us)/1000));
+             unsigned(request.body_bytes), static_cast<long long>((esp_timer_get_time()-trace.begin_us)/1000));
     if (esp_http_client_fetch_headers(client) < 0) {
         log_transport_failure(client, ESP_FAIL, trace, "response-headers");
         result.error = "DeepSeek response was interrupted";

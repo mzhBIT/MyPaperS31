@@ -1,10 +1,16 @@
 #include "activities/DeepSeekActivity.h"
+
+#include <sdkconfig.h>
 #include "ui/ListFocus.h"
 #include "activities/DeepSeekImagePickerActivity.h"
 
 #include "activities/StatusBarActivity.h"
 #include "activities/ActivityManager.h"
 #include "activities/SettingActivity.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "audio/S31Microphone.h"
+#include "input/touch_input.h"
+#endif
 #include "deepseek/DeepSeekClient.h"
 #include "deepseek/DeepSeekConfig.h"
 #include "deepseek/DeepSeekSessionStore.h"
@@ -24,6 +30,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -38,6 +45,7 @@ constexpr int CHAT_TOOLBAR_Y = HEADER_H;
 constexpr int CHAT_TOOLBAR_H = 66;
 constexpr int CHAT_BODY_Y = CHAT_TOOLBAR_Y + CHAT_TOOLBAR_H + 16;
 constexpr int CHAT_INPUT_H = 86;
+constexpr int CHAT_INPUT_ICON_W = 62;
 constexpr int CHAT_INPUT_Y_MARGIN = 20;
 
 std::string image_label(const std::string &path)
@@ -121,7 +129,9 @@ void chat_task(void *argument)
     event->result = DeepSeekClient::chat(
         job->config, job->model, job->thinking, job->messages,
         job->cancel_requested, post_stream_chunk, job.get());
-    if (xQueueSend(job->event_queue, &event, portMAX_DELAY) != pdTRUE) delete event;
+    const auto event_queue = job->event_queue;
+    job.reset();
+    if (xQueueSend(event_queue, &event, portMAX_DELAY) != pdTRUE) delete event;
     if (external_stack) {
         vTaskDeleteWithCaps(nullptr);
     } else {
@@ -129,11 +139,71 @@ void chat_task(void *argument)
     }
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+struct SpeechJob {
+    DeepSeekConfig config;
+    s31_microphone::CaptureControl capture;
+    std::atomic_bool transcribing{false};
+    std::atomic_bool done{false};
+    DeepSeekClientResult result;
+    bool owns_wifi = false;
+
+    ~SpeechJob() { if (owns_wifi) wifi_setting_release(); }
+};
+
+void speech_task(void *argument)
+{
+    std::unique_ptr<std::shared_ptr<SpeechJob>> holder(
+        static_cast<std::shared_ptr<SpeechJob> *>(argument));
+    auto job = std::move(*holder);
+    holder.reset();
+    {
+        constexpr size_t capacity = s31_microphone::max_samples;
+        const std::unique_ptr<int16_t, decltype(&heap_caps_free)> pcm(
+            static_cast<int16_t *>(heap_caps_malloc(capacity * sizeof(int16_t),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+            heap_caps_free);
+        size_t samples = 0;
+        const auto error = pcm ? s31_microphone::capture(job->capture, pcm.get(), capacity, &samples)
+                               : ESP_ERR_NO_MEM;
+        if (!job->capture.cancel.load()) {
+            if (error == ESP_ERR_INVALID_SIZE) {
+                job->result.error = "Recording too short";
+            } else if (error == ESP_OK) {
+                job->transcribing.store(true);
+                bool connected = wifi_setting_is_connected();
+                if (!connected &&
+                    wifi_setting_connect_saved(CONFIG_WIFI_SETTING_CONNECT_TIMEOUT_MS) == ESP_OK) {
+                    job->owns_wifi = true;
+                    connected = true;
+                }
+                if (!connected) {
+                    job->result.error = "WiFi connection failed";
+                } else if (!job->capture.cancel.load()) {
+                    job->result = DeepSeekClient::transcribe(job->config, pcm.get(), samples,
+                                                             s31_microphone::sample_rate,
+                                                             &job->capture.cancel);
+                }
+            } else if (error != ESP_ERR_TIMEOUT || job->capture.start.load()) {
+                job->result.error = "Microphone could not record";
+            }
+        }
+    }
+    job->done.store(true, std::memory_order_release);
+    job.reset();
+    vTaskDelete(nullptr);
+}
+#endif
+
 class DeepSeekActivity final : public StatusBarActivity {
 public:
-    bool can_standby() const override { return !_busy; }
+    bool can_standby() const override { return !_busy && !speech_active(); }
+    bool allow_system_home() const override { return !_busy && !speech_active(); }
     ~DeepSeekActivity() override
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_speech) _speech->capture.cancel.store(true);
+#endif
         release_wifi();
         if (_event_queue) {
             ChatTaskEvent *event = nullptr;
@@ -176,6 +246,12 @@ public:
 
     void loop() override
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_speech) {
+            service_speech();
+            return;
+        }
+#endif
         if (!_pending_question.empty() && !_busy && !M5.Display.displayBusy()) {
             std::string question = std::move(_pending_question);
             _pending_question.clear();
@@ -267,6 +343,7 @@ public:
             else if (key == APP_KEY_OK) open_session_row(_session_focus);
             return true;
         }
+        if (speech_active()) return true;
         if (_busy && key != APP_KEY_UP && key != APP_KEY_DOWN) return true;
         if (key == APP_KEY_UP) scroll_chat(visible_chat_lines());
         else if (key == APP_KEY_DOWN) scroll_chat(-visible_chat_lines());
@@ -297,10 +374,12 @@ private:
     std::string _pending_question;
     std::string _pending_image_path;
     bool _open_input_after_image = false;
-    // The microphone is intentionally UI-only for now. Keeping this state here
-    // makes the input bar ready for an audio-capable model without pretending
-    // that a recording has started.
-    bool _voice_input_mode = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+    std::shared_ptr<SpeechJob> _speech;
+    ui_locale::TextId _speech_label = ui_locale::TextId::AiSpeechMicStarting;
+    uint32_t _speech_contact = 0;
+    bool _speech_label_dirty = false;
+#endif
     std::string _status;
     std::string _streaming_reply;
     bool _streaming_active = false;
@@ -310,6 +389,15 @@ private:
     std::string _delete_title;
     std::string _session_notice;
     ui::TextInputOverlay _text_input;
+
+    bool speech_active() const
+    {
+#if CONFIG_IDF_TARGET_ESP32S31
+        return bool(_speech);
+#else
+        return false;
+#endif
+    }
 
     bool ensure_wifi()
     {
@@ -738,24 +826,28 @@ private:
             y += system_font::line_height();
         }
 
-        constexpr int input_icon_width = 62;
         const int input_x = PAD;
         const int input_width = width - PAD * 2;
-        const int image_x = input_x + input_width - input_icon_width * 2;
-        const int voice_x = input_x + input_width - input_icon_width;
+#if CONFIG_IDF_TARGET_ESP32S31
+        const int voice_x = input_x + input_width - CHAT_INPUT_ICON_W;
+        const int image_x = voice_x - CHAT_INPUT_ICON_W;
+#else
+        const int image_x = input_x + input_width - CHAT_INPUT_ICON_W;
+#endif
         const int icon_center_y = input_y + CHAT_INPUT_H / 2;
         M5.Display.fillRoundRect(input_x, input_y, input_width,
                                  CHAT_INPUT_H, 8, TFT_WHITE);
         M5.Display.drawRoundRect(input_x, input_y, input_width,
                                  CHAT_INPUT_H, 8, TFT_BLACK);
         M5.Display.drawFastVLine(image_x, input_y + 6, CHAT_INPUT_H - 12, TFT_BLACK);
+        auto ready_id = _pending_image_path.empty() ? ui_locale::TextId::AiAsk
+                                                    : ui_locale::TextId::ImageAttachedTypeMessage;
+#if CONFIG_IDF_TARGET_ESP32S31
         M5.Display.drawFastVLine(voice_x, input_y + 6, CHAT_INPUT_H - 12, TFT_BLACK);
-
-        const std::string ready_label = ui_locale::text(
-            _voice_input_mode ? ui_locale::TextId::HoldToTalk
-            : _pending_image_path.empty() ? ui_locale::TextId::AiAsk
-                                          : ui_locale::TextId::ImageAttachedTypeMessage);
-        const char *input_label = !_busy ? ready_label.c_str()
+        if (_speech) ready_id = _speech_label;
+#endif
+        const char *ready_label = ui_locale::text(ready_id);
+        const char *input_label = !_busy ? ready_label
                                   : ui_locale::text(_session.thinking
                                         ? ui_locale::TextId::ThinkingDeeplyCancel
                                         : ui_locale::TextId::ThinkingCancel);
@@ -767,22 +859,35 @@ private:
                                _busy ? TFT_BLACK : TFT_DARKGRAY);
 
         // Attachment icon. It owns the former toolbar Image action.
-        const int plus_x = image_x + input_icon_width / 2;
+        const int plus_x = image_x + CHAT_INPUT_ICON_W / 2;
         M5.Display.drawFastHLine(plus_x - 13, icon_center_y, 27, TFT_BLACK);
         M5.Display.drawFastVLine(plus_x, icon_center_y - 13, 27, TFT_BLACK);
 
-        // A deliberately passive microphone affordance: selecting it changes
-        // the composer to "Hold to talk", while recording is added later.
-        const int mic_x = voice_x + input_icon_width / 2;
+#if CONFIG_IDF_TARGET_ESP32S31
+        const int mic_x = voice_x + CHAT_INPUT_ICON_W / 2;
         M5.Display.drawRoundRect(mic_x - 8, icon_center_y - 16, 16, 25, 8, TFT_BLACK);
         M5.Display.drawFastVLine(mic_x, icon_center_y + 9, 12, TFT_BLACK);
         M5.Display.drawFastHLine(mic_x - 11, icon_center_y + 21, 23, TFT_BLACK);
+#endif
         M5.Display.display();
         M5.Display.endWrite();
     }
 
     bool chat_touch(const TouchEvent &event)
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_speech) {
+            const int input_y = M5.Display.height() - CHAT_INPUT_H - CHAT_INPUT_Y_MARGIN;
+            const int right = M5.Display.width() - PAD;
+            if (event.type == TouchEventType::Tap && event.y >= input_y &&
+                event.y < input_y + CHAT_INPUT_H && event.x >= PAD && event.x < right &&
+                (_speech->transcribing.load() || _speech->capture.release.load() ||
+                 event.x >= right - CHAT_INPUT_ICON_W)) {
+                _speech->capture.cancel.store(true);
+            }
+            return true;
+        }
+#endif
         if (event.type == TouchEventType::SwipeUp) {
             scroll_chat(-visible_chat_lines());
             return true;
@@ -802,19 +907,19 @@ private:
             return true;
         }
         int input_y = M5.Display.height() - CHAT_INPUT_H - CHAT_INPUT_Y_MARGIN;
-        if (event.y >= input_y) {
-            constexpr int input_icon_width = 62;
-            const int input_x = PAD;
-            const int input_width = M5.Display.width() - PAD * 2;
-            const int image_x = input_x + input_width - input_icon_width * 2;
-            const int voice_x = input_x + input_width - input_icon_width;
-            if (event.x >= voice_x) {
-                toggle_voice_input();
-            } else if (event.x >= image_x) {
-                choose_image();
-            } else if (!_voice_input_mode) {
-                open_input();
+        const int right = M5.Display.width() - PAD;
+        if (event.y >= input_y && event.y < input_y + CHAT_INPUT_H &&
+            event.x >= PAD && event.x < right) {
+            int image_x = right - CHAT_INPUT_ICON_W;
+#if CONFIG_IDF_TARGET_ESP32S31
+            if (event.x >= image_x) {
+                start_speech();
+                return true;
             }
+            image_x -= CHAT_INPUT_ICON_W;
+#endif
+            if (event.x >= image_x) choose_image();
+            else open_input();
             return true;
         }
         return false;
@@ -835,7 +940,6 @@ private:
         _messages.clear();
         _pending_image_path.clear();
         _open_input_after_image = false;
-        _voice_input_mode = false;
         _status.clear();
         _line_scroll = 0;
         draw_chat(false);
@@ -897,11 +1001,96 @@ private:
         }, [this]() { draw_chat(false); });
     }
 
-    void toggle_voice_input()
+#if CONFIG_IDF_TARGET_ESP32S31
+    void start_speech()
     {
-        _voice_input_mode = !_voice_input_mode;
+        using ui_locale::TextId;
+        deepseek_config_load(&_config);
+        const auto *model = session_model();
+        if (!model || !ai_text_chat_available(_config, *model)) {
+            _status = ui_locale::text(TextId::AiConfigureModel);
+        } else if (!ai_selected_speech_model(_config)) {
+            _status = ui_locale::text(TextId::AiSpeechConfigure);
+        } else if (ai_provider_config(_config, AiProvider::Alibaba).api_key.empty()) {
+            _status = ui_locale::text(TextId::AiSpeechAlibabaKey);
+        } else if (ensure_wifi_configured_or_show_guide()) {
+            auto job = std::make_shared<SpeechJob>();
+            job->config = _config;
+            auto *argument = new (std::nothrow) std::shared_ptr<SpeechJob>(job);
+            if (argument && xTaskCreatePinnedToCore(speech_task, "ai_speech", 12288, argument,
+                                                   4, nullptr, 0) == pdPASS) {
+                _speech = std::move(job);
+                _speech_label = TextId::AiSpeechMicStarting;
+                _speech_label_dirty = false;
+                _speech_contact = touch_input_contact().sequence;
+                _status.clear();
+            } else {
+                delete argument;
+                _status = ui_locale::text(TextId::NetworkTaskStartFailed);
+            }
+        } else {
+            return;
+        }
         draw_chat(false);
     }
+
+    void service_speech()
+    {
+        using ui_locale::TextId;
+        auto &job = *_speech;
+        if (job.done.load(std::memory_order_acquire)) {
+            if (M5.Display.displayBusy()) return;
+            const bool canceled = job.capture.cancel.load() || job.result.canceled;
+            if (job.owns_wifi) {
+                job.owns_wifi = false;
+                _wifi_active = true;
+            }
+            if (!canceled && job.result.success) {
+                auto transcript = std::move(job.result.content);
+                _speech.reset();
+                begin_request(transcript);
+                return;
+            }
+            if (canceled) {
+                _status = ui_locale::text(TextId::Canceled);
+            } else if (!job.result.error.empty()) {
+                _status = ui_locale::localize_message(job.result.error);
+            }
+            _speech.reset();
+            draw_chat(false);
+            return;
+        }
+
+        const TouchContact contact = touch_input_contact();
+        if (job.capture.start.load()) {
+            if (!contact.down || contact.sequence != _speech_contact) job.capture.release.store(true);
+        } else if (contact.down && contact.sequence != _speech_contact &&
+                   !contact.gesture_claimed && !job.capture.cancel.load()) {
+            _speech_contact = contact.sequence;
+            const int input_y = M5.Display.height() - CHAT_INPUT_H - CHAT_INPUT_Y_MARGIN;
+            const int image_x = M5.Display.width() - PAD - 2 * CHAT_INPUT_ICON_W;
+            if (job.capture.ready.load() && contact.start_y >= input_y &&
+                contact.start_y < input_y + CHAT_INPUT_H &&
+                contact.start_x >= PAD && contact.start_x < image_x) {
+                touch_input_claim_contact();
+                job.capture.start.store(true);
+            }
+        }
+
+        TextId next = TextId::AiSpeechMicStarting;
+        if (job.transcribing.load() || job.capture.release.load()) next = TextId::AiSpeechTranscribing;
+        else if (job.capture.start.load()) next = TextId::AiSpeechRecording;
+        else if (job.capture.ready.load()) next = TextId::HoldToTalk;
+        if (next != _speech_label) {
+            _speech_label = next;
+            _speech_label_dirty = true;
+        }
+        if (_speech_label_dirty && !M5.Display.displayBusy()) {
+            _speech_label_dirty = false;
+            draw_chat(false);
+        }
+    }
+#endif
 
     void choose_image()
     {
@@ -911,7 +1100,6 @@ private:
             draw_chat(false);
             return;
         }
-        _voice_input_mode = false;
         launch_deepseek_image_picker([this](const std::string &path) {
             _pending_image_path = path;
             _open_input_after_image = true;
@@ -1002,6 +1190,12 @@ private:
 
     void go_back()
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_speech) {
+            _speech->capture.cancel.store(true);
+            return;
+        }
+#endif
         if (_busy) {
             _cancel_requested = true;
             _exit_when_done = true;

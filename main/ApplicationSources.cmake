@@ -100,6 +100,7 @@ set(srcs
     "activities/MapSearchActivity.cpp"
     "activities/CalculatorActivity.cpp"
     "activities/ClockActivity.cpp"
+    "clock/CountdownTimer.cpp"
     "activities/SmsActivity.cpp"
     "activities/PhoneActivity.cpp"
     "activities/PhoneRingtonePickerActivity.cpp"

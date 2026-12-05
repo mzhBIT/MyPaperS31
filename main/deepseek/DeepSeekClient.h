@@ -23,6 +23,10 @@ class DeepSeekClient {
 public:
     static DeepSeekClientResult validate(const DeepSeekConfig &config,
                                          AiProvider provider = AiProvider::DeepSeek);
+    static DeepSeekClientResult transcribe(const DeepSeekConfig &config,
+                                            const int16_t *pcm, size_t sample_count,
+                                            unsigned sample_rate,
+                                            const std::atomic_bool *cancel_requested);
     static DeepSeekClientResult chat(const DeepSeekConfig &config,
                                      DeepSeekModel model,
                                      bool thinking,

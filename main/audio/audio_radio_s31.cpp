@@ -14,6 +14,7 @@
 // Both feed this board's BH1098G sink through the public audio_radio.h API.
 
 #include "audio/audio_radio.h"
+#include "audio/S31Microphone.h"
 #include "wifi/wifi_setting.h"
 #include "audio/file_duration.h"
 #include "audio/usb_audio_output.h"
@@ -122,6 +123,7 @@ std::atomic<int> s_usb_volume{20};
 std::atomic<bool> s_force_speaker{false}, s_active_usb{false}, s_usb_loss_pause{false};
 std::atomic<uint32_t> s_active_rate{DEFAULT_OUTPUT_RATE};
 std::atomic<uint64_t> s_played_time_us{0};
+std::mutex s_backend_mutex;
 std::mutex s_pcm_mutex; // Format/conversion/write and route changes share this barrier.
 uint8_t *s_pcm_workspace=nullptr; // One PSRAM chunk, owned under s_pcm_mutex.
 uint8_t s_usb_channels = 2, s_usb_bits = 16;
@@ -200,34 +202,17 @@ void ensure_sync()
 
 // ---------------------------------------------------------------- PCA9535 --
 
-bool pca_read(uint8_t reg, uint8_t *value)
-{
-    return m5::In_I2C.readRegister(pins::io_address, reg, value, 1, 100000);
-}
-
-bool pca_write(uint8_t reg, uint8_t value)
-{
-    return m5::In_I2C.writeRegister8(pins::io_address, reg, value, 100000);
-}
-
 // Latch the requested level, then turn the pin into an output.  Writing the
 // latch first avoids a glitch while the pin is still high-Z.
 bool pca_output_bit(uint8_t output_reg, uint8_t config_reg, uint8_t mask, bool high)
 {
-    uint8_t output = 0;
-    uint8_t config = 0;
-    if (!pca_read(output_reg, &output) || !pca_read(config_reg, &config)) {
-        ESP_LOGE(TAG, "PCA9535 read failed reg=0x%02x/0x%02x", output_reg, config_reg);
-        return false;
-    }
-    if (high) output |= mask;
-    else output &= (uint8_t)~mask;
-    if (!pca_write(output_reg, output)) {
+    const bool latched = high ? m5::In_I2C.bitOn(pins::io_address, output_reg, mask, 100000)
+                              : m5::In_I2C.bitOff(pins::io_address, output_reg, mask, 100000);
+    if (!latched) {
         ESP_LOGE(TAG, "PCA9535 output write failed reg=0x%02x", output_reg);
         return false;
     }
-    config &= (uint8_t)~mask;
-    if (!pca_write(config_reg, config)) {
+    if (!m5::In_I2C.bitOff(pins::io_address, config_reg, mask, 100000)) {
         ESP_LOGE(TAG, "PCA9535 config write failed reg=0x%02x", config_reg);
         return false;
     }
@@ -1814,16 +1799,16 @@ void worker_task(void *arg)
 
 extern "C" {
 
-esp_err_t audio_radio_init(void)
+static esp_err_t initialize_audio(bool use_usb)
 {
     if (s_initialized.load()) return ESP_OK;
     ensure_sync();
     load_settings();
 
-    (void)ensure_usb_host();
+    if (use_usb) (void)ensure_usb_host();
     if (!sink_init()) {
         sink_deinit();
-        finish_usb_host();
+        if (use_usb) finish_usb_host();
         return ESP_FAIL;
     }
     s_initialized.store(true);
@@ -1846,6 +1831,12 @@ esp_err_t audio_radio_init(void)
     ESP_LOGI(TAG, "ready: BH1098G backend, PA on PCA9535 P0.4, volume=%d",
              s_volume.load());
     return ESP_OK;
+}
+
+esp_err_t audio_radio_init(void)
+{
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    return initialize_audio(true);
 }
 
 esp_err_t audio_radio_play(const char *url)
@@ -2167,10 +2158,11 @@ esp_err_t audio_radio_record_wav(const char *, uint32_t)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-void audio_radio_deinit(void)
+static void deinitialize_audio(bool use_usb)
 {
     if (!s_initialized.exchange(false)) {
-        finish_usb_host(); return;
+        if (use_usb) finish_usb_host();
+        return;
     }
     ensure_sync();
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -2197,8 +2189,14 @@ void audio_radio_deinit(void)
       usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
       s_source_pcm_bits=16;
       heap_caps_free(s_pcm_workspace); s_pcm_workspace=nullptr; }
-    finish_usb_host();
+    if (use_usb) finish_usb_host();
     ESP_LOGI(TAG, "deinitialized");
+}
+
+void audio_radio_deinit(void)
+{
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    deinitialize_audio(true);
 }
 
 void *audio_radio_get_player(void)
@@ -2207,3 +2205,74 @@ void *audio_radio_get_player(void)
 }
 
 }  // extern "C"
+
+namespace s31_microphone {
+
+esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t *samples)
+{
+    constexpr int64_t startup_timeout_us = 6 * 1000 * 1000;
+    constexpr int64_t ready_timeout_us = 30 * 1000 * 1000;
+    constexpr int64_t no_clock_timeout_us = 350 * 1000;
+    constexpr size_t min_samples = sample_rate / 4;
+    if (!pcm || !samples || capacity < min_samples || capacity > max_samples) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *samples = 0;
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    const bool owns_backend = !s_initialized.load();
+    const auto init = initialize_audio(false);
+    if (init != ESP_OK) return init;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    const auto record = [&]() -> esp_err_t {
+        if (s_worker || s_network_active.load() ||
+            s_state.load() == AUDIO_PLAYBACK_PLAYING ||
+            s_state.load() == AUDIO_PLAYBACK_PAUSED) return ESP_ERR_INVALID_STATE;
+
+        const int64_t startup_deadline = esp_timer_get_time() + startup_timeout_us;
+        while (!s_bt_ready.load() && !control.cancel.load() &&
+               esp_timer_get_time() < startup_deadline) vTaskDelay(pdMS_TO_TICKS(10));
+        if (control.cancel.load()) return ESP_OK;
+        if (!s_bt_ready.load() || !s_rx || s_output_rate.load() != sample_rate) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        pa_set(false);
+
+        int32_t slots[512];
+        const int64_t ready_deadline = esp_timer_get_time() + ready_timeout_us;
+        int64_t last_read = esp_timer_get_time();
+        while (!control.cancel.load() && !control.release.load() && *samples < capacity) {
+            const bool recording = control.start.load();
+            if (!recording && esp_timer_get_time() >= ready_deadline) return ESP_ERR_TIMEOUT;
+            size_t bytes = 0;
+            const auto error = i2s_channel_read(s_rx, slots, sizeof(slots), &bytes, 50);
+            if (error != ESP_OK && error != ESP_ERR_TIMEOUT) return error;
+            if (!bytes) {
+                if (esp_timer_get_time() - last_read > no_clock_timeout_us) return ESP_ERR_INVALID_RESPONSE;
+                vTaskDelay(1);
+                continue;
+            }
+            last_read = esp_timer_get_time();
+            control.ready.store(true);
+            if (!recording) continue; // Drain pre-press samples from the DMA ring.
+
+            const size_t frames = std::min(bytes / (2 * sizeof(slots[0])), capacity - *samples);
+            for (size_t i = 0; i < frames; ++i) {
+                // BH1098G sends microphone on the left and echo reference on
+                // the right. Match the board codec's gain and saturation.
+                pcm[*samples + i] = static_cast<int16_t>(
+                    std::clamp<int32_t>(slots[2 * i] >> 12, -INT16_MAX, INT16_MAX));
+            }
+            *samples += frames;
+        }
+        return control.cancel.load() || *samples >= min_samples ? ESP_OK : ESP_ERR_INVALID_SIZE;
+    };
+
+    const auto error = record();
+    xSemaphoreGive(s_lock);
+    if (owns_backend) deinitialize_audio(false);
+    ESP_LOGI(TAG, "microphone capture: samples=%u result=%s", unsigned(*samples), esp_err_to_name(error));
+    return error;
+}
+
+}  // namespace s31_microphone

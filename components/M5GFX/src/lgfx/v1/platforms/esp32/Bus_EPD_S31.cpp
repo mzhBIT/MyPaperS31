@@ -43,9 +43,8 @@ bool Bus_EPD_S31::writeReg(uint8_t address, uint8_t reg, uint8_t value) {
   return ok;
 }
 bool Bus_EPD_S31::updateIo(uint8_t port, uint8_t mask, uint8_t value) {
-  uint8_t out;
-  return readReg(IO_ADDR, 2 + port, out)
-      && writeReg(IO_ADDR, 2 + port, (out & ~mask) | (value & mask));
+  return i2c::writeRegister8(1, IO_ADDR, 2 + port, value & mask,
+                             static_cast<uint8_t>(~mask), 100000).has_value();
 }
 bool Bus_EPD_S31::init() {
   if (_initialized) return true;
@@ -72,8 +71,10 @@ bool Bus_EPD_S31::init() {
     ESP_LOGE(TAG, "TCA startup handshake failed after 3 attempts; panel init aborted");
     return false;
   }
-  if (!updateIo(0, 0x27, 0x20) || !updateIo(1, 0x14, 0x10)
-      || !writeReg(IO_ADDR, 6, (cfg0 & ~0x27) | 0x80)
+  // P0.3 is the motor. Restore its low latch before enabling the output.
+  constexpr uint8_t board_outputs = 0x2f;
+  if (!updateIo(0, board_outputs, 0x20) || !updateIo(1, 0x14, 0x10)
+      || !writeReg(IO_ADDR, 6, (cfg0 & ~board_outputs) | 0x80)
       || !writeReg(IO_ADDR, 7, cfg1 & ~0x14)) return false;
   delay(10);
   if (!updateIo(1, 0x04, 0x04)) return false;
@@ -83,8 +84,8 @@ bool Bus_EPD_S31::init() {
   uint8_t out0, out1, dir0, dir1;
   if (!readReg(IO_ADDR, 2, out0) || !readReg(IO_ADDR, 3, out1)
       || !readReg(IO_ADDR, 6, dir0) || !readReg(IO_ADDR, 7, dir1)) return false;
-  if ((out0 & 0x27) != 0x20 || (out1 & 0x14) != 0x14
-      || (dir0 & 0x27) != 0 || (dir1 & 0x14) != 0) {
+  if ((out0 & board_outputs) != 0x20 || (out1 & 0x14) != 0x14
+      || (dir0 & board_outputs) != 0 || (dir1 & 0x14) != 0) {
     ESP_LOGE(TAG, "boot rail restore failed: OUT0=%02x OUT1=%02x CFG0=%02x CFG1=%02x",
              out0, out1, dir0, dir1);
     return false;

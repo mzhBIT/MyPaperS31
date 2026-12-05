@@ -31,27 +31,30 @@ constexpr int ESP_OK=0,ESP_FAIL=-1,ESP_ERR_INVALID_ARG=0x102,ESP_ERR_TIMEOUT=1,E
 constexpr int CONFIG_WIFI_SETTING_CONNECT_TIMEOUT_MS=1000;
 using nvs_handle_t = int;
 constexpr int NVS_READONLY=0, NVS_READWRITE=1, ESP_ERR_NVS_NOT_FOUND=4;
-std::map<std::string, std::string> nvs;
-int nvs_open(const char*,int,nvs_handle_t* handle){*handle=1;return ESP_OK;}
+std::map<std::string, std::string> nvs, translation_nvs;
+auto &nvs_entries(nvs_handle_t handle) { return handle == 1 ? nvs : translation_nvs; }
+int nvs_open(const char* space,int,nvs_handle_t* handle){*handle=strcmp(space,"ds_chat")==0?1:2;return ESP_OK;}
 void nvs_close(nvs_handle_t){}
 int nvs_error=ESP_OK;
 int nvs_commit(nvs_handle_t){return ESP_OK;}
-int nvs_get_str(nvs_handle_t,const char* key,char* dest,size_t* size){
-    auto it=nvs.find(key);
-    if(it==nvs.end())return ESP_ERR_NVS_NOT_FOUND;
+int nvs_get_str(nvs_handle_t handle,const char* key,char* dest,size_t* size){
+    auto &entries=nvs_entries(handle);
+    auto it=entries.find(key);
+    if(it==entries.end())return ESP_ERR_NVS_NOT_FOUND;
     *size=it->second.size()+1;
     if(dest)memcpy(dest,it->second.c_str(),*size);
     return ESP_OK;
 }
-int nvs_set_str(nvs_handle_t,const char* key,const char* value){
+int nvs_set_str(nvs_handle_t handle,const char* key,const char* value){
     if(nvs_error!=ESP_OK)return nvs_error;
-    nvs[key]=value;return ESP_OK;
+    nvs_entries(handle)[key]=value;return ESP_OK;
 }
-int nvs_erase_key(nvs_handle_t,const char* key){return nvs.erase(key)?ESP_OK:ESP_ERR_NVS_NOT_FOUND;}
-int nvs_set_u8(nvs_handle_t,const char* key,uint8_t value){nvs[key]=std::to_string(value);return ESP_OK;}
-int nvs_get_u8(nvs_handle_t,const char* key,uint8_t* value){
-    auto it=nvs.find(key);
-    if(it==nvs.end())return ESP_ERR_NVS_NOT_FOUND;
+int nvs_erase_key(nvs_handle_t handle,const char* key){return nvs_entries(handle).erase(key)?ESP_OK:ESP_ERR_NVS_NOT_FOUND;}
+int nvs_set_u8(nvs_handle_t handle,const char* key,uint8_t value){nvs_entries(handle)[key]=std::to_string(value);return ESP_OK;}
+int nvs_get_u8(nvs_handle_t handle,const char* key,uint8_t* value){
+    auto &entries=nvs_entries(handle);
+    auto it=entries.find(key);
+    if(it==entries.end())return ESP_ERR_NVS_NOT_FOUND;
     *value=uint8_t(std::stoi(it->second));return ESP_OK;
 }
 #define CONFIG_IDF_TARGET_ESP32S31 1
@@ -89,9 +92,9 @@ struct esp_http_client_config_t {
     const char** alpn_protos=nullptr;int buffer_size=0,buffer_size_tx=0;
     int(*event_handler)(esp_http_client_event_t*)=nullptr;void* user_data=nullptr;
 };
-enum Scenario {Normal,OneEof,TrustFailure,PersistentEof,CancelAfterEof,BodyFailure,HeaderFailure,ReadFailure,TruncatedModels,Unauthorized,AuthHeaderFailure};
+enum Scenario {Normal,OneEof,TrustFailure,PersistentEof,CancelAfterEof,BodyFailure,HeaderFailure,ReadFailure,TruncatedModels,Unauthorized,AuthHeaderFailure,PartialWrite,CancelDuringUpload};
 Scenario scenario=Normal;
-int opens=0,closes=0,writes=0;
+int opens=0,closes=0,writes=0,body_bytes=0;
 std::atomic_bool* cancel_flag=nullptr;
 std::string models=R"({"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]})";
 std::vector<std::string> posted;
@@ -120,7 +123,8 @@ int esp_http_client_set_header(Client*,const char* key,const char* value){
     if(scenario==AuthHeaderFailure&&!strcmp(key,"Authorization"))return ESP_FAIL;
     headers[key]=value;return ESP_OK;
 }
-int esp_http_client_open(Client* c,int){
+int esp_http_client_open(Client* c,int bytes){
+    body_bytes=bytes;
     ++opens;
     if(scenario==TrustFailure){c->tls=-0x2700;c->flags=1;return ESP_ERR_HTTP_CONNECT;}
     if(scenario==PersistentEof||scenario==CancelAfterEof||(scenario==OneEof&&opens==1)){
@@ -131,7 +135,14 @@ int esp_http_client_open(Client* c,int){
 }
 int esp_http_client_get_errno(Client*){return 0;}
 int esp_http_client_get_and_clear_last_tls_error(Client* c,int* tls,int* flags){*tls=c->tls;*flags=c->flags;return c->tls?5:0;}
-int esp_http_client_write(Client*,const char* bytes,int n){++writes;if(scenario==BodyFailure)return -1;posted.emplace_back(bytes,n);return n;}
+int esp_http_client_write(Client*,const char* bytes,int n){
+    ++writes;
+    if(scenario==BodyFailure)return -1;
+    if(scenario==PartialWrite)n=std::min(n,137);
+    posted.emplace_back(bytes,n);
+    if(scenario==CancelDuringUpload&&writes==2&&cancel_flag)*cancel_flag=true;
+    return n;
+}
 int esp_http_client_fetch_headers(Client*){return scenario==HeaderFailure?-1:0;}
 int esp_http_client_get_status_code(Client*){return scenario==Unauthorized?401:200;}
 int esp_http_client_read(Client* c,char* out,int size){
@@ -200,6 +211,77 @@ int main(){
     assert(!ai_save_model(AiProvider::Tencent,extra,true));
     assert(deepseek_config_load(&config));
     assert(config.models.size()==5);
+    const auto chat_model = config.default_model;
+    nvs["asr_model"] = "1"; // Legacy built-in selection requires a manual choice.
+    assert(deepseek_config_load(&config) && !ai_selected_speech_model(config));
+    assert(!ai_save_speech_model("qwen-audio-3.1-asr-flash"));
+    assert(!ai_save_speech_model("qwen-plus"));
+
+    AiModelConfig speech;
+    speech.id = "qwen-audio-3.1-asr-flash";
+    speech.protocol = AiProtocol::DashScopeAsr;
+    speech.input = AiAudio;
+    speech.output = AiText;
+    assert(!ai_save_model(AiProvider::Tencent, speech, true));
+    assert(ai_save_model(AiProvider::Alibaba, speech, true));
+    assert(deepseek_config_load(&config) && !ai_selected_speech_model(config));
+    assert(ai_save_speech_model(speech.id));
+    assert(deepseek_config_load(&config));
+    const auto *selected_speech = ai_selected_speech_model(config);
+    assert(selected_speech && selected_speech->id == speech.id);
+    assert(config.default_model == chat_model && config.models.size() == 6);
+    assert(!ai_text_chat_available(config, *selected_speech));
+
+    const int16_t pcm[] = {-32768, 0x1234, 32767};
+    reset(Normal);
+    response_body = R"({"output":{"text":"  recognized words  "}})";
+    r = DeepSeekClient::transcribe(config, pcm, 3, 16000, nullptr);
+    assert(r.success && r.content == "recognized words" && opens == 1 && closes == 1);
+    assert(request_method == HTTP_METHOD_POST);
+    assert(request_url == "https://workspace.example/api/v1/services/aigc/multimodal-generation/generation");
+    assert(headers["Authorization"] == "Bearer test-alibaba" && headers["X-DashScope-SSE"] == "disable");
+    assert(power_save == WIFI_PS_MIN_MODEM);
+    std::string speech_body;
+    for (const auto &part : posted) speech_body += part;
+    assert(speech_body.size() == size_t(body_bytes));
+    const std::string golden = R"({"model":"qwen-audio-3.1-asr-flash","input":{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRioAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQYAAAAAgDQS/38="}}]}]},"parameters":{"format":"wav","sample_rate":"16000"}})";
+    assert(speech_body == golden);
+
+    reset(Normal);
+    response_body = R"({"output":{"text":" \n "}})";
+    const std::vector<int16_t> longer_pcm(2000, 1234);
+    r = DeepSeekClient::transcribe(config, longer_pcm.data(), longer_pcm.size(), 16000, nullptr);
+    assert(!r.success && r.empty_text && writes >= 5);
+    size_t sent_bytes = 0;
+    for (const auto &part : posted) sent_bytes += part.size();
+    assert(sent_bytes == size_t(body_bytes));
+
+    reset(BodyFailure);
+    r = DeepSeekClient::transcribe(config, pcm, 3, 16000, nullptr);
+    assert(!r.success && opens == 1 && closes == 1 && writes == 1);
+    reset(Normal);
+    r = DeepSeekClient::transcribe(config, pcm, 3, 16000, &cancel);
+    assert(r.canceled && !r.success && opens == 0 && writes == 0);
+    auto second_speech = *ai_selected_speech_model(config);
+    second_speech.id = "workspace/custom-asr";
+    second_speech.input |= AiText;
+    assert(ai_save_model(AiProvider::Alibaba, second_speech, true));
+    assert(ai_save_speech_model(second_speech.id) && deepseek_config_load(&config));
+    const auto *second = ai_selected_speech_model(config);
+    assert(second && second->id == second_speech.id && !ai_text_chat_available(config, *second));
+    reset(Normal);
+    response_body = R"({"output":{"text":"second model"}})";
+    r = DeepSeekClient::transcribe(config, pcm, 3, 16000, nullptr);
+    assert(r.success && posted.at(0).find("\"model\":\"workspace/custom-asr\"") != std::string::npos);
+    auto changed = *second;
+    changed.input = AiText;
+    assert(ai_save_model(AiProvider::Alibaba, changed, false));
+    assert(deepseek_config_load(&config) && !ai_selected_speech_model(config));
+    reset(Normal);
+    r = DeepSeekClient::transcribe(config, pcm, 3, 16000, nullptr);
+    assert(!r.success && opens == 0);
+    assert(ai_save_speech_model({}));
+    assert(deepseek_config_load(&config) && config.speech_model_id.empty());
     auto tencent=config.models[2];
     auto vision=config.models[3];
     const auto alibaba=config.models[4];
@@ -405,6 +487,141 @@ int main(){
     assert(reader_translation::selected_model(prefs, config)->id == "hy4-flash");
     prefs.model_id = "wrong-id";
     assert(!reader_translation::selected_model(prefs, config));
+
+    assert(ai_save_api_key(AiProvider::DeepSeek, "test-deepseek") == ESP_OK);
+    assert(deepseek_config_load(&config));
+    const auto *flash = ai_find_model(config, DeepSeekModel::Flash);
+    assert(flash && (flash->input & AiDocument));
+    auto edited_flash = *flash;
+    edited_flash.input = AiText | AiDocument;
+    edited_flash.output = AiText | AiAudio;
+    assert(ai_save_model(AiProvider::DeepSeek, edited_flash, false));
+    assert(deepseek_config_load(&config));
+    flash = ai_find_model(config, DeepSeekModel::Flash);
+    assert(flash && flash->input == edited_flash.input && flash->output == edited_flash.output);
+    assert(!ai_save_model(AiProvider::Tencent, edited_flash, false));
+
+    AiModelConfig extra_deepseek;
+    extra_deepseek.id = "another-deepseek-model";
+    assert(ai_save_model(AiProvider::DeepSeek, extra_deepseek, true));
+    assert(!ai_save_model(AiProvider::DeepSeek, extra_deepseek, true));
+    assert(deepseek_config_load(&config));
+    auto custom = std::find_if(config.models.begin(), config.models.end(),
+                              [&](const auto &model) { return model.id == extra_deepseek.id; });
+    assert(custom != config.models.end() && custom->provider == AiProvider::DeepSeek);
+    const auto ref = custom->ref;
+    assert(ai_model_from_storage_id(ai_model_storage_id(ref)) == ref);
+    assert(deepseek_config_save_default_model(ref));
+    assert(deepseek_config_load(&config) && config.default_model == ref);
+    reset(Normal);
+    r = DeepSeekClient::chat(config, ref, false, turns);
+    assert(r.success && posted.at(0).find("\"model\":\"another-deepseek-model\"") != std::string::npos);
+
+    assert(!ai_remove_model(AiProvider::Alibaba, ref));
+    assert(ai_remove_model(AiProvider::DeepSeek, ref));
+    assert(deepseek_config_load(&config) && !ai_find_model(config, ref));
+    assert(config.default_model == DeepSeekModel::Flash);
+    extra_deepseek.id = "replacement-deepseek-model";
+    assert(ai_save_model(AiProvider::DeepSeek, extra_deepseek, true));
+    assert(deepseek_config_load(&config) && config.default_model == DeepSeekModel::Flash);
+
+    assert(ai_remove_model(AiProvider::DeepSeek, DeepSeekModel::Flash));
+    assert(deepseek_config_load(&config) && !ai_find_model(config, DeepSeekModel::Flash));
+    assert(config.default_model == DeepSeekModel::Pro);
+    assert(ai_save_model(AiProvider::DeepSeek, edited_flash, true));
+    assert(deepseek_config_load(&config));
+    flash = ai_find_model(config, DeepSeekModel::Flash);
+    assert(flash && flash->id == edited_flash.id && (flash->input & AiDocument));
+
+    assert(ai_remove_model(AiProvider::Tencent, tencent.ref));
+    assert(deepseek_config_load(&config) && !ai_find_model(config, tencent.ref));
+    assert(ai_save_speech_model(speech.id) && deepseek_config_load(&config));
+    const auto speech_ref = ai_selected_speech_model(config)->ref;
+    assert(ai_remove_model(AiProvider::Alibaba, speech_ref));
+    assert(deepseek_config_load(&config) && config.speech_model_id.empty());
+    assert(!ai_find_model(config, speech_ref));
+
+    const std::string image_path = "tmp/ai-regression/stream-image.jpg";
+    {
+        auto *image_file = fopen(image_path.c_str(), "wb");
+        assert(image_file);
+        assert(fwrite("ABCD", 1, 4, image_file) == 4);
+        assert(fclose(image_file) == 0);
+    }
+    const std::vector<DeepSeekMessage> image_turns = {
+        {"user", "inspect \"this\"\nline\t", image_path},
+        {"assistant", "the prior reply", {}},
+        {"user", "inspect the next attachment", image_path},
+    };
+    const auto get_body = [] {
+        std::string body;
+        for (const auto &part : posted) body += part;
+        return body;
+    };
+    reset(PartialWrite);
+    r = DeepSeekClient::chat(config, DeepSeekModel::Flash, false, image_turns);
+    assert(r.success && writes >= 2);
+    auto image_body = get_body();
+    assert(image_body.size() == size_t(body_bytes));
+    const std::string data_uri = "data:image/jpeg;base64,QUJDRA==";
+    const auto first_image = image_body.find(data_uri);
+    const auto second_image = image_body.find(data_uri, first_image + data_uri.size());
+    assert(first_image < image_body.find("the prior reply") && second_image != std::string::npos);
+    assert(image_body.find("inspect \\\"this\\\"\\nline\\t") != std::string::npos);
+    std::string_view message_array;
+    assert(weread::json::member(image_body, "messages", &message_array));
+    weread::json::ObjectIterator image_messages(message_array);
+    std::string_view message;
+    assert(image_messages.next(&message) && image_messages.next(&message) && image_messages.next(&message));
+    assert(!image_messages.next(&message));
+
+    auto image_config = config;
+    auto image_model = std::find_if(image_config.models.begin(), image_config.models.end(),
+        [&](const auto &model) { return model.ref == alibaba.ref; });
+    assert(image_model != image_config.models.end());
+    image_model->input |= AiImage;
+    image_model->protocol = AiProtocol::Messages;
+    reset(Normal);
+    response_body = R"({"content":[{"type":"text","text":"OK"}]})";
+    r = DeepSeekClient::chat(image_config, alibaba.ref, false, image_turns);
+    assert(r.success && get_body().find("\"media_type\":\"image/jpeg\",\"data\":\"QUJDRA==\"") != std::string::npos);
+    image_model->protocol = AiProtocol::Responses;
+    reset(Normal);
+    response_body = R"({"output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]})";
+    r = DeepSeekClient::chat(image_config, alibaba.ref, false, image_turns);
+    assert(r.success && get_body().find("\"type\":\"input_image\",\"image_url\":\""+data_uri) != std::string::npos);
+
+    {
+        auto *image_file = fopen(image_path.c_str(), "wb");
+        assert(image_file);
+        const std::string block(1024, 'A');
+        for (int i=0; i<3200; ++i) assert(fwrite(block.data(), 1, block.size(), image_file) == block.size());
+        assert(fclose(image_file) == 0);
+    }
+    reset(Normal);
+    r = DeepSeekClient::chat(config, DeepSeekModel::Flash, false, image_turns);
+    assert(r.success && writes > 2000 && opens == 1 && closes == 1);
+    image_body = get_body();
+    assert(image_body.size() == size_t(body_bytes));
+    assert(image_body.find("the prior reply") == std::string::npos); // Drop the older attachment and its reply.
+    assert(image_body.find("inspect the next attachment") != std::string::npos);
+    const auto encoded_start = image_body.find("base64,") + 7;
+    const auto encoded_end = image_body.find('"', encoded_start);
+    assert(encoded_end - encoded_start == (3200 * 1024 + 2) / 3 * 4);
+    const std::string_view encoded(image_body.data() + encoded_start, encoded_end - encoded_start);
+    assert(encoded.substr(0, 12) == "QUFBQUFBQUFB");
+    assert(encoded.substr(encoded.size() - 4) == "QUE=");
+    for (const auto &part : posted) assert(part.size() <= 2048);
+
+    reset(CancelDuringUpload);
+    cancel = false;
+    cancel_flag = &cancel;
+    r = DeepSeekClient::chat(config, DeepSeekModel::Flash, false, image_turns, &cancel);
+    assert(r.canceled && !r.success && opens == 1 && writes == 2 && closes == 1);
+    assert(remove(image_path.c_str()) == 0);
+    reset(Normal);
+    r = DeepSeekClient::chat(config, DeepSeekModel::Flash, false, image_turns);
+    assert(!r.success && opens == 0 && r.error == "Attached image cannot be opened");
 
     puts("AI transport and reading translation PASS: legacy streaming, cloud protocols, model properties, isolated keys, pre-body reconnect and Wi-Fi restoration");
 }
