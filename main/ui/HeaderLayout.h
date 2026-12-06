@@ -23,7 +23,7 @@ inline bool right_hit(int x, int y, int screen_width, int button_width,
     return x >= screen_width - button_width && x < screen_width &&
            contains(y, header_height);
 }
-inline void draw_separator(lgfx::LGFXBase &gfx) {
-    gfx.drawFastHLine(0, separator_y, gfx.width(), TFT_BLACK);
+inline void draw_separator(lgfx::LGFXBase &gfx, int header_height = height) {
+    gfx.drawFastHLine(0, header_height - 1, gfx.width(), TFT_BLACK);
 }
 } // namespace header_layout

@@ -37,11 +37,14 @@ inline std::string label(Kind kind) {
 inline int from_x(int x, int left, int right) {
     return std::clamp((x - left) * 1000 / std::max(1, right - left), 0, 1000);
 }
-inline void draw_slider(lgfx::LGFXBase& gfx, Kind kind, int left, int right, int y) {
-    const int x = left + (right - left) * value(kind) / 1000;
+inline void draw_slider(lgfx::LGFXBase& gfx, int value, int left, int right, int y) {
+    const int x = left + (right - left) * value / 1000;
     gfx.fillRoundRect(left, y - 3, right - left, 6, 3, TFT_BLACK);
     gfx.fillCircle(x, y, 14, TFT_WHITE);
     gfx.drawCircle(x, y, 14, TFT_BLACK);
     gfx.fillCircle(x, y, 6, TFT_BLACK);
+}
+inline void draw_slider(lgfx::LGFXBase& gfx, Kind kind, int left, int right, int y) {
+    draw_slider(gfx, value(kind), left, right, y);
 }
 } // namespace frontlight_controls

@@ -9,7 +9,6 @@
 #include "time/network_time.h"
 #include "ui/standby_wallpaper.h"
 #include "ui/reader_book_cover.h"
-#include "weread/WereadReadingSession.h"
 #include "wifi/wifi_setting.h"
 #include "modem/cellular_network.h"
 #include "lgfx/v1/platforms/esp32/Panel_EPD_2D.hpp"
@@ -25,7 +24,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <memory>
-#include <mutex>
 #include <cstdio>
 
 namespace mypaper::board::s31::standby {
@@ -229,10 +227,6 @@ bool service() {
     }
     if (manager.is_blocked() || M5.Display.displayBusy() || touch_input_needs_fast_poll()
         || !manager.can_standby() || wifi_setting_background_busy() || network_time_busy()) return false;
-    // Blocks all live/finishing WeRead session SD/HTTP transactions, including
-    // workers belonging to a previously closed book. No task is force-suspended.
-    std::unique_lock<std::mutex> reports(weread::reading_transaction_mutex(), std::try_to_lock);
-    if (!reports.owns_lock()) return false;
     auto* activity = manager.current();
     if (!activity) { pending = false; return false; }
     if (!network_time_try_pause()) return false;
@@ -299,16 +293,8 @@ bool service() {
         frontlight_set_suspended(true);
         snapshot.reset(); // No return to the old activity after closing apps.
         manager.close_apps_for_shutdown(); // Save local progress and reading time.
-        // Reader destruction publishes its final WeRead mailbox. Let those
-        // workers persist it offline before removing power; never wait with
-        // their transaction mutex held and never start a final network report.
-        reports.unlock();
-        const uint32_t start = lgfx::millis();
-        while (!weread::reading_sessions_idle() && uint32_t(lgfx::millis()-start) < 10000)
-            vTaskDelay(pdMS_TO_TICKS(20));
         M5.Display.waitDisplay();
-        if (weread::reading_sessions_idle()) ret = cut_power();
-        else { ret = ESP_ERR_TIMEOUT; ESP_LOGE(TAG, "shutdown cancelled: pending reading saves"); }
+        ret = cut_power();
         // Reaching here means the supply stayed on or an I2C/save error occurred.
         // Keep the device usable; no misleading reboot or fake shutdown.
         M5.Display.setEpdMode(old_mode);

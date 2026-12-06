@@ -2,7 +2,7 @@
 
 本项目完美适配 **无名科技 4.7 寸墨水屏设备 Metalio-E-INK4-Plus**。
 
-面向 **ESP32-S31 墨水屏设备**的阅读与多应用固件。以本地书籍阅读为核心，提供书架、文件管理、音乐、网络收音机、RSS、微信读书、DeepSeek、在线/离线地图和计算器，并支持重启切换到独立的 GB 模拟器固件。
+面向 **ESP32-S31 墨水屏设备**的阅读与多应用固件。以本地书籍阅读为核心，提供书架、文件管理、音乐、网络收音机、RSS、天气、DeepSeek、在线/离线地图和计算器，并支持重启切换到独立的 GB 模拟器固件。
 
 当前默认构建目标为 **MyPaperS31 / ESP-IDF 6.1**。同一仓库保留 MyPaperP4 支持，P4 的硬件、4G 通信和构建方式见 [README_P4.md](README_P4.md)。仓库目录即使仍叫 `MyPaperP4`，也不影响选择 S31 构建。
 
@@ -66,7 +66,7 @@ USB 输出仅支持带 DAC 的数字耳机，不支持被动模拟 Type-C 转接
 | --- | --- |
 | 新闻 | RSS 订阅源增删改、新闻列表、图文分页和图片缓存 |
 | 必应壁纸 | 从主页打开，浏览近期壁纸并保存到 `/sdcard/images` |
-| 微信读书 | 登录、书架、章节阅读与评论；联网失败时使用已有缓存离线阅读 |
+| 天气 | 和风天气城市搜索、实时天气、逐小时及逐日预报 |
 | 小红书 | 双列推荐、图文阅读和全屏相册，通过自建阅读服务连接已登录的网页版 |
 | DeepSeek | 对话及图片提问，在设置中配置 API 信息 |
 | 地图 | 高德在线地图、SD 卡离线分块地图、地点搜索、起终点路线规划与出行方式缓存 |
@@ -77,7 +77,7 @@ USB 输出仅支持带 DAC 的数字耳机，不支持被动模拟 Type-C 转接
 
 地图支持混合来源：Z16 及以下使用离线包，Z17～Z19 使用在线地图。搜索、地址查询和路线规划仍需网络及高德 Key，离线包制作见 [离线地图格式与工具](docs/OFFLINE_MAP_PACK.md)。
 
-微信读书离线模式只读取已有缓存，不等同于自动缓存整本；部分内容需要有效账号权限。S31 已接入 NT26 4G 数据通信，支持运行时切换 Wi-Fi / 4G 和内置 / 外置 SIM，见 [S31 4G 数据通信](docs/S31_CELLULAR_DATA.md)。短信和电话入口仍隐藏。
+S31 已接入 NT26 4G 数据通信，支持运行时切换 Wi-Fi / 4G 和内置 / 外置 SIM，见 [S31 4G 数据通信](docs/S31_CELLULAR_DATA.md)。短信和电话入口仍隐藏。
 
 番茄时钟支持开始、暂停、继续和重置当前阶段。到点后在时钟界面显示完成提示，下一阶段由用户启动。
 
@@ -153,7 +153,7 @@ S31 关闭了 Component Manager 自动解析。首次使用 ESP-IDF 扩展直接
 ./scripts/build-emulator.ps1 -Action flash -Port COM5
 ```
 
-构建产物为 `build-s31-emulator/MyPaperEmulatorS31.bin`。安装脚本核对设备真实分区表和镜像身份，仅写入模拟器槽；完成后从主系统主页第二页进入“模拟器”。
+构建产物为 `build-s31-emulator/MyPaperEmulatorS31.bin`。安装脚本核对设备真实分区表和镜像身份，仅写入模拟器槽；完成后从主系统进入“设置 → 实验室 → 模拟器”。
 
 ### Flash 分区
 
@@ -197,7 +197,7 @@ IT之家|https://www.ithome.com/rss
 1. 在设置中选择语言、系统字体和前光，在“网络”中配置 Wi-Fi。
 2. 将书籍和完整字体复制到 SD 卡，通过文件页打开书籍，之后可从书架或最近阅读继续。
 3. 网页传输时访问设备屏幕显示的地址；热点模式需先连接屏幕显示的 SSID，默认热点密码为 `12345678`。
-4. 配置 DeepSeek / 高德 Key 后使用相应在线应用；微信读书按界面完成登录。
+4. 配置 DeepSeek / 高德 Key 后使用相应在线应用；天气在应用设置中配置和风天气 JWT。
 
 Type-C 口用于 U 盘或数字耳机时会切换数据通路，不能同时使用同一个端口的 USB Serial/JTAG 日志。切换功能前注意电脑挂载及耳机输出状态。
 
@@ -217,6 +217,7 @@ docs/                  功能设计、实现边界及验证记录
 - [P4 设备说明](README_P4.md)
 - [源码模块说明](main/README.md)
 - [系统字体与新增文案的字符覆盖检查](docs/SYSTEM_FONT.md)
+- [和风天气配置](docs/QWEATHER.md)
 - [书架](docs/PICO_BOOKSHELF.md) / [阅读首页](docs/READING_HOME.md) / [文件管理](docs/FILE_BROWSER_UI.md)
 - [DOCX](docs/DOCX_READING.md) / [ZIP 漫画](docs/ZIP_COMIC_READING.md) / [竖排与批注](docs/VERTICAL_ANNOTATED_READER_DESIGN.md)
 - [2D 波形与驱动帧](docs/EPD_2D_WAVEFORM_ENGINE.md) / [正文预绘制](docs/READER_PAGE_BUFFER.md)

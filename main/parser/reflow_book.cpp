@@ -1,8 +1,6 @@
 #include "parser/reflow_book.h"
 #include "parser/epub_html.h"
 #include "parser/markdown_parser.h"
-#include "weread/WereadContentSource.h"
-#include "weread/WereadStore.h"
 
 #include <esp_log.h>
 
@@ -16,12 +14,6 @@
 namespace {
 
 constexpr const char *TAG = "REFLOW_BOOK";
-
-bool regular_file_exists(const std::string &path)
-{
-    struct stat info = {};
-    return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0;
-}
 
 std::string lower_extension(const char *path)
 {
@@ -107,37 +99,6 @@ bool ReflowBook::open(const char *path)
     if (!path || !path[0]) return false;
     _path = path;
     std::string ext = lower_extension(path);
-    if (ext == ".wrbook") {
-        std::string source_format;
-        if (!weread::store::load_manifest(path, &_weread_book, &_weread_chapters, &source_format)) {
-            _last_error = "Could not parse WeRead manifest";
-            return false;
-        }
-        _format = Format::Weread;
-        title = _weread_book.title;
-        const std::string cached_cover = weread::store::cover_path(_weread_book.cover_url);
-        _cover_href = cached_cover;
-
-        const std::string epub_path = weread::store::epub_payload_path(_weread_book.id);
-        const bool packaged_epub = regular_file_exists(epub_path) && _weread_epub.open(epub_path.c_str());
-        if (!metadata_memory::Budget::reserve_allowed(_weread_chapters.size(),sizeof(ReflowSectionItem))) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-        _sections.reserve(_weread_chapters.size());
-        if (!metadata_memory::Budget::reserve_allowed(_weread_chapters.size(),sizeof(ReflowTocItem))) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-        _toc.reserve(_weread_chapters.size());
-        for (size_t i = 0; i < _weread_chapters.size(); ++i) {
-            const auto &chapter = _weread_chapters[i];
-            std::string href = "wrchapter/" + std::to_string(i) + ".xhtml";
-            if (packaged_epub && _weread_epub.spine_count() > 0) {
-                const int spine = std::clamp(chapter.index - 1, 0, _weread_epub.spine_count() - 1);
-                href = _weread_epub.spine_item(spine).href;
-            }
-            if (!budget.add(_sections.size(),sizeof(ReflowSectionItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-            _sections.push_back({chapter.uid, href, "application/xhtml+xml", 0});
-            if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-            _toc.push_back({chapter.title, href, static_cast<int>(i), 0});
-        }
-        return !_sections.empty();
-    }
     if (ext == ".mobi" || ext == ".prc" || ext == ".azw" || ext == ".azw3") {
         if (!_mobi.open(path)) {
             _last_error = _mobi.last_error();
@@ -255,7 +216,6 @@ void ReflowBook::close()
     _fb2.close();
     _docx.close();
     _comic.close();
-    _weread_epub.close();
     _format = Format::None;
     _path.clear();
     _cover_href.clear();
@@ -263,9 +223,6 @@ void ReflowBook::close()
     title.clear();
     metadata_memory::release(_sections);
     metadata_memory::release(_toc);
-    _weread_book = {};
-    metadata_memory::release(_weread_chapters);
-    _weread_active_chapter = -1;
 }
 
 bool ReflowBook::read_kf8_flow(uint32_t flow_index, std::string *out) const
@@ -281,22 +238,6 @@ bool ReflowBook::read_item_to_string(const std::string &href, std::string *out)
     if (_format == Format::ComicZip) return _comic.read_page(href, out);
     if (_format == Format::Epub) return _epub.read_item_to_string(href, out);
     if (_format == Format::Markdown) return read_regular_file(_path, out);
-    if (_format == Format::Weread) {
-        if (_weread_epub.spine_count() > 0) return _weread_epub.read_item_to_string(href, out);
-        const std::string prefix = "wrchapter/";
-        if (href.rfind(prefix, 0) != 0) return false;
-        char *end = nullptr;
-        const long index = std::strtol(href.c_str() + prefix.size(), &end, 10);
-        if (end == href.c_str() + prefix.size() || index < 0 ||
-            index >= static_cast<long>(_weread_chapters.size())) return false;
-        _weread_active_chapter = static_cast<int>(index);
-        std::string error;
-        const bool ok = weread::load_chapter_content(_weread_book.id,
-                                                      _weread_chapters[static_cast<size_t>(index)],
-                                                      out, &error);
-        if (!ok) _last_error = std::move(error);
-        return ok;
-    }
     return false;
 }
 
@@ -306,18 +247,6 @@ bool ReflowBook::resolve_footnote(const std::string &target, std::string *out)
     const size_t hash = target.find('#');
     if (hash == std::string::npos || hash == 0 || hash + 1 >= target.size()) return false;
     const std::string fragment = target.substr(hash + 1);
-    static constexpr const char *WEREAD_ANNOTATION = "wrannotation-";
-    if (_format == Format::Weread && fragment.rfind(WEREAD_ANNOTATION, 0) == 0 &&
-        _weread_active_chapter >= 0 &&
-        _weread_active_chapter < static_cast<int>(_weread_chapters.size())) {
-        const auto &chapter = _weread_chapters[static_cast<size_t>(_weread_active_chapter)];
-        const std::string range = fragment.substr(std::strlen(WEREAD_ANNOTATION));
-        if (weread::store::annotation_text(_weread_book.id, chapter, range, out)) return true;
-        // Network access is deliberately owned by the reader's asynchronous
-        // comment worker. Footnote resolution runs on the UI task and must
-        // never wait for TLS/HTTP while an EPD refresh is pending.
-        return false;
-    }
     static constexpr const char *MOBI_FILEPOS = "mobi-filepos-";
     if (_format == Format::Mobi && fragment.rfind(MOBI_FILEPOS, 0) == 0) {
         char *end = nullptr;
@@ -347,27 +276,6 @@ bool ReflowBook::extract_item_to_file(const std::string &href, const std::string
     if (_format == Format::ComicZip) return _comic.extract_resource(href, out_path);
     if (_format == Format::Epub) return _epub.extract_item_to_file(href, out_path);
     if (_format == Format::Markdown) return copy_regular_file(href, out_path);
-    if (_format == Format::Weread) {
-        if (href == _cover_href) {
-            FILE *source = std::fopen(href.c_str(), "rb");
-            FILE *target = source ? std::fopen(out_path.c_str(), "wb") : nullptr;
-            bool ok = source && target;
-            char buffer[4096];
-            while (ok) {
-                const size_t count = std::fread(buffer, 1, sizeof(buffer), source);
-                if (count && std::fwrite(buffer, 1, count, target) != count) ok = false;
-                if (count < sizeof(buffer)) { if (std::ferror(source)) ok = false; break; }
-            }
-            if (target) std::fclose(target);
-            if (source) std::fclose(source);
-            return ok;
-        }
-        if (_weread_epub.spine_count() > 0) return _weread_epub.extract_item_to_file(href, out_path);
-        const weread::Chapter *chapter = _weread_active_chapter >= 0 &&
-                _weread_active_chapter < static_cast<int>(_weread_chapters.size())
-            ? &_weread_chapters[static_cast<size_t>(_weread_active_chapter)] : nullptr;
-        return weread::extract_resource(_weread_book.id, chapter, href, out_path);
-    }
     return false;
 }
 
@@ -381,12 +289,6 @@ bool ReflowBook::read_resource_prefix(const std::string &href,
     if (_format == Format::Docx) return _docx.read_prefix(href, out, max_bytes);
     if (_format == Format::ComicZip) return _comic.read_prefix(href, out, max_bytes);
     if (_format == Format::Markdown) return read_regular_file_bytes(href, out, max_bytes, true);
-    if (_format == Format::Weread && href == _cover_href) {
-        return read_regular_file_bytes(href, out, max_bytes, true);
-    }
-    if (_format == Format::Weread && _weread_epub.spine_count() > 0) {
-        return _weread_epub.read_item_prefix(href, out, max_bytes);
-    }
     return false;
 }
 
@@ -400,11 +302,5 @@ bool ReflowBook::read_resource_to_memory(const std::string &href,
     if (_format == Format::Docx) return _docx.read_resource(href, out, max_size);
     if (_format == Format::ComicZip) return _comic.read_resource(href, out, max_size);
     if (_format == Format::Markdown) return read_regular_file_bytes(href, out, max_size, false);
-    if (_format == Format::Weread && href == _cover_href) {
-        return read_regular_file_bytes(href, out, max_size, false);
-    }
-    if (_format == Format::Weread && _weread_epub.spine_count() > 0) {
-        return _weread_epub.read_item_to_memory(href, out, max_size);
-    }
     return false;
 }

@@ -23,6 +23,7 @@ struct ReaderTextStyle {
     int glyph_pool_initial_bytes = 0; // Zero keeps the reader's fixed pool.
     bool (*allow_glyph_pool_growth)(void *, size_t) = nullptr;
     void *glyph_pool_owner = nullptr;
+    bool retry_glyph_load_failures = false;
 };
 
 struct TextRenderStats {

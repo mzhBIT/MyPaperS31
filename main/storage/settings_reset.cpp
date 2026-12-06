@@ -46,7 +46,7 @@ esp_err_t verify_credentials_erased()
     static constexpr const char *keys[][2] = {
         {"wifi_cfg", "ssid"}, {"wifi_cfg", "password"},
         {"ds_chat", "api_key"}, {"ds_chat", "tx_key"}, {"ds_chat", "ali_key"},
-        {"amap", "api_key"}, {"xhs_reader", "token"},
+        {"amap", "api_key"}, {"xhs_reader", "token"}, {"qweather", "credentials"},
     };
     for (const auto &entry : keys) {
         const esp_err_t result = verify_key_erased(entry[0], entry[1]);
@@ -59,12 +59,11 @@ esp_err_t verify_credentials_erased()
 
 esp_err_t settings_restore_defaults()
 {
-    // Preserve legacy WeRead web login and other user data across settings resets.
     static constexpr const char *names[] = {
         "wifi_cfg", "cellular_s31", "frontlight", "frontlight_s31", "home_ui", "time_basis", "ds_chat", "amap",
         "reader_style", "reader_ai", "rss_reader", "reader_bg", "rss_reader_bg", "standby_bg",
         "reader_cover", "rss_reader_cover", "script_mode", "writing_mode",
-        "audio_out", "text_input", "weread_pref", "weread_native", "system_ui", "system_font", "bookshelf_ui", "xhs_reader"
+        "audio_out", "text_input", "system_ui", "system_font", "bookshelf_ui", "xhs_reader", "qweather"
     };
     const char *files[] = {app_paths::reader_style_file(), app_paths::reader_font_file()};
     // Remove old SD fallbacks too, so they cannot resurrect prior preferences.

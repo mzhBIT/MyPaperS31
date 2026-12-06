@@ -82,7 +82,7 @@ bool wifi_setting_background_busy(){return false;}
 bool network_time_busy(){return false;}
 bool network_time_try_pause(){return true;}
 void network_time_resume(){}
-namespace weread { std::mutex mutex;std::mutex& reading_transaction_mutex(){return mutex;} }
+namespace countdown { bool alert_active(){return false;} void silence(){} }
 namespace keys {
 bool input_active(){return ::input_active;}
 bool pause_for_sleep(){return keys_ok;}

@@ -9,15 +9,14 @@
 #include "activities/SmsActivity.h"
 #include "activities/PhoneActivity.h"
 #include "activities/CalculatorActivity.h"
-#include "activities/EmulatorActivity.h"
 #include "activities/CameraActivity.h"
 #include "activities/ClockActivity.h"
+#include "activities/WeatherActivity.h"
 #include "activities/RadioActivity.h"
 #include "activities/RssReaderActivity.h"
 #include "activities/SettingActivity.h"
 #include "activities/TransferActivity.h"
 #include "activities/WifiTransferActivity.h"
-#include "activities/WereadActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/XhsReaderActivity.h"
 #endif
@@ -78,18 +77,14 @@ static void go_transfer(){ launch_transfer(); }
 static void go_settings(){ launch_settings(); }
 static void go_music()   { launch_music(); }
 static void go_deepseek(){ launch_deepseek(); }
-static void go_weread()  { launch_weread(); }
 static void go_map()     { launch_map(); }
 #if !CONFIG_IDF_TARGET_ESP32S31
 static void go_sms()     { launch_sms(); }
 static void go_phone()   { launch_phone(); }
 #endif
 static void go_calculator() { launch_calculator(); }
-#if CONFIG_IDF_TARGET_ESP32S31
-static void go_emulator() { launch_emulator(); }
-#if CONFIG_MYPAPER_S31_CAMERA
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CAMERA
 static void go_camera() { launch_camera(); }
-#endif
 #endif
 
 static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
@@ -105,7 +100,7 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Settings, go_settings},
         {ui_locale::TextId::Map, go_map},
         {ui_locale::TextId::AiModels, go_deepseek},
-        {ui_locale::TextId::WeRead, go_weread},
+        {ui_locale::TextId::Weather, launch_weather},
     },
     {
 #if !CONFIG_IDF_TARGET_ESP32S31
@@ -114,7 +109,6 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
 #endif
         {ui_locale::TextId::Calculator, go_calculator},
 #if CONFIG_IDF_TARGET_ESP32S31
-        {ui_locale::TextId::Emulator, go_emulator},
         {ui_locale::TextId::Xiaohongshu, launch_xhs_reader},
 #if CONFIG_MYPAPER_S31_CAMERA
         {ui_locale::TextId::Camera, go_camera},
@@ -129,7 +123,7 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr},
 #if CONFIG_IDF_TARGET_ESP32S31
-        {ui_locale::TextId::Count, nullptr},
+        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
 #endif
     },
 };
@@ -157,7 +151,7 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Setting,
         HomeIconId::Map,
         HomeIconId::DeepSeek,
-        HomeIconId::WeChatReading,
+        HomeIconId::Weather,
     },
     {
 #if !CONFIG_IDF_TARGET_ESP32S31
@@ -165,7 +159,6 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
 #endif
         HomeIconId::Calculator,
 #if CONFIG_IDF_TARGET_ESP32S31
-        HomeIconId::Emulator,
         HomeIconId::Xiaohongshu,
 #if CONFIG_MYPAPER_S31_CAMERA
         HomeIconId::Camera,
@@ -179,7 +172,7 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Count, HomeIconId::Count, HomeIconId::Count, HomeIconId::Count,
         HomeIconId::Count,
 #if CONFIG_IDF_TARGET_ESP32S31
-        HomeIconId::Count,
+        HomeIconId::Count, HomeIconId::Count,
 #endif
     },
 };

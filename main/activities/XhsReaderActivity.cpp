@@ -7,7 +7,7 @@
 #include "time/time_basis.h"
 #include "ui/Utf8Text.h"
 #include "ui/ListFocus.h"
-#include "ui/weread_icons.h"
+#include "ui/HeartIcon.h"
 #include "xhs/XhsReader.h"
 
 #include <algorithm>
@@ -60,15 +60,15 @@ void chevron(int cx, int cy, bool left)
 void likes_at(const std::string &likes, int x, int center_y, int px)
 {
     if (likes.empty()) return;
-    M5.Display.drawBitmap(x, center_y - weread_icons::heart_size/2, weread_icons::heart,
-                         weread_icons::heart_size, weread_icons::heart_size, TFT_BLACK);
-    system_font::draw_left_sized(M5.Display, likes, x + weread_icons::heart_size + 4,
+    M5.Display.drawBitmap(x, center_y - heart_icon::heart_size/2, heart_icon::heart,
+                         heart_icon::heart_size, heart_icon::heart_size, TFT_BLACK);
+    system_font::draw_left_sized(M5.Display, likes, x + heart_icon::heart_size + 4,
                                 system_font::centered_y(likes, center_y, px), px, TFT_BLACK);
 }
 
 int likes_width(const std::string &likes, int px)
 {
-    return likes.empty() ? 0 : weread_icons::heart_size + 4 + system_font::measure(likes, px);
+    return likes.empty() ? 0 : heart_icon::heart_size + 4 + system_font::measure(likes, px);
 }
 
 void draw_image(const Rect &box, const xhs::Image &image, bool fullscreen = false)

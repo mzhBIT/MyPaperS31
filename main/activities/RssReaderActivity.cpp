@@ -29,7 +29,7 @@
 #include "wifi/wifi_setting.h"
 #include "rss/RssHttpPolicy.h"
 #include "rss/FeedStore.h"
-#include "weread/WereadJson.h"
+#include "utils/Json.h"
 #include "ui/Utf8Text.h"
 #include "ui/ListFocus.h"
 
@@ -352,7 +352,7 @@ static std::string rss_json_string(std::string_view object, const char *key)
 {
     std::string_view encoded;
     std::string value;
-    if (weread::json::member(object, key, &encoded)) weread::json::string(encoded, &value);
+    if (app_json::member(object, key, &encoded)) app_json::string(encoded, &value);
     return value;
 }
 
@@ -385,11 +385,11 @@ static bool rss_catalog_feeds(const RssOnlineConfig &config, const std::string &
         !rss_http::lowercase_hex(path, 5, RSS_ONLINE_KEY_LENGTH) || path.back() != '/')
         return false;
     std::string_view categories;
-    if (!weread::json::member(body, "categories", &categories) ||
+    if (!app_json::member(body, "categories", &categories) ||
         categories.empty() || categories.front() != '[') return false;
     std::string_view upstream_sources;
-    if (sources && weread::json::member(body, "sources", &upstream_sources)) {
-        weread::json::ObjectIterator entries(upstream_sources);
+    if (sources && app_json::member(body, "sources", &upstream_sources)) {
+        app_json::ObjectIterator entries(upstream_sources);
         std::string_view entry;
         while (entries.next(&entry)) remember_online_source(*sources, entry);
     }
@@ -398,7 +398,7 @@ static bool rss_catalog_feeds(const RssOnlineConfig &config, const std::string &
     if (origin.back() == '/') origin.pop_back();
     const std::string base = origin + path;
     feeds->push_back({ui_locale::text(ui_locale::TextId::RssAllItems), base + "all.xml"});
-    weread::json::ObjectIterator iterator(categories);
+    app_json::ObjectIterator iterator(categories);
     std::string_view category;
     while (feeds->size() <= 32 && iterator.next(&category)) {
         const auto id = rss_json_string(category, "id");
@@ -2661,7 +2661,7 @@ private:
         M5.Display.setEpdMode(epd_mode_t::epd_quality);
         M5.Display.fillScreen(TFT_WHITE);
         M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-        _status_bar.draw(status_title());
+        draw_topbar(status_title());
         system_font::draw_center(M5.Display, system_font::ellipsize(title,M5.Display.width()-48), M5.Display.width() / 2, 140);
         system_font::draw_center(M5.Display, msg, M5.Display.width() / 2, 210);
         M5.Display.display();
@@ -2670,7 +2670,8 @@ private:
 
     void draw_topbar(const char *title)
     {
-        _status_bar.draw(title);
+        const bool with_separator = _view != View::Article || bing_wallpaper_mode();
+        _status_bar.draw(title, with_separator);
     }
 
     bool article_header_visible() const
@@ -3176,7 +3177,7 @@ private:
             job->status = rss_online_request(job->online, "/v1/sources", xml, &job->url);
             std::string_view result;
             job->ok = (job->status == 200 || job->status == 201) &&
-                weread::json::member(xml, "ok", &result) && result == "true";
+                app_json::member(xml, "ok", &result) && result == "true";
             if (job->ok) remember_online_source(job->sources, xml);
         } else if (fetch_url(job->url, &xml)) {
             const bool managed = rss_http::mypaper_keyed_url(job->url);

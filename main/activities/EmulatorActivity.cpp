@@ -6,13 +6,11 @@
 #include "audio/usb_audio_output.h"
 #include "time/network_time.h"
 #include "wifi/wifi_setting.h"
-#include "weread/WereadReadingSession.h"
 #include "ui/UiLocale.h"
 #include "ui/SystemFont.h"
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <esp_log.h>
-#include <mutex>
 
 namespace {
 using ui_locale::TextId;
@@ -56,10 +54,8 @@ public:
     void loop() override {
         if(!pending){StatusBarActivity::loop();return;}
         if(esp_timer_get_time()-requested>15000000){fail(ESP_ERR_TIMEOUT);return;}
-        if(M5.Display.displayBusy()||wifi_setting_background_busy()||network_time_busy()||
-            !weread::reading_sessions_idle())return;
-        std::unique_lock<std::mutex> reports(weread::reading_transaction_mutex(),std::try_to_lock);
-        if(!reports.owns_lock()||!network_time_try_pause())return;
+        if(M5.Display.displayBusy()||wifi_setting_background_busy()||network_time_busy())return;
+        if(!network_time_try_pause())return;
         struct Resume{~Resume(){network_time_resume();}} resume;
         if(audio_radio_stop()!=ESP_OK){fail(ESP_FAIL);return;}
         audio_radio_deinit();

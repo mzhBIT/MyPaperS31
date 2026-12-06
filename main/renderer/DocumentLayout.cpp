@@ -79,18 +79,6 @@ struct Builder {
             if (point != block.source_points.begin()) --point;
             item.content_position = block.content_position + point->source +
                                     line.byte_start - point->display;
-            if (!block.source_text.empty()) {
-                const size_t start = point->source + line.byte_start - point->display;
-                auto finish = std::lower_bound(block.source_points.begin(), block.source_points.end(),
-                    line.byte_end, [](const script_conversion::Point &p, size_t value) {
-                        return p.display < value;
-                    });
-                const size_t end = finish == block.source_points.end()
-                    ? block.source_text.size() : finish->source;
-                if (end > start && start < block.source_text.size()) {
-                    item.source_text = block.source_text.substr(start, end - start);
-                }
-            }
         } else {
             item.content_position = block.content_position + line.byte_start;
         }

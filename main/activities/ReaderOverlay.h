@@ -41,7 +41,6 @@ public:
     void set_profile(ReaderProfile profile) { m_profile = profile; }
     void set_chapters(const ReaderOverlayChapters &chapters);
     void set_chapters_enabled(bool enabled);
-    void set_weread_mode(bool enabled);
     void set_book_path(const char *path);
     script_conversion::Mode script_mode() const { return m_script_mode; }
     reader_writing_mode::Mode writing_mode() const { return m_writing_mode; }
@@ -87,7 +86,6 @@ private:
     int ai_setting_count() const { return m_profile == ReaderProfile::Rss ? 3 : 2; }
     void adjust_setting(int delta);
     int beauty_base_index(int index) const;
-    bool is_public_comments_row(int index) const;
     void move_setting_focus(int delta);
     int active_setting_count() const;
     void move_chapter_focus(int delta);
@@ -118,7 +116,6 @@ private:
     ReaderProfile m_profile = ReaderProfile::Shared;
     ReaderOverlayChapters m_chapters;
     bool m_chapters_enabled = true;
-    bool m_weread_mode = false;
     bool m_visible = false;
     bool m_settings_dirty = false;
     std::string m_book_path;

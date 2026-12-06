@@ -7,7 +7,6 @@
 #include "ui/ReaderAutoPage.h"
 #include "ui/ReaderPageAnimation.h"
 #include "ui/ReaderOpening.h"
-#include "ui/weread_icons.h"
 #include "parser/epub_html.h"
 #include "parser/markdown_parser.h"
 #include "parser/reflow_book.h"
@@ -26,13 +25,6 @@
 #include "ui/UiLocale.h"
 #include "ui/reader_background.h"
 #include "ui/reader_book_cover.h"
-#include "weread/WereadApi.h"
-#include "weread/WereadHttpClient.h"
-#include "weread/WereadOffline.h"
-#include "weread/WereadStore.h"
-#include "weread/WereadReport.h"
-#include "weread/WereadReadingSession.h"
-#include "weread/WereadReadingTime.h"
 
 #include <M5Unified.h>
 #include "lgfx/v1/platforms/esp32/MyPaper_EPD_Config.hpp"
@@ -40,18 +32,14 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdint>
-#include <ctime>
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <sys/stat.h>
 #include <string>
-#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -65,61 +53,12 @@ static const uint32_t MOBI_PROGRESS_VERSION = 1;
 static const uint32_t FB2_PROGRESS_MAGIC = 0x46423231; // FB21
 static const uint32_t FB2_PROGRESS_VERSION = 1;
 static const uint32_t EPUB_LAYOUT_VERSION = 5;
-// WeRead's `rt` is active reader time, not elapsed wall-clock time. Stop
-// accumulating after an idle reader has sat untouched for ten minutes.
-static const int64_t WEREAD_ACTIVE_IDLE_US = 10LL * 60 * 1000 * 1000;
-// Cheap in-memory snapshots; the network worker checkpoints/reports every 60s.
-static const int64_t WEREAD_SAMPLE_INTERVAL_US = 1000LL * 1000;
 #if MYPAPER_EPD_USE_2D_ENGINE
 static constexpr bool READER_PREFETCH_FRAMEBUFFER_ENABLED = true;
 #else
 static constexpr bool READER_PREFETCH_FRAMEBUFFER_ENABLED = false;
 #endif
 static ReflowBook g_epub;
-
-namespace {
-
-struct AnnotationFetchJob {
-    std::string book_id;
-    weread::Chapter chapter;
-    weread::ChapterAnnotation annotation;
-    QueueHandle_t result_queue = nullptr;
-    SemaphoreHandle_t done = nullptr;
-    bool append = false;
-};
-
-struct AnnotationFetchResult {
-    std::string target;
-    weread::ChapterAnnotation annotation;
-    std::string error;
-    bool ok = false;
-};
-
-void annotation_fetch_task(void *argument)
-{
-    std::unique_ptr<AnnotationFetchJob> job(static_cast<AnnotationFetchJob *>(argument));
-    auto *result = new AnnotationFetchResult;
-    result->target = "#wrannotation-" + job->annotation.range;
-
-    weread::HttpClient client;
-    weread::Api api(&client);
-    result->annotation = std::move(job->annotation);
-    result->ok = api.get_annotation_comments(job->book_id, job->chapter,
-                                              &result->annotation, &result->error,
-                                              8, job->append);
-    client.close();
-    if (result->ok &&
-        !weread::store::update_annotation(job->book_id, job->chapter,
-                                          result->annotation)) {
-        ESP_LOGW(TAG, "annotation cache update failed chapter=%s range=%s",
-                 job->chapter.uid.c_str(), result->annotation.range.c_str());
-    }
-    if (xQueueSend(job->result_queue, &result, 0) != pdTRUE) delete result;
-    xSemaphoreGive(job->done);
-    vTaskDelete(nullptr);
-}
-
-}  // namespace
 
 extern void launch_reader_font_picker();
 
@@ -355,7 +294,7 @@ static bool probe_image_bytes(const uint8_t *data, size_t size, const std::strin
 
 class EpubReaderActivity : public Activity {
 public:
-    explicit EpubReaderActivity(const char *path, int initial_spine = -1)
+    explicit EpubReaderActivity(const char *path)
     {
         ReaderOverlayChapters chapters;
         chapters.context = this;
@@ -370,15 +309,10 @@ public:
         _overlay.set_book_path(path);
 
         _ok = g_epub.open(path);
-        _overlay.set_weread_mode(_ok && g_epub.is_weread());
         if (_ok) {
             _script_mode = script_conversion::book_mode(path);
             _writing_override = reader_writing_mode::book_mode(path);
             if (!script_conversion::prepare(_script_mode)) _script_mode = script_conversion::Mode::Original;
-            if (g_epub.is_weread()) {
-                _annotation_result_queue = xQueueCreate(1, sizeof(AnnotationFetchResult *));
-                _annotation_done = xSemaphoreCreateBinary();
-            }
             // JPEG engine control descriptors require contiguous internal DMA
             // memory. Reserve them before font/image caches fragment SRAM.
             p4_jpeg::prepare();
@@ -407,17 +341,13 @@ public:
             _image_cache_dir = _cache_root + "/" + key;
             app_paths::ensure_dir(_cache_root.c_str());
             mkdir(_image_cache_dir.c_str(), 0);
-            if (!g_epub.is_weread()) {
-                std::string cover_path = ensure_cover_cache();
-                recent_book_save(path, g_epub.type_name(), g_epub.title.c_str(), cover_path.c_str());
-            }
+            std::string cover_path = ensure_cover_cache();
+            recent_book_save(path, g_epub.type_name(), g_epub.title.c_str(), cover_path.c_str());
             refresh_text_renderer();
             _layout_sig = layout_signature();
             int saved_spine = 0;
             uint64_t saved_position = 0;
-            if (initial_spine >= 0 && load_spine(std::clamp(initial_spine, 0, g_epub.spine_count() - 1))) {
-                _page_index = 0;
-            } else if (load_progress(&saved_spine, &saved_position) && load_spine(saved_spine)) {
+            if (load_progress(&saved_spine, &saved_position) && load_spine(saved_spine)) {
                 _page_index = page_for_position(saved_position);
             } else {
                 load_spine(0);
@@ -428,7 +358,6 @@ public:
     ~EpubReaderActivity()
     {
         _reading_timer.finish();
-        finish_annotation_worker();
         flush_progress(true);
         release_runtime_cache();
         g_epub.close();
@@ -438,15 +367,12 @@ public:
     void on_create() override
     {
         redraw_all(epd_mode_t::epd_quality);
-        begin_weread_active_tracking();
     }
 
     void on_show() override
     {
-        _weread_visible = true;
-        if (_weread_last_tick_us) _weread_last_tick_us = esp_timer_get_time();
         _auto_page.reset();
-        if (_ok && !g_epub.is_weread()) {
+        if (_ok) {
             if (!_seen_show) _reading_timer.configure(g_epub.path().c_str());
             _reading_timer.resume();
         }
@@ -464,25 +390,19 @@ public:
 
     void on_hide() override {
         _selection.dismiss();
-        tick_weread_active_time();
-        _weread_visible = false;
-        _weread_session.allow_io(false);
         _reading_timer.pause(); _auto_page.reset();
     }
-    bool can_standby() const override { return _annotation_task == nullptr; }
     const char *standby_book_cover_path() const override {
         return _ok ? reader_book_cover_path() : nullptr;
     }
     void on_standby_resume() override {
-        _weread_visible = true;
-        _weread_last_tick_us = esp_timer_get_time();
-        if (!g_epub.is_weread()) _reading_timer.resume();
+        _reading_timer.resume();
         _auto_page.reset();
     }
 
     void loop() override
     {
-        if (_selection.active()) { _selection.poll(); tick_weread_active_time(); return; }
+        if (_selection.active()) { _selection.poll(); return; }
         const bool allowed = _ok && !_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending &&
             (_page_index + 1 < _page_count || _spine_index + 1 < g_epub.spine_count());
@@ -494,10 +414,6 @@ public:
                 redraw(M5.Display.width(), M5.Display.height());
             }
         }
-        tick_weread_active_time();
-        _weread_session.allow_io(!M5.Display.displayBusy() && !_prefetch.pending);
-        poll_annotation_worker();
-        start_pending_annotation_fetch();
         run_page_prefetch();
         if (header_visible() && !_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending)
@@ -514,7 +430,6 @@ public:
     {
         _auto_page.reset();
         if (_selection.handle_key(key)) return true;
-        note_weread_reader_activity();
         int w = M5.Display.width();
         int h = M5.Display.height();
 
@@ -572,7 +487,6 @@ public:
     {
         _auto_page.reset();
         if (_selection.handle_touch(event)) return true;
-        note_weread_reader_activity();
         int w = M5.Display.width();
         int h = M5.Display.height();
 
@@ -581,11 +495,6 @@ public:
                 const int pages = footnote_popup_page_count();
                 if (_footnote_popup_page + 1 < pages) {
                     ++_footnote_popup_page;
-                } else if (_footnote_popup_annotation &&
-                           _footnote_popup_annotation_data.has_more &&
-                           !_annotation_loading) {
-                    queue_annotation_fetch(_footnote_popup_target,
-                                           _footnote_popup_annotation_data, true);
                 }
                 redraw(w, h);
             } else if (event.type == TouchEventType::SwipeDown || event.type == TouchEventType::SwipeRight) {
@@ -867,15 +776,6 @@ private:
     bool _kf8_vertical_style = false;
     mutable std::unordered_map<std::string, bool> _stylesheet_vertical_cache;
     bool _progress_dirty = false;
-    int64_t _weread_last_tick_us = 0;
-    int64_t _weread_last_activity_us = 0;
-    int64_t _weread_unreported_us = 0;
-    int64_t _weread_live_us = 0;
-    int64_t _weread_last_report_us = 0;
-    std::string _weread_account_vid;
-    weread::ReadingSession _weread_session;
-    bool _weread_session_started = false;
-    bool _weread_visible = true;
     int _non_quality_refresh_count = 0;
     bool _post_image_quality_pending = false;
     document_layout::Pages _pages;
@@ -885,17 +785,8 @@ private:
     std::unordered_map<std::string, std::string> _footnote_cache;
     std::unordered_set<std::string> _missing_footnotes;
     bool _footnote_popup_visible = false;
-    bool _footnote_popup_annotation = false;
     std::string _footnote_popup_text;
-    std::string _footnote_popup_target;
-    weread::ChapterAnnotation _footnote_popup_annotation_data;
     int _footnote_popup_page = 0;
-    QueueHandle_t _annotation_result_queue = nullptr;
-    SemaphoreHandle_t _annotation_done = nullptr;
-    TaskHandle_t _annotation_task = nullptr;
-    std::unique_ptr<AnnotationFetchJob> _pending_annotation_job;
-    bool _annotation_loading = false;
-    bool _annotation_redraw_pending = false;
     PagePrefetch _prefetch;
     std::string _prefetched_image_href;
     std::vector<uint8_t> _prefetched_image_bytes;
@@ -925,10 +816,7 @@ private:
         std::unordered_map<std::string, std::string>().swap(_footnote_cache);
         std::unordered_set<std::string>().swap(_missing_footnotes);
         _footnote_popup_text.clear();
-        _footnote_popup_target.clear();
-        _footnote_popup_annotation_data = weread::ChapterAnnotation();
         _footnote_popup_visible = false;
-        _footnote_popup_annotation = false;
         _footnote_popup_page = 0;
         _page_count = 0;
         _page_index = 0;
@@ -986,27 +874,6 @@ private:
             if (item.type != PageItemType::Space) return item.content_position;
         }
         return page.empty() ? 0 : page.front().content_position;
-    }
-
-    std::string current_page_summary() const
-    {
-        if (_page_index < 0 || _page_index >= static_cast<int>(_pages.size())) return {};
-        std::string summary;
-        // The web reader sends a short excerpt around `co`. Keep a little
-        // more here; WereadApi applies its UTF-8 character limit on upload.
-        for (const auto &item : _pages[static_cast<size_t>(_page_index)]) {
-            if (item.type != PageItemType::Text || item.text.empty()) continue;
-            const std::string &source = item.source_text.empty() ? item.text : item.source_text;
-            for (unsigned char c : source) {
-                if (c == '\r' || c == '\n' || c == '\t') {
-                    if (!summary.empty() && summary.back() != ' ') summary.push_back(' ');
-                } else {
-                    summary.push_back(static_cast<char>(c));
-                }
-                if (summary.size() >= 160) return summary;
-            }
-        }
-        return summary;
     }
 
     int page_for_position(uint64_t position) const
@@ -1071,99 +938,12 @@ private:
         _progress_dirty = true;
     }
 
-    bool is_weread_active_reader() const
-    {
-        return _ok && g_epub.is_weread() && _weread_visible && !_overlay.visible() && !_footnote_popup_visible;
-    }
-
-    void begin_weread_active_tracking()
-    {
-        if (!_ok || !g_epub.is_weread()) return;
-        weread::Session session;
-        if (weread::load_session(&session)) _weread_account_vid = session.vid;
-        const int64_t now = esp_timer_get_time();
-        _weread_last_tick_us = now;
-        _weread_last_activity_us = now;
-        _weread_last_report_us = now;
-        queue_weread_progress(false);
-    }
-
-    void note_weread_reader_activity()
-    {
-        if (!_ok || !g_epub.is_weread()) return;
-        tick_weread_active_time();
-        _weread_last_activity_us = esp_timer_get_time();
-    }
-
-    bool queue_weread_progress(bool force)
-    {
-        if (!_ok || !g_epub.is_weread()) return false;
-        const uint32_t seconds = static_cast<uint32_t>(
-            std::min<int64_t>(_weread_unreported_us / 1000000LL, UINT32_MAX));
-
-        const int spine = std::max(0, _spine_index);
-        const weread::Chapter *chapter = g_epub.weread_chapter(spine);
-        if (!chapter) return false;
-        weread::store::PendingProgress pending;
-        pending.account_vid = _weread_account_vid;
-        if (pending.account_vid.empty()) return false;
-        pending.book_id = g_epub.weread_book_id();
-        pending.chapter = *chapter;
-        pending.percent = weread::report::weighted_percent(g_epub.weread_chapters(),
-            size_t(spine), size_t(std::max(0,_page_index)), size_t(std::max(0,_page_count)));
-        const auto unix_time = std::time(nullptr);
-        if (unix_time >= 1704067200) pending.recorded_at = uint64_t(unix_time);
-        pending.active_seconds = seconds;
-        // Resolved against pristine content by the network worker, not the
-        // reflow byte counter. No extra chapter parsing in the reader loop.
-        pending.chapter_offset = 0;
-        pending.summary = current_page_summary();
-        if (!_weread_session_started) {
-            if (force) return weread::store::save_pending_progress(pending); // task allocation failed: preserve locally
-            _weread_session_started = _weread_session.start(pending);
-            if (!_weread_session_started) return false;
-        }
-        if (!_weread_session.publish(pending,uint64_t(_weread_unreported_us),uint64_t(_weread_live_us),force)) return false;
-        _weread_last_report_us = esp_timer_get_time();
-        if (force) {
-            ESP_LOGI(TAG, "WeRead session finishing: total=%u s progress=%d%%",
-                     static_cast<unsigned>(seconds), pending.percent);
-        }
-        return true;
-    }
-
-    void tick_weread_active_time()
-    {
-        if (!_ok || !g_epub.is_weread()) return;
-        const int64_t now = esp_timer_get_time();
-        if (_weread_last_tick_us == 0) {
-            _weread_last_tick_us = now;
-            _weread_last_activity_us = now;
-            _weread_last_report_us = now;
-            return;
-        }
-        const int64_t previous = _weread_last_tick_us;
-        const int64_t elapsed = std::max<int64_t>(0, now - previous);
-        _weread_last_tick_us = now;
-        if (is_weread_active_reader() &&
-            now - _weread_last_activity_us <= WEREAD_ACTIVE_IDLE_US) {
-            _weread_unreported_us += elapsed;
-            const int64_t ready = _weread_session.ready_since_us();
-            _weread_live_us += weread::reading_time::live_interval(previous,now,ready);
-        }
-        if (now - _weread_last_report_us >= WEREAD_SAMPLE_INTERVAL_US) {
-            queue_weread_progress(false);
-        }
-    }
-
     void flush_progress(bool force)
     {
         // Local position is written only when leaving the book, together with
-        // BookReadingTimer::finish(). WeRead network reports remain separate.
+        // BookReadingTimer::finish().
         if (!force) return;
         if (!_ok || _progress_path.empty()) return;
-        tick_weread_active_time();
-        if (g_epub.is_weread()) queue_weread_progress(true);
         if (!_progress_dirty && !force) return;
 
         const int64_t t0 = esp_timer_get_time();
@@ -1458,7 +1238,7 @@ private:
 
     bool section_declares_vertical(const std::string &source, const std::string &href) const
     {
-        if (_is_markdown || g_epub.is_weread() || _is_fb2) return false;
+        if (_is_markdown || _is_fb2) return false;
         if (_is_mobi && _kf8_vertical_style) return true;
         // Limit automatic detection to document-level declarations. A
         // vertical class used for one caption must not rotate the chapter.
@@ -1558,20 +1338,6 @@ private:
             ? markdown_parse_blocks(source, g_epub.path(), blocks)
             : epub_parse_xhtml_blocks(source, href, blocks, vertical, preserve_inline_styles, true,
                                      read_stylesheet, _is_mobi ? "kindle:flow:0001" : nullptr);
-    }
-
-    bool is_ignored_layout_image(const std::string &href) const
-    {
-        if (!g_epub.is_weread() || href.empty()) return false;
-        size_t end = href.find_first_of("?#");
-        if (end == std::string::npos) end = href.size();
-        const size_t slash = href.find_last_of("/\\", end);
-        std::string name = href.substr(slash == std::string::npos ? 0 : slash + 1,
-                                       end - (slash == std::string::npos ? 0 : slash + 1));
-        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        return name == "note.png";
     }
 
     bool probe_resource_image(const std::string &href, CachedImage *image)
@@ -2034,15 +1800,6 @@ private:
         size_t converted_blocks = 0;
         uint64_t content_position = 0;
         for (auto &block : blocks) {
-            if (block.type == EpubContentBlockType::Image &&
-                is_ignored_layout_image(block.href)) {
-                // WeRead uses note.png as a decorative footnote marker. It is
-                // not part of the readable content and may not be included in
-                // the downloaded chapter payload. Do not create a fallback
-                // image line or consume any layout height for it.
-                content_position += 1;
-                continue;
-            }
             document_layout::Block output;
             bool is_image = block.type == EpubContentBlockType::Image;
             if (block.type == EpubContentBlockType::Image) {
@@ -2089,7 +1846,6 @@ private:
                     for (auto &point : output.source_points)
                         point.source = original_offset(point.source);
                 }
-                if (g_epub.is_weread()) output.source_text = block.text;
             } else {
                 output.text = std::move(block.text);
                 for (const auto &point : block.source_points)
@@ -2673,7 +2429,6 @@ private:
                 for (int i = target_spine; i < g_epub.spine_count(); ++i) {
                     next.pages.clear();
                     if (!load_spine_pages(i, &next.pages) || next.pages.empty()) {
-                        if (g_epub.is_weread()) break;
                         continue;
                     }
                     target_spine = i;
@@ -2768,82 +2523,25 @@ private:
         }
 
         if (!g_epub.resolve_footnote(ref.target, content)) {
-            // A WeRead comment request may be temporarily rate-limited. Do not
-            // blacklist that target for the whole reader session; a later tap
-            // should be allowed to retry.
-            if (!is_annotation_ref(ref)) _missing_footnotes.insert(ref.target);
+            _missing_footnotes.insert(ref.target);
             ESP_LOGW(TAG, "footnote target unresolved: %s", ref.target.c_str());
             return false;
         }
-        if (_script_mode != script_conversion::Mode::Original && !is_annotation_ref(ref)) {
+        if (_script_mode != script_conversion::Mode::Original) {
             *content = script_conversion::convert(*content, _script_mode).text;
         }
         _footnote_cache[ref.target] = *content;
         return true;
     }
 
-    static bool is_annotation_ref(const document_layout::PageItem::FootnoteRef &ref)
+    auto footnote_popup_lines(int text_width)
     {
-        return ref.target.find("#wrannotation-") != std::string::npos;
-    }
-
-    static std::string annotation_range(const std::string &target)
-    {
-        static constexpr const char *MARKER = "#wrannotation-";
-        const size_t marker = target.find(MARKER);
-        return marker == std::string::npos ? std::string()
-                                           : target.substr(marker + std::strlen(MARKER));
-    }
-
-    struct FootnotePopupLine {
-        std::string text;
-        bool separator = false;
-        bool likes = false;
-    };
-
-    std::vector<FootnotePopupLine> footnote_popup_lines(int text_width)
-    {
-        std::vector<FootnotePopupLine> output;
-        const std::string separator = weread::ANNOTATION_COMMENT_SEPARATOR;
-        size_t begin = 0;
-        while (begin <= _footnote_popup_text.size()) {
-            const size_t end = _footnote_popup_annotation
-                ? _footnote_popup_text.find(separator, begin)
-                : std::string::npos;
-            std::string part = _footnote_popup_text.substr(
-                begin, end == std::string::npos ? std::string::npos : end - begin);
-            std::string likes;
-            if (_footnote_popup_annotation) {
-                // Recognize cached old responses as well as the new structured marker.
-                const std::string marker = weread::ANNOTATION_LIKES_SEPARATOR;
-                size_t pos = part.rfind(marker);
-                size_t length = marker.size();
-                if (pos == std::string::npos) {
-                    pos = part.rfind("  Likes ");
-                    length = 8;
-                }
-                if (pos != std::string::npos) {
-                    const std::string count = part.substr(pos + length);
-                    if (!count.empty() && std::all_of(count.begin(), count.end(),
-                        [](char c) { return c >= '0' && c <= '9'; })) {
-                        likes = count;
-                        part.resize(pos);
-                    }
-                }
-            }
-            const auto wrapped = reader_text_renderer().layoutUtf8Paragraph(part, text_width, 0);
-            for (const auto &line : wrapped) output.push_back({line.text, false});
-            if (!likes.empty()) output.push_back({likes, false, true});
-            if (end == std::string::npos) break;
-            output.push_back({{}, true});
-            begin = end + separator.size();
-        }
-        return output;
+        return reader_text_renderer().layoutUtf8Paragraph(_footnote_popup_text, text_width, 0);
     }
 
     bool vertical_footnote_popup() const
     {
-        return !_footnote_popup_annotation && _page_index >= 0 &&
+        return _page_index >= 0 &&
             _page_index < static_cast<int>(_pages.size()) &&
             !_pages[_page_index].empty() && _pages[_page_index].front().vertical;
     }
@@ -2886,112 +2584,6 @@ private:
         const auto lines = footnote_popup_lines(
             std::max(40, static_cast<int>(M5.Display.width()) - 104));
         return std::max(1, (static_cast<int>(lines.size()) + max_lines - 1) / max_lines);
-    }
-
-    void queue_annotation_fetch(const std::string &target,
-                                const weread::ChapterAnnotation &annotation,
-                                bool append)
-    {
-        if (weread::offline_mode() || !weread::store::public_comments_enabled()) return;
-        if (_annotation_loading || _annotation_task || _pending_annotation_job ||
-            !_annotation_result_queue || !_annotation_done) return;
-        const auto *chapter = g_epub.weread_chapter(_spine_index);
-        if (!chapter || g_epub.weread_book_id().empty()) return;
-        auto job = std::make_unique<AnnotationFetchJob>();
-        job->book_id = g_epub.weread_book_id();
-        job->chapter = *chapter;
-        job->annotation = annotation;
-        job->result_queue = _annotation_result_queue;
-        job->done = _annotation_done;
-        job->append = append;
-        _footnote_popup_target = target;
-        _annotation_loading = true;
-        _pending_annotation_job = std::move(job);
-        ESP_LOGI(TAG, "annotation fetch queued spine=%d range=%s append=%d",
-                 _spine_index + 1, annotation.range.c_str(), append ? 1 : 0);
-    }
-
-    void start_pending_annotation_fetch()
-    {
-        if (!weread::store::public_comments_enabled()) {
-            _pending_annotation_job.reset();
-            _annotation_loading = false;
-            return;
-        }
-        if (!_pending_annotation_job || _annotation_task || M5.Display.displayBusy()) return;
-        AnnotationFetchJob *job = _pending_annotation_job.release();
-        const BaseType_t created = xTaskCreatePinnedToCore(
-            annotation_fetch_task, "weread_comment", 8192, job, 4,
-            &_annotation_task, 0);
-        if (created != pdPASS) {
-            delete job;
-            _annotation_loading = false;
-            _footnote_popup_text = ui_locale::text(ui_locale::TextId::CommentLoaderStartFailed);
-            _annotation_redraw_pending = true;
-        } else {
-            ESP_LOGI(TAG, "annotation fetch started core=0");
-        }
-    }
-
-    void poll_annotation_worker()
-    {
-        AnnotationFetchResult *result = nullptr;
-        if (_annotation_result_queue &&
-            xQueueReceive(_annotation_result_queue, &result, 0) == pdTRUE) {
-            xSemaphoreTake(_annotation_done, portMAX_DELAY);
-            _annotation_task = nullptr;
-            _annotation_loading = false;
-            if (result) {
-                const bool current = _footnote_popup_visible &&
-                    annotation_range(_footnote_popup_target) == result->annotation.range;
-                if (result->ok) {
-                    _footnote_cache[_footnote_popup_target] = result->annotation.popup_text;
-                    if (current) {
-                        _footnote_popup_annotation_data = result->annotation;
-                        _footnote_popup_text = result->annotation.popup_text;
-                        _footnote_popup_page = std::min(
-                            _footnote_popup_page, footnote_popup_page_count() - 1);
-                        _annotation_redraw_pending = true;
-                    }
-                    ESP_LOGI(TAG,
-                             "annotation fetch ready range=%s loaded=%d total=%d more=%d",
-                             result->annotation.range.c_str(),
-                             result->annotation.comment_count,
-                             result->annotation.total_count,
-                             result->annotation.has_more ? 1 : 0);
-                } else if (current) {
-                    _footnote_popup_text = std::string(ui_locale::text(ui_locale::TextId::CommentsUnavailable)) + "\n\n" +
-                                           ui_locale::localize_message(result->error);
-                    _annotation_redraw_pending = true;
-                    ESP_LOGW(TAG, "annotation fetch failed range=%s error=%s",
-                             result->annotation.range.c_str(), result->error.c_str());
-                }
-                delete result;
-            }
-        }
-        if (_annotation_redraw_pending && !M5.Display.displayBusy()) {
-            _annotation_redraw_pending = false;
-            redraw(M5.Display.width(), M5.Display.height());
-        }
-    }
-
-    void finish_annotation_worker()
-    {
-        _pending_annotation_job.reset();
-        if (_annotation_task && _annotation_done) {
-            xSemaphoreTake(_annotation_done, portMAX_DELAY);
-            _annotation_task = nullptr;
-        }
-        AnnotationFetchResult *result = nullptr;
-        if (_annotation_result_queue) {
-            while (xQueueReceive(_annotation_result_queue, &result, 0) == pdTRUE) delete result;
-            vQueueDelete(_annotation_result_queue);
-            _annotation_result_queue = nullptr;
-        }
-        if (_annotation_done) {
-            vSemaphoreDelete(_annotation_done);
-            _annotation_done = nullptr;
-        }
     }
 
     static int text_axis_offset(TextRenderer &renderer, const PageItem &item)
@@ -3047,8 +2639,6 @@ private:
                     const int column_width = std::max(1, item.height);
                     const int top = content_y() + text_axis_offset(renderer, item);
                     for (const auto &ref : item.footnotes) {
-                        if (is_annotation_ref(ref) &&
-                            !weread::store::public_comments_enabled()) continue;
                         if (ref.byte_start >= ref.byte_end || ref.byte_end > item.text.size()) continue;
                         const int prefix = renderer.measureUtf8VerticalStyled(
                             item.text, item.styles, ref.byte_start);
@@ -3074,8 +2664,6 @@ private:
             if (item.type == PageItemType::Text && !item.footnotes.empty()) {
                 const int text_x = content_x() + text_axis_offset(renderer, item);
                 for (const auto &ref : item.footnotes) {
-                    if (is_annotation_ref(ref) &&
-                        !weread::store::public_comments_enabled()) continue;
                     if (ref.byte_start >= ref.byte_end || ref.byte_end > item.text.size()) continue;
                     const int ref_x = text_x + renderer.measureUtf8Styled(item.text, item.styles, 0, ref.byte_start);
                     const int ref_w = std::max(12, renderer.measureUtf8Styled(
@@ -3094,29 +2682,8 @@ private:
 
     void open_footnote(const document_layout::PageItem::FootnoteRef &ref)
     {
-        _footnote_popup_annotation = is_annotation_ref(ref);
-        _footnote_popup_target = ref.target;
-        if (_footnote_popup_annotation) {
-            const auto *chapter = g_epub.weread_chapter(_spine_index);
-            const std::string range = annotation_range(ref.target);
-            weread::ChapterAnnotation annotation;
-            const bool cached = chapter && !range.empty() &&
-                weread::store::load_annotation(g_epub.weread_book_id(), *chapter,
-                                               range, &annotation);
-            if (cached && annotation.comments_loaded && !annotation.popup_text.empty()) {
-                _footnote_popup_annotation_data = annotation;
-                _footnote_popup_text = annotation.popup_text;
-            } else {
-                annotation.range = range;
-                _footnote_popup_annotation_data = annotation;
-                _footnote_popup_text = ui_locale::text(weread::offline_mode()
-                    ? ui_locale::TextId::WeReadOfflineUnavailable : ui_locale::TextId::CommentsLoading);
-                queue_annotation_fetch(ref.target, annotation, false);
-            }
-        } else if (!resolve_footnote_content(ref, &_footnote_popup_text)) {
-            _footnote_popup_text = _footnote_popup_annotation
-                ? ui_locale::text(ui_locale::TextId::CommentsUnavailable)
-                : ui_locale::text(ui_locale::TextId::FootnoteUnavailable);
+        if (!resolve_footnote_content(ref, &_footnote_popup_text)) {
+            _footnote_popup_text = ui_locale::text(ui_locale::TextId::FootnoteUnavailable);
         }
         _footnote_popup_page = 0;
         _footnote_popup_visible = true;
@@ -3176,19 +2743,13 @@ private:
         gfx.fillRect(box_x, box_y, box_w, box_h, TFT_WHITE);
         gfx.drawRect(box_x, box_y, box_w, box_h, TFT_BLACK);
         gfx.drawFastHLine(box_x, box_y + 58, box_w, TFT_BLACK);
-        std::string title = ui_locale::text(_footnote_popup_annotation
-            ? ui_locale::TextId::UnderlineComments : ui_locale::TextId::Footnote);
-        if (_footnote_popup_annotation && _annotation_loading) {
-            title += " · ";
-            title += ui_locale::text(ui_locale::TextId::CommentsLoading);
-        }
+        std::string title = ui_locale::text(ui_locale::TextId::Footnote);
         if (page_count > 1) {
             title += " " + std::to_string(_footnote_popup_page + 1) + "/" + std::to_string(page_count);
         }
         system_font::draw_left(gfx, title.c_str(), text_x, box_y + 10, TFT_BLACK);
         std::string visible_text;
         for (size_t i = first_line; i < last_line; ++i) {
-            if (lines[i].separator) continue;
             visible_text += lines[i].text;
             visible_text.push_back('\n');
         }
@@ -3197,16 +2758,7 @@ private:
         for (size_t i = first_line; i < last_line; ++i) {
             const auto &line = lines[i];
             if (y + line_h > box_y + box_h) break;
-            if (line.separator) {
-                gfx.drawFastHLine(text_x, y + line_h / 2, text_w, TFT_DARKGRAY);
-            } else if (line.likes) {
-                const int icon_size = weread_icons::heart_size;
-                gfx.drawBitmap(text_x, y + (line_h - icon_size) / 2,
-                               weread_icons::heart, icon_size, icon_size, TFT_BLACK, TFT_WHITE);
-                renderer.drawUtf8Line(gfx, line.text, text_x + icon_size + 10, y, TFT_BLACK, 0);
-            } else {
-                renderer.drawUtf8Line(gfx, line.text, text_x, y, TFT_BLACK, 0);
-            }
+            renderer.drawUtf8Line(gfx, line.text, text_x, y, TFT_BLACK, 0);
             y += line_h;
         }
     }
@@ -3242,7 +2794,6 @@ private:
                 _page_turn_direction = 1;
                 return;
             }
-            if (g_epub.is_weread()) return;
             next_spine++;
         }
     }
@@ -3265,7 +2816,6 @@ private:
                 _page_turn_direction = -1;
                 return;
             }
-            if (g_epub.is_weread()) return;
             prev_spine--;
         }
     }
@@ -3338,8 +2888,6 @@ private:
                 renderer.drawStyledUtf8VerticalColumn(gfx, item.text, item.styles,
                                                       x, y, base_width, TFT_BLACK, justify_height);
                 for (const auto &ref : item.footnotes) {
-                    if (is_annotation_ref(ref) &&
-                        !weread::store::public_comments_enabled()) continue;
                     if (ref.byte_start >= ref.byte_end || ref.byte_end > item.text.size()) continue;
                     const int prefix = renderer.measureUtf8VerticalStyled(
                         item.text, item.styles, ref.byte_start);
@@ -3420,8 +2968,6 @@ private:
         int line_h = renderer.lineHeight();
         if (line_h <= 0) line_h = 48;
         const int underline_type = reader_style_get().underline_type;
-        const bool public_comments = !g_epub.is_weread() ||
-                                     weread::store::public_comments_enabled();
         auto draw_underline = [&](int ux, int uy, int uw) {
             if (underline_type <= 0 || uw <= 0) return;
             int underline_y = uy + std::max(1, line_h - 5);
@@ -3460,14 +3006,11 @@ private:
                     reader_text_renderer().drawStyledUtf8Line(
                         gfx, item.text, item.styles, text_x, y, TFT_BLACK,
                         item.justify ? item.width : 0);
-                    // Server annotations own their exact text range. The
-                    // optional Beauty underline is drawn only in the gaps, so
-                    // the two systems never stack on the same glyphs.
+                    // Keep the optional underline clear of footnote markers.
                     if (underline_type > 0) {
                         std::vector<std::pair<size_t, size_t>> excluded;
                         excluded.reserve(item.footnotes.size());
                         for (const auto &ref : item.footnotes) {
-                            if (is_annotation_ref(ref) && !public_comments) continue;
                             if (ref.byte_start < ref.byte_end && ref.byte_end <= item.text.size()) {
                                 excluded.emplace_back(ref.byte_start, ref.byte_end);
                             }
@@ -3489,22 +3032,12 @@ private:
                         }
                     }
                     for (const auto &ref : item.footnotes) {
-                        if (is_annotation_ref(ref) && !public_comments) continue;
                         if (ref.byte_start >= ref.byte_end || ref.byte_end > item.text.size()) continue;
                         const int ref_x = text_x + renderer.measureUtf8Styled(item.text, item.styles, 0, ref.byte_start);
                         const int ref_w = renderer.measureUtf8Styled(item.text, item.styles, ref.byte_start, ref.byte_end);
                         if (ref_w > 0) {
                             const int marker_y = y + std::max(1, item.height - 3);
-                            if (is_annotation_ref(ref)) {
-                                constexpr int dash = 7;
-                                constexpr int gap = 5;
-                                for (int dx = 0; dx < ref_w; dx += dash + gap) {
-                                    gfx.drawFastHLine(ref_x + dx, marker_y,
-                                                     std::min(dash, ref_w - dx), TFT_BLACK);
-                                }
-                            } else {
-                                gfx.drawFastHLine(ref_x, marker_y, ref_w, TFT_BLACK);
-                            }
+                            gfx.drawFastHLine(ref_x, marker_y, ref_w, TFT_BLACK);
                         }
                     }
                 }
@@ -3802,18 +3335,5 @@ void launch_markdown_reader(const char *path)
     ReaderOpeningWhite opening;
     auto *activity = new EpubReaderActivity(path);
     opening.finish();
-    ActivityManager::instance().push(activity);
-}
-
-void launch_weread_reader(const char *path, int initial_spine,
-                          ReaderOpeningWhite *existing_opening)
-{
-    // Cached WeRead opening may already have submitted white feedback while
-    // its catalog was being read. Do not submit a second white refresh.
-    std::unique_ptr<ReaderOpeningWhite> opening;
-    if (!existing_opening) opening = std::make_unique<ReaderOpeningWhite>();
-    auto *activity = new EpubReaderActivity(path, initial_spine);
-    if (existing_opening) existing_opening->finish();
-    else opening->finish();
     ActivityManager::instance().push(activity);
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "ui/AppStatusBarLayout.h"
+#include "ui/HeaderLayout.h"
 #include "ui/ShelfStatusBar.h"
 #include "input/touch_input.h"
 
@@ -24,10 +25,10 @@ class State {
     uint32_t _last_draw=0,_last_check=0;
     uint32_t _wifi=0;
     bool _charging=false;
-    bool _separator=false;
+    bool _with_separator=true;
 public:
-    explicit State(bool separator=false) : _separator(separator) {}
-    void draw(const std::string& title) {
+    void draw(const std::string& title, bool with_separator=true) {
+        _with_separator=with_separator;
         M5.Display.fillRect(0,0,M5.Display.width(),height,TFT_WHITE);
         _clock=shelf_status_bar::draw();
         const auto box=app_status_bar_layout::title(M5.Display.width(),
@@ -37,7 +38,7 @@ public:
             M5.Display.width()/2-system_font::measure(label,app_status_bar_layout::pixels)/2,
             system_font::centered_y(label,app_status_bar_layout::center_y,app_status_bar_layout::pixels),
             app_status_bar_layout::pixels,TFT_BLACK,TFT_WHITE);
-        if (_separator) M5.Display.drawFastHLine(0,height-1,M5.Display.width(),TFT_BLACK);
+        if (_with_separator) header_layout::draw_separator(M5.Display, height);
         _wifi=shelf_status_bar::network_state();
         _charging=battery_status::charging();
         _last_draw=_last_check=lgfx::millis();
@@ -51,7 +52,7 @@ public:
         const auto previous=M5.Display.getEpdMode();
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
-        draw(title);
+        draw(title, _with_separator);
         M5.Display.display(0,0,M5.Display.width(),height);
         M5.Display.endWrite();
         M5.Display.setEpdMode(previous);

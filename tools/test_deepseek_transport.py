@@ -569,8 +569,8 @@ int main(){
     assert(first_image < image_body.find("the prior reply") && second_image != std::string::npos);
     assert(image_body.find("inspect \\\"this\\\"\\nline\\t") != std::string::npos);
     std::string_view message_array;
-    assert(weread::json::member(image_body, "messages", &message_array));
-    weread::json::ObjectIterator image_messages(message_array);
+    assert(app_json::member(image_body, "messages", &message_array));
+    app_json::ObjectIterator image_messages(message_array);
     std::string_view message;
     assert(image_messages.next(&message) && image_messages.next(&message) && image_messages.next(&message));
     assert(!image_messages.next(&message));

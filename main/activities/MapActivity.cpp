@@ -1,6 +1,6 @@
 #include "activities/MapActivity.h"
 
-#include "activities/Activity.h"
+#include "activities/StatusBarActivity.h"
 #include "activities/HomeActivity.h"
 #include "activities/ActivityManager.h"
 #include "activities/SettingActivity.h"
@@ -19,7 +19,6 @@
 #include "renderer/TurboJpegDecoder.h"
 #include "storage/app_paths.h"
 #include "ui/SystemFont.h"
-#include "ui/HeaderLayout.h"
 #include "ui/UiLocale.h"
 #include "wifi/wifi_setting.h"
 
@@ -40,13 +39,14 @@
 namespace {
 
 constexpr const char *TAG = "MAP";
-constexpr int HEADER_H = header_layout::height;
+constexpr int HEADER_H = app_status_bar::height;
 constexpr int CONTROL_X_PAD = 18;
 constexpr int CONTROL_W = 88;
 constexpr int CONTROL_H = 82;
 constexpr int CONTROL_GAP = 12;
 constexpr int CONTROL_TOP = 110;
-constexpr int STATUS_H = 0; // No bottom status strip; the map uses the full height.
+constexpr int BOTTOM_BUTTON_W = 180;
+constexpr int BOTTOM_BUTTON_MIN_H = 64;
 constexpr double MERCATOR_MAX_LATITUDE = 85.051129;
 constexpr double PI = 3.14159265358979323846;
 
@@ -128,7 +128,7 @@ std::string localized_map_error(const std::string &error)
     return ui_locale::localize_message(error);
 }
 
-class MapActivity final : public Activity {
+class MapActivity final : public StatusBarActivity {
 public:
     ~MapActivity() override
     {
@@ -256,25 +256,32 @@ public:
         if (_pending) {
             if (_config.offline) render_offline();
             else start_request();
+            return;
         }
+        StatusBarActivity::loop();
     }
 
     bool on_touch(const TouchEvent &event) override
     {
-        if (event.type == TouchEventType::Back ||
-            (event.type == TouchEventType::Tap && header_layout::left_hit(event.x, event.y, 120))) {
+        if (event.type == TouchEventType::Back) {
             back();
             return true;
         }
         if (_exit) return true;
         if (event.type == TouchEventType::Tap) {
-            if (event.y < HEADER_H && event.x >= 120 && event.x < 260) {
+            if (status_bar_touch(event)) {
+                const int width = M5.Display.width();
+                if (event.x >= width * 3 / 8 && event.x < width * 5 / 8 &&
+                    !_request && !_pending && !M5.Display.displayBusy()) reload_map(true);
+                return true;
+            }
+            if (bottom_button(false).contains(event.x, event.y)) {
                 if (!_request && !_pending && !M5.Display.displayBusy()) {
                     launch_map_route(_config,[this](AmapRoute route) { accept_route(std::move(route)); },_route_cache);
                 }
                 return true;
             }
-            if (header_layout::right_hit(event.x, event.y, M5.Display.width(), 160)) {
+            if (bottom_button(true).contains(event.x, event.y)) {
                 if (!_request && !_pending && !M5.Display.displayBusy()) {
                     launch_map_search(_config, [this](const AmapPlace &place) {
                         _route=AmapRoute{};
@@ -287,10 +294,6 @@ public:
                         _selected_place = place.name; _search_selected = true;
                     });
                 }
-                return true;
-            }
-            if (event.y<HEADER_H && event.x>=260 && event.x<M5.Display.width()-160) {
-                if (!_request && !_pending && !M5.Display.displayBusy()) reload_map(true);
                 return true;
             }
             const int x = M5.Display.width() - CONTROL_X_PAD - CONTROL_W;
@@ -414,7 +417,7 @@ private:
         for (;zoom>1;--zoom) {
             const double world=map_scale::world_pixels(uint8_t(zoom));
             if ((east-west)/360*world<M5.Display.width()-100 &&
-                (y1-y0)*world<M5.Display.height()-HEADER_H-STATUS_H-100) break;
+                (y1-y0)*world<M5.Display.height()-HEADER_H-100) break;
         }
         if (_config.offline) {
             zoom=std::max(int(_offline.min_zoom()),std::min(int(_offline.max_zoom()),zoom));
@@ -435,7 +438,7 @@ private:
             return std::make_pair(int(std::lround((lon-_display_config.longitude)/360*world+M5.Display.width()/2)),
                 int(std::lround((mercator_y(lat)-mercator_y(_display_config.latitude))*world+M5.Display.height()/2)));
         };
-        M5.Display.setClipRect(0,HEADER_H,M5.Display.width(),M5.Display.height()-HEADER_H-STATUS_H);
+        M5.Display.setClipRect(0,HEADER_H,M5.Display.width(),M5.Display.height()-HEADER_H);
         // Solid ~5 px route, without halo or per-pixel antialiasing. Clip
         // before triangle filling to bound work even at high zoom levels.
         auto stroke=[&](double x0,double y0,double x1,double y1) {
@@ -451,7 +454,7 @@ private:
             if (!edge(-dx,x0+radius+1) ||
                 !edge(dx,M5.Display.width()+radius-x0) ||
                 !edge(-dy,y0-HEADER_H+radius+1) ||
-                !edge(dy,M5.Display.height()-STATUS_H+radius-y0)) return false;
+                !edge(dy,M5.Display.height()+radius-y0)) return false;
             x1=x0+hi*dx; y1=y0+hi*dy;
             x0+=lo*dx; y0+=lo*dy;
             const double length=std::hypot(x1-x0,y1-y0);
@@ -717,15 +720,13 @@ private:
         return false;
     }
 
-    void draw_header()
+    static app_status_bar_layout::Rect bottom_button(bool search)
     {
         const int width = M5.Display.width();
-        M5.Display.fillRect(0, 0, width, HEADER_H, TFT_WHITE);
-        system_font::draw_left(M5.Display, "<", 18, header_layout::text_y(), TFT_BLACK);
-        system_font::draw_left(M5.Display,ui_locale::text(ui_locale::TextId::MapRoute),125,header_layout::text_y(),TFT_BLACK);
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::Map), width / 2, header_layout::text_y(), TFT_BLACK);
-        system_font::draw_right(M5.Display, ui_locale::text(ui_locale::TextId::MapSearchAction), width-18, header_layout::text_y(), TFT_BLACK);
-        header_layout::draw_separator(M5.Display);
+        const int w = std::min(BOTTOM_BUTTON_W, width / 2 - 2 * CONTROL_X_PAD);
+        const int h = std::max(BOTTOM_BUTTON_MIN_H, system_font::line_height() + 14);
+        return {search ? width - CONTROL_X_PAD - w : CONTROL_X_PAD,
+                M5.Display.height() - CONTROL_X_PAD - h, w, h};
     }
 
     void draw_controls()
@@ -748,9 +749,18 @@ private:
             system_font::draw_center(M5.Display,system_font::ellipsize(ui_locale::text(i == 0 ?
                 ui_locale::TextId::MapIpLocation : ui_locale::TextId::MapAddress),140),lookup_x+78,y+13,TFT_BLACK);
         }
+        for (const bool search : {false, true}) {
+            const auto box = bottom_button(search);
+            const auto id = search ? ui_locale::TextId::MapSearchAction : ui_locale::TextId::MapRoute;
+            const auto label = system_font::ellipsize(ui_locale::text(id), box.w - 16);
+            M5.Display.fillRoundRect(box.x, box.y, box.w, box.h, 8, TFT_WHITE);
+            M5.Display.drawRoundRect(box.x, box.y, box.w, box.h, 8, TFT_BLACK);
+            system_font::draw_center(M5.Display, label, box.x + box.w / 2,
+                system_font::centered_y(label, box.y + box.h / 2, system_font::pixel_size()), TFT_BLACK);
+        }
     }
 
-    bool draw_status_bar(const std::string &message)
+    bool draw_message_banner(const std::string &message)
     {
         // Hide routine prompts and coordinates. Only errors overlay the map.
         if (message.empty() || message==ui_locale::text(ui_locale::TextId::LoadingMap) ||
@@ -772,7 +782,7 @@ private:
         // Importing the whole map for a Text status update would quantize it again.
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
-        draw_status_bar(_message);
+        draw_message_banner(_message);
         M5.Display.display(0, HEADER_H, M5.Display.width(), 70);
         M5.Display.endWrite();
     }
@@ -815,7 +825,7 @@ private:
         }
         const int64_t image_end = esp_timer_get_time();
         draw_route();
-        draw_header();
+        draw_header(ui_locale::text(ui_locale::TextId::Map));
         draw_controls();
         if (!_selected_place.empty() && _config.longitude == _display_config.longitude &&
             _config.latitude == _display_config.latitude) {
@@ -834,14 +844,15 @@ private:
             M5.Display.setTextSize(1);
             const int w = M5.Display.textWidth(credit, &fonts::Font2);
             const int h = M5.Display.fontHeight(&fonts::Font2);
-            const int x = 6;
-            const int y = M5.Display.height()-h-4;
+            const auto route_button = bottom_button(false);
+            const int x = route_button.x;
+            const int y = route_button.y - h - 10;
             M5.Display.fillRect(x-2, y-2, w+4, h+4, TFT_WHITE);
             M5.Display.setTextDatum(textdatum_t::top_left);
             M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
             M5.Display.drawString(credit, x, y, &fonts::Font2);
         }
-        draw_status_bar(message);
+        draw_message_banner(message);
         const int64_t overlay_end = esp_timer_get_time();
         M5.Display.display();
         const int64_t submit_end = esp_timer_get_time();
@@ -858,7 +869,7 @@ private:
         M5.Display.startWrite();
         M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
-        draw_header();
+        draw_header(ui_locale::text(ui_locale::TextId::Map));
         draw_controls();
         system_font::draw_center(M5.Display, system_font::ellipsize(message,
                                  M5.Display.width() - 40), M5.Display.width() / 2,

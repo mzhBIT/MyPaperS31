@@ -1,0 +1,237 @@
+#include "weather/Weather.h"
+
+#include "ui/Utf8Text.h"
+#include "utils/Json.h"
+#include <algorithm>
+#include <cstdlib>
+
+namespace weather {
+namespace {
+namespace json = app_json;
+
+bool digit(char c) { return c >= '0' && c <= '9'; }
+bool alnum(char c)
+{
+    return digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool coordinate(const std::string &s, double limit)
+{
+    if (s.empty() || s.size() > 16) return false;
+    size_t i = s[0] == '-' ? 1 : 0;
+    const size_t first = i;
+    while (i < s.size() && digit(s[i])) ++i;
+    if (i == first) return false;
+    if (i < s.size() && s[i] == '.') {
+        const size_t point = i++;
+        while (i < s.size() && digit(s[i])) ++i;
+        if (i == point + 1) return false;
+    }
+    return i == s.size() && std::abs(std::strtod(s.c_str(), nullptr)) <= limit;
+}
+
+std::string_view member(std::string_view object, const char *key)
+{
+    std::string_view result;
+    json::member(object, key, &result);
+    return result;
+}
+
+std::string field(std::string_view object, const char *key, size_t limit = 80)
+{
+    const auto encoded = member(object, key);
+    std::string value;
+    if (encoded.size() > limit * 6 + 2 || !json::string(encoded, &value) ||
+        !ui::utf8::valid(value) ||
+        std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 0x20; })) return {};
+    return ui::utf8::truncate_bytes(value, limit);
+}
+
+float number(std::string_view s, float low, float high)
+{
+    if (s.empty() || s.size() > 24) return missing;
+    const std::string part(s);
+    char *end = nullptr;
+    const float value = std::strtof(part.c_str(), &end);
+    return end == part.c_str() + part.size() && std::isfinite(value) &&
+        value >= low && value <= high ? value : missing;
+}
+
+float measure(std::string_view object, const char *key, float low, float high)
+{
+    return number(member(member(object, key), "value"), low, high);
+}
+
+int icon(std::string_view condition)
+{
+    const auto code = field(condition, "code", 5);
+    if (code.empty() || !std::all_of(code.begin(), code.end(), digit)) return 999;
+    return std::atoi(code.c_str());
+}
+
+std::string date(std::string_view object, const char *key)
+{
+    auto s = field(object, key, 35);
+    if (s.size() < 10 || s[4] != '-' || s[7] != '-' ||
+        !std::all_of(s.begin(), s.begin() + 4, digit) ||
+        !digit(s[5]) || !digit(s[6]) || !digit(s[8]) || !digit(s[9])) return {};
+    return s.substr(0, 10);
+}
+
+std::string clock(std::string_view object, const char *key)
+{
+    auto s = field(object, key, 35);
+    if (s.size() < 16 || s[10] != 'T' || s[13] != ':' ||
+        !digit(s[11]) || !digit(s[12]) || !digit(s[14]) || !digit(s[15])) return {};
+    return s.substr(11, 5);
+}
+
+Conditions conditions(std::string_view object, const char *time_key)
+{
+    const auto cond = member(object, "condition");
+    Conditions result;
+    result.time = clock(object, time_key);
+    result.text = field(cond, "text");
+    result.icon = icon(cond);
+    result.temperature = measure(object, "temperature", -110, 70);
+    result.feels_like = measure(object, "feelsLike", -150, 100);
+    result.humidity = number(member(object, "humidity"), 0, 1);
+    result.wind = measure(member(object, "wind"), "speed", 0, 200);
+    result.rain = number(member(member(object, "precipitation"), "probability"), 0, 1);
+    result.visibility = measure(object, "visibility", 0, 1000000);
+    result.pressure = measure(object, "pressure", 0, 2000);
+    result.uv = number(member(object, "uvIndex"), 0, 50);
+    return result;
+}
+} // namespace
+
+std::string normalize_host(std::string_view value)
+{
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+    if (value.substr(0, 8) == "https://") value.remove_prefix(8);
+    if (!value.empty() && value.back() == '/') value.remove_suffix(1);
+    return std::string(value);
+}
+
+bool valid_host(std::string_view host)
+{
+    constexpr std::string_view suffix = ".qweatherapi.com";
+    if (host.size() <= suffix.size() || host.size() > host_limit ||
+        host.substr(host.size() - suffix.size()) != suffix) return false;
+    while (!host.empty()) {
+        const auto dot = host.find('.');
+        const auto label = host.substr(0, dot);
+        if (label.empty() || label.size() > 63 || !alnum(label.front()) || !alnum(label.back()) ||
+            !std::all_of(label.begin(), label.end(), [](char c) { return alnum(c) || c == '-'; })) return false;
+        if (dot == std::string_view::npos) break;
+        host.remove_prefix(dot + 1);
+    }
+    return true;
+}
+
+bool valid_id(std::string_view key)
+{
+    return !key.empty() && key.size() <= id_limit &&
+        std::all_of(key.begin(), key.end(), [](char c) { return alnum(c) || c == '-' || c == '_'; });
+}
+
+bool Config::ready() const
+{
+    return valid_host(host) && valid_id(key_id) && valid_id(developer_id) &&
+        valid_id(project_id) && valid_private_key(private_key);
+}
+
+bool Config::operator==(const Config &other) const
+{
+    return host == other.host && key_id == other.key_id && developer_id == other.developer_id &&
+        project_id == other.project_id && private_key == other.private_key;
+}
+bool Place::valid() const
+{
+    return !name.empty() && name.size() <= 80 && ui::utf8::valid(name) &&
+        std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 0x20; }) &&
+        coordinate(latitude, 90) && coordinate(longitude, 180);
+}
+
+std::string encode_query(std::string_view input)
+{
+    std::string encoded;
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : input) {
+        if (alnum(c) || c == '-' || c == '_' || c == '.' || c == '~') encoded.push_back(c);
+        else {
+            encoded.push_back('%');
+            encoded.push_back(hex[c >> 4]);
+            encoded.push_back(hex[c & 15]);
+        }
+    }
+    return encoded;
+}
+
+bool parse_now(std::string_view body, Forecast &result)
+{
+    auto now = conditions(body, "validTime");
+    if (!std::isfinite(now.temperature)) return false;
+    result.now = std::move(now);
+    return true;
+}
+
+bool parse_hours(std::string_view body, Forecast &result)
+{
+    json::ObjectIterator list(member(body, "hours"));
+    std::string_view item;
+    while (result.hours_used < result.hours.size() && list.next(&item)) {
+        auto hour = conditions(item, "forecastTime");
+        if (!hour.time.empty() && std::isfinite(hour.temperature))
+            result.hours[result.hours_used++] = std::move(hour);
+    }
+    return result.hours_used != 0;
+}
+
+bool parse_days(std::string_view body, Forecast &result)
+{
+    json::ObjectIterator list(member(body, "days"));
+    std::string_view item;
+    while (result.days_used < result.days.size() && list.next(&item)) {
+        const auto daytime = member(item, "daytime");
+        const auto night = member(item, "nighttime");
+        const auto astro = member(item, "astro");
+        Day day;
+        day.date = date(daytime, "forecastStartTime");
+        if (day.date.empty()) day.date = date(item, "forecastStartTime");
+        day.high = measure(item, "temperatureMax", -110, 70);
+        day.low = measure(item, "temperatureMin", -110, 70);
+        if (day.date.empty() || !(day.high >= day.low)) continue;
+        day.icon = icon(member(daytime, "condition"));
+        day.sunrise = clock(astro, "sunrise");
+        day.sunset = clock(astro, "sunset");
+        const float rain_day = number(member(member(daytime, "precipitation"), "probability"), 0, 1);
+        const float rain_night = number(member(member(night, "precipitation"), "probability"), 0, 1);
+        day.rain = std::fmax(rain_day, rain_night);
+        result.days[result.days_used++] = std::move(day);
+    }
+    return result.days_used != 0;
+}
+
+bool parse_cities(std::string_view body, std::vector<City> &result)
+{
+    if (field(body, "code", 3) == "404") return true;
+    if (field(body, "code", 3) != "200") return false;
+    json::ObjectIterator list(member(body, "location"));
+    std::string_view item;
+    while (result.size() < city_limit && list.next(&item)) {
+        City city{{field(item, "name"), field(item, "lat", 16), field(item, "lon", 16)}, {}};
+        if (!city.place.valid()) continue;
+        for (const char *key : {"adm2", "adm1", "country"}) {
+            const auto part = field(item, key, 48);
+            if (part.empty() || part == city.place.name || city.area.find(part) != std::string::npos) continue;
+            if (!city.area.empty()) city.area += " / ";
+            city.area += part;
+        }
+        result.push_back(std::move(city));
+    }
+    return true;
+}
+} // namespace weather

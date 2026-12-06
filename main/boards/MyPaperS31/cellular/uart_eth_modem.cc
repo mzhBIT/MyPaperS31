@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "uart_eth_modem.h"
+#include "TcpHandshakeTrace.h"
 
 #include <cstdio>
 #include <cstring>
@@ -797,6 +798,17 @@ void UartEthModem::TxTaskRun() {
             }
 
             esp_err_t ret = ESP_OK;
+            bool sent = false, acked = false;
+            uint32_t tcp_ticket = 0;
+            if (frame.length >= sizeof(FrameHeader)) {
+                const auto *header = reinterpret_cast<const FrameHeader *>(frame.data);
+                if (header->GetType() == FrameType::kEthernet) {
+                    const size_t size = header->GetPayloadLength();
+                    if (size <= frame.length - sizeof(FrameHeader)) {
+                        tcp_ticket = nt26::TcpHandshakeTrace::tx_begin(frame.data + sizeof(FrameHeader), size);
+                    }
+                }
+            }
 
             // Enter active state if needed (via MainTask)
             if (working_state_.load() != WorkingState::Active) {
@@ -834,7 +846,8 @@ void UartEthModem::TxTaskRun() {
 
             // Transmit via UHCI (Synchronous FIFO mode)
             ret = uart_uhci_.Transmit(frame.data, frame.length);
-            if (ret != ESP_OK) {
+            sent = ret == ESP_OK;
+            if (!sent) {
                 ESP_LOGE(kTag, "TX task: UHCI transmit failed: %s", esp_err_to_name(ret));
                 goto done;
             }
@@ -854,13 +867,15 @@ void UartEthModem::TxTaskRun() {
                     goto done;
                 }
 
-                if (!(bits & kEventSrdyHigh)) {
+                acked = (bits & kEventSrdyHigh) != 0;
+                if (!acked) {
                     // ACK timeout - assume data was received
                     ESP_LOGW(kTag, "TX task: ACK timeout in %ld us", (long)(esp_timer_get_time() - last_activity_time_us_));
                 }
             }
 
 done:
+            nt26::TcpHandshakeTrace::tx_done(tcp_ticket, sent, acked);
             ConfigureSrdyInterrupt(kSrdyInterruptForAck);
             // Cleanup and notify
             free(frame.data);
@@ -1427,6 +1442,7 @@ void UartEthModem::ProcessReceivedFrame(uint8_t* data, size_t size) {
 
     // Handle frame based on type
     if (header->GetType() == FrameType::kEthernet) {
+        nt26::TcpHandshakeTrace::rx(payload, payload_len);
         // For Ethernet frames, we need to copy data since HandleEthFrame takes ownership
         uint8_t* payload_copy = static_cast<uint8_t*>(malloc(payload_len));
         if (payload_copy) {

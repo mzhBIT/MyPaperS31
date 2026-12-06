@@ -1,15 +1,26 @@
 #include "deepseek/DeepSeekClient.h"
 
-#include "weread/WereadJson.h"
+#include "modem/cellular_network.h"
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/TcpHandshakeTrace.h"
+#endif
+
+#include "utils/Json.h"
 #include "wifi/wifi_setting.h"
 #include "wifi/WifiRequestPowerGuard.h"
+#include "wifi/PublicIpv4Dns.h"
 
 #include <esp_crt_bundle.h>
 #include <esp_err.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
+#include <esp_netif.h>
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+#include <lwip/inet.h>
 #include <esp_timer.h>
+#include <esp_tls_errors.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -26,6 +37,10 @@ namespace {
 
 constexpr const char *TAG = "DEEPSEEK_API";
 constexpr int HTTP_TIMEOUT_MS = 30000;
+#if CONFIG_IDF_TARGET_ESP32S31
+constexpr int CELLULAR_CONNECT_TIMEOUT_MS = 10000;
+constexpr int CELLULAR_ALTERNATE_TIMEOUT_MS = 6000;
+#endif
 // A 4 MiB source image expands to about 5.34 MiB in Base64, so request
 // budgeting includes the expansion even though encoding is streamed.
 constexpr size_t MAX_REQUEST_BYTES = 6 * 1024 * 1024;
@@ -42,6 +57,7 @@ struct ConnectionTrace {
     unsigned attempt = 0;
     int64_t begin_us = 0;
     bool connected = false;
+    std::string tls_host; // ESP-TLS keeps this pointer until client cleanup.
 };
 
 esp_err_t connection_event(esp_http_client_event_t *event)
@@ -49,6 +65,7 @@ esp_err_t connection_event(esp_http_client_event_t *event)
     auto *trace = static_cast<ConnectionTrace *>(event->user_data);
     if (trace && event->event_id == HTTP_EVENT_ON_CONNECTED) {
         trace->connected = true;
+        esp_http_client_set_timeout_ms(event->client, HTTP_TIMEOUT_MS);
         ESP_LOGI(TAG, "%s connected: attempt=%u DNS/TCP/TLS=%lld ms", trace->operation,
                  trace->attempt, static_cast<long long>((esp_timer_get_time()-trace->begin_us)/1000));
     }
@@ -56,6 +73,7 @@ esp_err_t connection_event(esp_http_client_event_t *event)
 }
 
 struct TransportFailure {
+    esp_err_t tls_error = ESP_OK;
     int tls = 0, flags = 0, socket_error = 0;
 };
 
@@ -66,6 +84,12 @@ TransportFailure log_transport_failure(esp_http_client_handle_t client, esp_err_
     failure.socket_error = esp_http_client_get_errno(client);
     const auto tls_error = esp_http_client_get_and_clear_last_tls_error(client, &failure.tls,
                                                                        &failure.flags);
+    failure.tls_error = tls_error;
+    if (!trace.connected) {
+        if (tls_error == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) stage = "dns";
+        else if (tls_error == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST) stage = "tcp-connect";
+        else if (tls_error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT) stage = "connect-timeout";
+    }
     ESP_LOGW(TAG, "%s failed: stage=%s attempt=%u time=%lld ms connected=%d error=%s tls_error=0x%x tls=%d flags=0x%x errno=%d",
              trace.operation, stage, trace.attempt,
              static_cast<long long>((esp_timer_get_time()-trace.begin_us)/1000), trace.connected,
@@ -83,31 +107,158 @@ bool retryable_connect(esp_err_t error, const TransportFailure &failure)
                               error == ESP_ERR_HTTP_WRITE_DATA)));
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+std::string_view ipv4_https_host(std::string_view url)
+{
+    constexpr std::string_view scheme = "https://";
+    if (!url.starts_with(scheme)) return {};
+    url.remove_prefix(scheme.size());
+    const auto slash = url.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash > 253) return {};
+    const auto host = url.substr(0, slash);
+    if (host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
+        std::string_view::npos) return {};
+    return host;
+}
+
+bool use_public_dns_for(std::string_view host)
+{
+    // Keep customer-defined service domains on the configured DNS resolver.
+    return host == "api.deepseek.com" || host == "tokenhub.tencentmaas.com" ||
+           host == "dashscope.aliyuncs.com";
+}
+
+std::string system_ipv4(const char *host, const char *operation)
+{
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *result = nullptr;
+    const auto began = esp_timer_get_time();
+    const int err = getaddrinfo(host, nullptr, &hints, &result);
+    char ip[INET_ADDRSTRLEN] = {};
+    if (err == 0 && result && result->ai_addrlen >= sizeof(sockaddr_in)) {
+        const auto *addr = reinterpret_cast<const sockaddr_in *>(result->ai_addr);
+        inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+    }
+    if (result) freeaddrinfo(result);
+    ESP_LOGI(TAG, "%s system DNS: host=%s IPv4=%s result=%d time=%lld ms",
+             operation, host, *ip ? ip : "none", err,
+             static_cast<long long>((esp_timer_get_time() - began) / 1000));
+    return ip;
+}
+#endif
+
 esp_http_client_handle_t open_connection(const std::string &api_key, AiProtocol protocol, bool streaming,
                                          const char *url,
                                          esp_http_client_method_t method, size_t body_bytes,
                                          const std::atomic_bool *cancel, ConnectionTrace *trace,
                                          DeepSeekClientResult *result)
 {
-    constexpr unsigned attempts = 2;
+    const bool cellular = wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR;
+    unsigned attempts = 2;
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (cellular) trace->tls_host = ipv4_https_host(url);
+    const bool public_dns_allowed = cellular && use_public_dns_for(trace->tls_host);
+    std::string primary_ip;
+    std::vector<std::string> alternatives;
+    bool try_public_dns = false;
+    if (public_dns_allowed) attempts = 3;
+#endif
     for (unsigned attempt = 1; attempt <= attempts; ++attempt) {
         if (cancel && *cancel) { result->canceled = true; result->error = "Canceled"; return nullptr; }
         trace->attempt = attempt;
         trace->begin_us = esp_timer_get_time();
         trace->connected = false;
-        wifi_ap_record_t ap{};
-        wifi_ps_type_t ps = WIFI_PS_NONE;
-        const auto sta = esp_wifi_sta_get_ap_info(&ap);
-        const auto ps_error = esp_wifi_get_ps(&ps);
-        ESP_LOGI(TAG, "%s connect: attempt=%u/%u timeout=%d ms IPv4 TLS1.2 HTTP/1.1 STA=%s rssi=%d ps=%d/%s internal=%u largest=%u PSRAM=%u",
-                 trace->operation, attempt, attempts, HTTP_TIMEOUT_MS, esp_err_to_name(sta), int(ap.rssi), int(ps),
-                 esp_err_to_name(ps_error), unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                 unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
-                 unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         esp_http_client_config_t http_config = {};
         http_config.url = url;
         http_config.method = method;
         http_config.timeout_ms = HTTP_TIMEOUT_MS;
+        auto *route = esp_netif_get_default_netif();
+        const char *route_key = route ? esp_netif_get_ifkey(route) : "none";
+#if CONFIG_IDF_TARGET_ESP32S31
+        struct ifreq interface_name{};
+        std::string numeric_url;
+#endif
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+        uint32_t handshake_peer = 0;
+#endif
+        if (cellular) {
+            const bool online = cellular_network_is_online();
+            auto *netif = route;
+#if CONFIG_IDF_TARGET_ESP32S31
+            netif = esp_netif_get_handle_from_ifkey("S31_NT26");
+#endif
+            esp_netif_ip_info_t ip{};
+            const bool ready = netif && esp_netif_is_netif_up(netif) &&
+                esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0;
+            ESP_LOGI(TAG, "%s 4G link: online=%d ready=%d route=%s interface=%s ip=" IPSTR " gateway=" IPSTR,
+                     trace->operation, online, ready, route_key, netif ? esp_netif_get_ifkey(netif) : "none",
+                     IP2STR(&ip.ip), IP2STR(&ip.gw));
+#if CONFIG_IDF_TARGET_ESP32S31
+            if (!online || !ready ||
+                esp_netif_get_netif_impl_name(netif, interface_name.ifr_name) != ESP_OK) {
+                result->error = "4G connection failed";
+                return nullptr;
+            }
+            http_config.if_name = &interface_name;
+            http_config.timeout_ms = CELLULAR_CONNECT_TIMEOUT_MS;
+            if (!trace->tls_host.empty()) {
+                if (attempt == 1) primary_ip = system_ipv4(trace->tls_host.c_str(), trace->operation);
+                std::string ip = primary_ip;
+                if (try_public_dns && attempt == 2) {
+                    const auto dns = [&] {
+#if CONFIG_MYPAPER_S31_CELLULAR
+                        const nt26::TcpHandshakeTrace trace_dns(inet_addr("223.5.5.5"));
+#endif
+                        return wifi::resolve_public_ipv4(trace->tls_host, primary_ip, cancel, &interface_name);
+                    }();
+                    ESP_LOGI(TAG, "%s public DNS: host=%s alternate=%s candidates=%u status=%d err=%s",
+                             trace->operation, trace->tls_host.c_str(),
+                             dns.addresses.empty() ? "none" : dns.addresses.front().c_str(),
+                             unsigned(dns.addresses.size()), dns.http_status, esp_err_to_name(dns.error));
+                    alternatives = dns.addresses;
+                }
+                if (attempt >= 2 && attempt - 2 < alternatives.size()) {
+                    ip = alternatives[attempt - 2];
+                    http_config.timeout_ms = CELLULAR_ALTERNATE_TIMEOUT_MS;
+                }
+                if (cancel && *cancel) {
+                    result->canceled = true; result->error = "Canceled"; return nullptr;
+                }
+                if (ip.empty()) {
+                    if (attempt == 1 && public_dns_allowed) {
+                        try_public_dns = true;
+                        continue;
+                    }
+                    result->error = "HTTPS request failed: DNS";
+                    return nullptr;
+                }
+                const auto path = std::string_view(url).substr(sizeof("https://") - 1 + trace->tls_host.size());
+                numeric_url = "https://" + ip + std::string(path);
+                http_config.url = numeric_url.c_str();
+                http_config.common_name = trace->tls_host.c_str();
+#if CONFIG_MYPAPER_S31_CELLULAR
+                handshake_peer = inet_addr(ip.c_str());
+#endif
+                ESP_LOGI(TAG, "%s 4G target: host=%s IPv4=%s port=443",
+                         trace->operation, trace->tls_host.c_str(), ip.c_str());
+            }
+#endif
+        } else {
+            wifi_ap_record_t ap{};
+            wifi_ps_type_t ps = WIFI_PS_NONE;
+            const auto sta = esp_wifi_sta_get_ap_info(&ap);
+            const auto ps_error = esp_wifi_get_ps(&ps);
+            ESP_LOGI(TAG, "%s Wi-Fi link: route=%s STA=%s rssi=%d ps=%d/%s",
+                     trace->operation, route_key, esp_err_to_name(sta), int(ap.rssi), int(ps),
+                     esp_err_to_name(ps_error));
+        }
+        ESP_LOGI(TAG, "%s connect: transport=%s attempt=%u/%u timeout=%d ms IPv4 TLS1.2 HTTP/1.1 internal=%u largest=%u PSRAM=%u",
+                 trace->operation, cellular ? "4G" : "Wi-Fi", attempt, attempts, http_config.timeout_ms,
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         http_config.crt_bundle_attach = esp_crt_bundle_attach;
         http_config.user_agent = "MyPaper AI";
         http_config.disable_auto_redirect = true;
@@ -123,13 +274,14 @@ esp_http_client_handle_t open_connection(const std::string &api_key, AiProtocol 
         http_config.user_data = trace;
         auto client = esp_http_client_init(&http_config);
         if (!client) { result->error = "Failed to create HTTPS client"; return nullptr; }
-        esp_err_t auth_result;
-        if (protocol == AiProtocol::Messages) {
+        esp_err_t auth_result = http_config.common_name
+            ? esp_http_client_set_header(client, "Host", http_config.common_name) : ESP_OK;
+        if (auth_result == ESP_OK && protocol == AiProtocol::Messages) {
             auth_result = esp_http_client_set_header(client, "x-api-key", api_key.c_str());
             if (auth_result == ESP_OK) {
                 auth_result = esp_http_client_set_header(client, "anthropic-version", "2023-06-01");
             }
-        } else {
+        } else if (auth_result == ESP_OK) {
             const std::string authorization = "Bearer " + api_key;
             auth_result = esp_http_client_set_header(client, "Authorization", authorization.c_str());
         }
@@ -148,16 +300,28 @@ esp_http_client_handle_t open_connection(const std::string &api_key, AiProtocol 
             esp_http_client_set_header(client, "Content-Type", "application/json");
             esp_http_client_set_header(client, "Accept", streaming ? "text/event-stream" : "application/json");
         }
-        const auto err = esp_http_client_open(client, static_cast<int>(body_bytes));
+        const auto err = [&] {
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            const nt26::TcpHandshakeTrace trace_tcp(handshake_peer);
+#endif
+            return esp_http_client_open(client, static_cast<int>(body_bytes));
+        }();
         if (err == ESP_OK) { result->error.clear(); return client; }
         const auto failure = log_transport_failure(client, err, *trace,
                                                    trace->connected ? "request-headers" : "connect/TLS");
         result->error = std::string("HTTPS request failed: ") + esp_err_to_name(err);
         esp_http_client_cleanup(client);
         if (attempt == attempts || !retryable_connect(err, failure)) return nullptr;
+#if CONFIG_IDF_TARGET_ESP32S31
+        const bool tcp_failure = !trace->connected &&
+            (failure.tls_error == ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST ||
+             failure.tls_error == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT);
+        if (attempt == 1) try_public_dns = public_dns_allowed && tcp_failure;
+        if (attempt == 2 && (!tcp_failure || alternatives.size() < 2)) return nullptr;
+#endif
         // open() only connects and sends headers; the chat body is sent by the
         // caller after this succeeds. Never replay a body or an active stream.
-        ESP_LOGW(TAG, "%s reconnecting once before request body; no chat replay", trace->operation);
+        ESP_LOGW(TAG, "%s reconnecting before request body; no chat replay", trace->operation);
         for (unsigned waited=0; waited<300; waited+=20) {
             if (cancel && *cancel) { result->canceled=true; result->error="Canceled"; return nullptr; }
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -470,7 +634,7 @@ std::string chat_url(const AiProviderConfig &provider, const AiModelConfig &mode
 bool json_member_string(std::string_view object, const char *key, std::string *value)
 {
     std::string_view raw;
-    return weread::json::member(object, key, &raw) && weread::json::string(raw, value);
+    return app_json::member(object, key, &raw) && app_json::string(raw, value);
 }
 
 void write_le32(uint8_t *dest, uint32_t value)
@@ -519,8 +683,8 @@ bool upload_wav_base64(const int16_t *pcm, size_t samples, unsigned rate,
 void append_text_blocks(std::string_view message, const char *type, std::string *output)
 {
     std::string_view content;
-    if (!weread::json::member(message, "content", &content)) return;
-    weread::json::ObjectIterator blocks(content);
+    if (!app_json::member(message, "content", &content)) return;
+    app_json::ObjectIterator blocks(content);
     std::string_view block;
     while (blocks.next(&block)) {
         std::string kind;
@@ -550,15 +714,15 @@ void decode_cloud_reply(AiProtocol protocol, std::string_view json, DeepSeekClie
     if (protocol == AiProtocol::Responses) {
         if (json_member_string(json, "status", &reason) && reason == "incomplete") {
             std::string_view details;
-            if (weread::json::member(json, "incomplete_details", &details) &&
+            if (app_json::member(json, "incomplete_details", &details) &&
                 json_member_string(details, "reason", &reason) && reason != "max_output_tokens") {
                 result->error = "Model response was interrupted";
                 return;
             }
             result->truncated = true;
         }
-        if (weread::json::member(json, "output", &items)) {
-            weread::json::ObjectIterator output(items);
+        if (app_json::member(json, "output", &items)) {
+            app_json::ObjectIterator output(items);
             std::string_view item;
             while (output.next(&item)) {
                 std::string kind;
@@ -568,11 +732,11 @@ void decode_cloud_reply(AiProtocol protocol, std::string_view json, DeepSeekClie
             }
         }
         if (content->empty()) json_member_string(json, "output_text", content);
-    } else if (weread::json::member(json, "choices", &items)) {
-        weread::json::ObjectIterator choices(items);
+    } else if (app_json::member(json, "choices", &items)) {
+        app_json::ObjectIterator choices(items);
         std::string_view choice;
         std::string_view message;
-        if (choices.next(&choice) && weread::json::member(choice, "message", &message)) {
+        if (choices.next(&choice) && app_json::member(choice, "message", &message)) {
             json_member_string(choice, "finish_reason", &reason);
             result->truncated = reason == "length";
             if (reason == "content_filter" || reason == "tool_calls") {
@@ -621,7 +785,7 @@ void read_tencent_auth_error(esp_http_client_handle_t client, AiProtocol protoco
     }
 
     std::string_view error;
-    if (!weread::json::member(json, "error", &error)) return;
+    if (!app_json::member(json, "error", &error)) return;
     const char *known_code = "-";
     std::string code;
     if (protocol == AiProtocol::Messages) {
@@ -850,7 +1014,7 @@ DeepSeekClientResult DeepSeekClient::validate(const DeepSeekConfig &config, AiPr
         return result;
     }
 
-    wifi::RequestPowerGuard power_guard(TAG);
+    wifi::RequestPowerGuard power_guard(TAG, wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI);
     ConnectionTrace trace;
     trace.operation = tencent ? "TokenHub models" : "models";
     const std::string url = settings.base_url + "/models";
@@ -930,7 +1094,7 @@ DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
         return result;
     }
 
-    wifi::RequestPowerGuard wifi_guard(TAG);
+    wifi::RequestPowerGuard wifi_guard(TAG, wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI);
     const auto path = provider.base_url.find('/', sizeof("https://") - 1);
     const auto url = provider.base_url.substr(0, path) +
         "/api/v1/services/aigc/multimodal-generation/generation";
@@ -1001,7 +1165,7 @@ DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
     }
 
     std::string_view output;
-    if (!weread::json::member(json, "output", &output) ||
+    if (!app_json::member(json, "output", &output) ||
         !json_member_string(output, "text", &result.content)) {
         std::string code;
         if (json_member_string(json, "code", &code) &&
@@ -1047,10 +1211,10 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
     }
 
     // This function runs on a PSRAM-backed task stack. NVS/flash access can
-    // disable the external-memory cache, so the Activity must establish Wi-Fi
-    // from its internal stack before creating this worker.
+    // disable the external-memory cache, so the Activity prepares the selected
+    // network from its internal stack before creating this worker.
     if (!wifi_setting_is_connected()) {
-        result.error = "WiFi was not prepared before starting the chat task";
+        result.error = "Network was not prepared before starting the chat task";
         return result;
     }
     if (cancel_requested && *cancel_requested) {
@@ -1062,7 +1226,7 @@ DeepSeekClientResult DeepSeekClient::chat(const DeepSeekConfig &config,
     ChatRequest request;
     if (!plan_chat_request(*entry, thinking, messages, instructions, max_output_tokens,
                            &request, &result.error)) return result;
-    wifi::RequestPowerGuard power_guard(TAG);
+    wifi::RequestPowerGuard power_guard(TAG, wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI);
     const auto &provider = ai_provider_config(config, entry->provider);
     const bool streaming = entry->provider == AiProvider::DeepSeek;
     const auto url = chat_url(provider, *entry);

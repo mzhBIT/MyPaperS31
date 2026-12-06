@@ -3,7 +3,7 @@
 #include "renderer/Gray4Image.h"
 #include "renderer/TurboJpegDecoder.h"
 #include "ui/Utf8Text.h"
-#include "weread/WereadJson.h"
+#include "utils/Json.h"
 #include "wifi/WifiRequestPowerGuard.h"
 #include "wifi/wifi_setting.h"
 
@@ -38,7 +38,7 @@ constexpr size_t json_limit = 128 * 1024;
 constexpr size_t media_limit = 2 * 1024 * 1024;
 constexpr size_t gray_limit = 1024 * 1024;
 constexpr int request_timeout_ms = 7000;
-namespace json = weread::json;
+namespace json = app_json;
 
 bool ascii_alnum(char c)
 {

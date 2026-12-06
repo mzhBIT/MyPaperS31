@@ -1,5 +1,6 @@
 #pragma once
 #include "ui/StatusClock.h"
+#include "ui/HeaderLayout.h"
 #include "input/touch_input.h"
 #include <algorithm>
 
@@ -19,6 +20,7 @@ inline void draw(lgfx::LGFXBase& gfx, int width, const std::string& title,
         system_font::centered_y(label, status_clock::center_y, size), TFT_BLACK);
     system_font::draw_right(gfx, progress, width - 5,
         system_font::centered_y(progress, status_clock::center_y, size), TFT_BLACK);
+    header_layout::draw_separator(gfx, height);
 }
 // UI thread only, after prefetch and with no overlay/refresh active.
 inline void update_clock(std::string& previous) {
@@ -34,9 +36,10 @@ inline void update_clock(std::string& previous) {
     const auto mode = gfx.getEpdMode();
     gfx.startWrite();
     gfx.setEpdMode(lgfx::epd_mode_t::epd_text);
-    gfx.fillRect(status_clock::left, y, width, height - y, TFT_WHITE);
+    const int clock_height = height - 1 - y; // Leave the separator row intact.
+    gfx.fillRect(status_clock::left, y, width, clock_height, TFT_WHITE);
     status_clock::draw(gfx, value);
-    gfx.display(status_clock::left, y, width, height - y);
+    gfx.display(status_clock::left, y, width, clock_height);
     gfx.endWrite();
     gfx.setEpdMode(mode);
     previous = value;

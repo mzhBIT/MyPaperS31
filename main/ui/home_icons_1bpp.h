@@ -18,7 +18,6 @@ enum class HomeIconId {
     Radio,
     Setting,
     DeepSeek,
-    WeChatReading,
     Map,
     Messages,
     Phone,
@@ -26,6 +25,7 @@ enum class HomeIconId {
     Emulator,
     Camera,
     Xiaohongshu,
+    Weather,
     Count,
 };
 

@@ -42,8 +42,6 @@ idf_component_register(
     # is not retained automatically. Keep the strong waveform provider even
     # though M5GFX supplies a weak fallback that otherwise satisfies linking.
     WHOLE_ARCHIVE)
-set_source_files_properties("../../../weread/qrcodegen.cpp" "../../../weread/WereadQr.cpp"
-                            PROPERTIES COMPILE_OPTIONS "-fexceptions")
 # GCC 15 conservatively warns about the unchanged libjpeg setjmp label argument.
 set_source_files_properties("../../../renderer/TurboJpegDecoder.cpp"
                             PROPERTIES COMPILE_OPTIONS "-Wno-error=clobbered")

@@ -24,7 +24,6 @@ enum class BlockType {
 struct Block {
     BlockType type = BlockType::Paragraph;
     std::string text;
-    std::string source_text;
     std::vector<script_conversion::Point> source_points;
     std::string resource;
     uint64_t content_position = 0;
@@ -39,7 +38,7 @@ struct Block {
     bool paragraph_spacing_after = false;
     ParagraphAlignment alignment = ParagraphAlignment::Automatic;
     struct FootnoteRef {
-        enum class Kind : uint8_t { LinkedFootnote, RubyText, InlineSup, WereadComment };
+        enum class Kind : uint8_t { LinkedFootnote, RubyText, InlineSup };
         size_t byte_start = 0;
         size_t byte_end = 0;
         std::string target;
@@ -65,7 +64,6 @@ enum class PageItemType {
 struct PageItem {
     PageItemType type = PageItemType::Text;
     std::string text;
-    std::string source_text;
     std::string resource;
     int width = 0;
     int height = 0;

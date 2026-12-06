@@ -5,10 +5,15 @@
 #include "map/MapCrc.h"
 
 #include "storage/app_paths.h"
+#include "wifi/WifiRequestPowerGuard.h"
+#include "wifi/wifi_setting.h"
+#include "wifi/PublicIpv4Dns.h"
 
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_netif.h>
+#include <esp_tls_errors.h>
 #include "time/network_time.h"
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -25,6 +30,8 @@
 namespace {
 
 constexpr const char *TAG = "AMAP_HTTP";
+constexpr char AMAP_HOST[] = "restapi.amap.com";
+constexpr std::string_view AMAP_ORIGIN = "https://restapi.amap.com";
 constexpr int64_t MIN_REQUEST_INTERVAL_US = 500000;
 constexpr int JSON_CONNECT_TIMEOUT_MS = 8000;
 constexpr int64_t JSON_ATTEMPT_TIMEOUT_US = 15000000;
@@ -36,6 +43,44 @@ int64_t s_next_request_us = 0;
 bool cancelled(const std::atomic<bool> *cancel)
 {
     return cancel && cancel->load(std::memory_order_relaxed);
+}
+
+void log_active_dns()
+{
+    auto *route = esp_netif_get_default_netif();
+    ESP_LOGW(TAG, "AMap system DNS failed: route=%s", route ? esp_netif_get_ifkey(route) : "none");
+#if CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+    route = nullptr; // Read the active lwIP DNS list.
+#else
+    if (!route) return;
+#endif
+    for (int i = ESP_NETIF_DNS_MAIN; i < ESP_NETIF_DNS_MAX; ++i) {
+        esp_netif_dns_info_t dns{};
+        if (esp_netif_get_dns_info(route, static_cast<esp_netif_dns_type_t>(i), &dns) == ESP_OK &&
+            dns.ip.type == ESP_IPADDR_TYPE_V4 && dns.ip.u_addr.ip4.addr)
+            ESP_LOGI(TAG, "active DNS[%d]=" IPSTR, i, IP2STR(&dns.ip.u_addr.ip4));
+    }
+}
+
+std::string amap_dns_retry_url(std::string_view url, const std::atomic<bool> *cancel)
+{
+    if (cancelled(cancel) || !url.starts_with(AMAP_ORIGIN) ||
+        url.size() <= AMAP_ORIGIN.size() || url[AMAP_ORIGIN.size()] != '/') return {};
+    log_active_dns();
+    const auto dns = wifi::resolve_public_ipv4(AMAP_HOST, {}, cancel);
+    ESP_LOGI(TAG, "AMap public DNS: result=%s status=%d err=%s",
+             dns.addresses.empty() ? "unavailable" : "resolved", dns.http_status, esp_err_to_name(dns.error));
+    if (dns.addresses.empty()) return {};
+    return "https://" + dns.addresses.front() + std::string(url.substr(AMAP_ORIGIN.size()));
+}
+
+esp_err_t open_amap_request(esp_http_client_handle_t client, bool use_dns_retry)
+{
+    if (use_dns_retry) {
+        const esp_err_t err = esp_http_client_set_header(client, "Host", AMAP_HOST);
+        if (err != ESP_OK) return err;
+    }
+    return esp_http_client_open(client, 0);
 }
 
 bool wait_for_request_slot(const std::atomic<bool> *cancel)
@@ -233,7 +278,10 @@ AmapSearchResult AmapClient::fetch_place_json(const AmapConfig &config, const st
 bool AmapClient::fetch_json(const std::string &url, size_t capacity, const std::atomic<bool> *cancel,
                            const std::function<void(std::string_view)> &parse, std::string &error)
 {
-    if (cancelled(cancel) || !ensure_request_time(&error)) return false;
+    if (cancelled(cancel)) return false;
+    const bool wifi = wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI;
+    wifi::RequestPowerGuard awake(TAG, wifi);
+    if (!ensure_request_time(&error)) return false;
     const size_t CAP = capacity;
     std::unique_ptr<char, decltype(&std::free)> body(
         static_cast<char *>(heap_caps_malloc(CAP+1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &std::free);
@@ -241,17 +289,22 @@ bool AmapClient::fetch_json(const std::string &url, size_t capacity, const std::
     esp_http_client_config_t cfg = {};
     cfg.url = url.c_str(); cfg.timeout_ms = JSON_CONNECT_TIMEOUT_MS; cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.buffer_size = 2048; cfg.user_agent = "MyPaper Map";
+    cfg.common_name = AMAP_HOST;
+    std::string dns_retry_url;
     close();
     const int64_t query_begin = esp_timer_get_time();
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!wait_for_request_slot(cancel)) return false;
+        cfg.url = dns_retry_url.empty() ? url.c_str() : dns_retry_url.c_str();
         auto client = esp_http_client_init(&cfg); _client = client;
         if (!client) { error = "Failed to create AMap HTTPS client"; return false; }
         // Never log the URL, search text or API key.
         ESP_LOGI(TAG, "map JSON query begin cap=%u attempt=%d connect_timeout=%d ms",
                  unsigned(capacity), attempt + 1, JSON_CONNECT_TIMEOUT_MS);
         const int64_t begin = esp_timer_get_time();
-        esp_err_t err = esp_http_client_open(client, 0);
+        esp_err_t err = open_amap_request(client, !dns_retry_url.empty());
+        const auto tls_error = err == ESP_ERR_HTTP_CONNECT
+            ? esp_http_client_get_and_clear_last_tls_error(client, nullptr, nullptr) : ESP_OK;
         const int64_t opened = esp_timer_get_time();
         if (err == ESP_OK && !cancelled(cancel) && esp_http_client_fetch_headers(client) < 0) err = ESP_FAIL;
         const int64_t headers = esp_timer_get_time();
@@ -283,7 +336,12 @@ bool AmapClient::fetch_json(const std::string &url, size_t capacity, const std::
                      unsigned(used), attempt + 1, (esp_timer_get_time()-query_begin)/1000);
             return true;
         }
-        error = std::string("AMap connection failed: ")+esp_err_to_name(err);
+        error = std::string("AMap connection failed: ")+esp_err_to_name(tls_error == ESP_OK ? err : tls_error);
+        if (attempt == 0 && wifi && tls_error == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            dns_retry_url = amap_dns_retry_url(url, cancel);
+            if (dns_retry_url.empty()) return false;
+            continue;
+        }
         // Only retry transport failures. HTTP/API errors, capacity limits and
         // allocation failures cannot be fixed by sending the same request again.
         if (attempt != 0 || err == ESP_ERR_INVALID_SIZE || err == ESP_ERR_NO_MEM ||
@@ -352,7 +410,10 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
     const std::string temporary = std::string(app_paths::map_image_file()) + ".tmp";
     std::remove(temporary.c_str());
 
-    if (cancelled(cancel) || !ensure_request_time(&result.error)) return result;
+    if (cancelled(cancel)) return result;
+    const bool wifi = wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI;
+    wifi::RequestPowerGuard awake(TAG, wifi);
+    if (!ensure_request_time(&result.error)) return result;
     constexpr size_t SD_WRITE_BUFFER_BYTES = 32 * 1024;
     // Keep the stdio buffer alive through every fclose, including early exits.
     // Network reads remain small/cancellable; SD writes are coalesced separately.
@@ -361,6 +422,8 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &std::free);
     DownloadSink sink;
     esp_err_t perform_error = ESP_FAIL;
+    esp_err_t tls_error = ESP_OK;
+    std::string dns_retry_url;
     int64_t request_time_ms = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (cancelled(cancel)) break;
@@ -379,7 +442,8 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
         const bool reuse_attempt = client != nullptr;
         if (!client) {
             esp_http_client_config_t http_config = {};
-            http_config.url = url;
+            http_config.url = dns_retry_url.empty() ? url : dns_retry_url.c_str();
+            http_config.common_name = AMAP_HOST;
             http_config.method = HTTP_METHOD_GET;
             http_config.timeout_ms = 3000;
             http_config.crt_bundle_attach = esp_crt_bundle_attach;
@@ -423,7 +487,10 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
                  reuse_attempt ? "reuse" : "new", attempt + 1);
         const int64_t started = esp_timer_get_time();
         esp_http_client_set_timeout_ms(client, 3000);
-        perform_error = esp_http_client_open(client, 0);
+        perform_error = open_amap_request(client, !dns_retry_url.empty());
+        tls_error = perform_error == ESP_ERR_HTTP_CONNECT
+            ? esp_http_client_get_and_clear_last_tls_error(client, nullptr, nullptr) : ESP_OK;
+        const bool socket_open = perform_error == ESP_OK;
         const int64_t opened = esp_timer_get_time();
         if (perform_error == ESP_OK && !cancelled(cancel)) {
             if (esp_http_client_fetch_headers(client) < 0) perform_error = ESP_FAIL;
@@ -478,15 +545,21 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
                  attempt + 1, opened-started, headers-opened, read_us, write_us,
                  file_close_us, first_byte_us, max_read_us, read_calls, again_count,
                  unsigned(sd_buffer_bytes));
+        const char *socket_state = sink.connected ? "new" : socket_open && reuse_attempt ? "reused" : "none";
         ESP_LOGI(TAG,
                  "static map transfer status=%d bytes=%u time=%lld ms socket=%s err=%s",
                  result.http_status, static_cast<unsigned>(result.bytes), request_time_ms,
-                 sink.connected ? "new" : "reused", esp_err_to_name(perform_error));
+                 socket_state, esp_err_to_name(perform_error));
         if (perform_error == ESP_OK) break;
 
         close();
         std::remove(temporary.c_str());
         if (cancelled(cancel)) break;
+        if (attempt == 0 && wifi && tls_error == ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME) {
+            dns_retry_url = amap_dns_retry_url(url, cancel);
+            if (dns_retry_url.empty()) break;
+            continue;
+        }
         if (attempt == 0) {
             ESP_LOGW(TAG, "persistent connection failed, rebuilding once");
             continue;
@@ -496,7 +569,7 @@ AmapMapResult AmapClient::fetch_static_map(const AmapConfig &config,
     if (perform_error != ESP_OK) {
         std::remove(temporary.c_str());
         if (cancelled(cancel)) { result.error = "Cancelled"; return result; }
-        result.error = std::string("AMap connection failed: ") + esp_err_to_name(perform_error);
+        result.error = std::string("AMap connection failed: ") + esp_err_to_name(tls_error == ESP_OK ? perform_error : tls_error);
         return result;
     }
     const bool write_ok = sink.write_ok && !sink.overflow;

@@ -10,7 +10,6 @@
 #include "ui/UiLocale.h"
 #include "ui/reader_background.h"
 #include "ui/reader_book_cover.h"
-#include "weread/WereadStore.h"
 
 #include <M5Unified.h>
 #include <algorithm>
@@ -142,15 +141,10 @@ void setting_text(int index, script_conversion::Mode script_mode, bool script_fa
     }
 }
 
-void beauty_text(int index, bool weread_mode, ReaderProfile profile, std::string *name, std::string *value)
+void beauty_text(int index, ReaderProfile profile, std::string *name, std::string *value)
 {
     ReaderStyle style = reader_style_get(profile);
     char buf[64] = {};
-    if (weread_mode && index == 5) {
-        *name = ui_locale::text(ui_locale::TextId::PublicComments);
-        *value = ui_locale::text(weread::store::public_comments_enabled() ? ui_locale::TextId::On : ui_locale::TextId::Off);
-        return;
-    }
     static constexpr int kBeautyOrder[] = {
         4, // Refresh
         6, // Full refresh
@@ -162,9 +156,8 @@ void beauty_text(int index, bool weread_mode, ReaderProfile profile, std::string
         7, // Auto page
         8, // Page animation
     };
-    const int ordered_index = weread_mode && index > 5 ? index - 1 : index;
-    const int base_index = ordered_index >= 0 && ordered_index < 9
-        ? kBeautyOrder[ordered_index]
+    const int base_index = index >= 0 && index < 9
+        ? kBeautyOrder[index]
         : -1;
     switch (base_index) {
     case 0:
@@ -237,12 +230,6 @@ void ReaderOverlay::set_chapters_enabled(bool enabled)
     if (!m_chapters_enabled) m_tab = Tab::Settings;
 }
 
-void ReaderOverlay::set_weread_mode(bool enabled)
-{
-    m_weread_mode = enabled;
-    m_setting_focus = std::max(0, std::min(active_setting_count() - 1, m_setting_focus));
-}
-
 void ReaderOverlay::set_book_path(const char *path)
 {
     m_book_path = path ? path : "";
@@ -255,16 +242,9 @@ void ReaderOverlay::set_book_path(const char *path)
 int ReaderOverlay::beauty_base_index(int index) const
 {
     static constexpr int kBeautyOrder[] = {4, 6, 5, 0, 1, 2, 3, 7, 8};
-    if (m_weread_mode && index == 5) return -1;
-    const int ordered_index = m_weread_mode && index > 5 ? index - 1 : index;
-    return ordered_index >= 0 && ordered_index < 9
-        ? kBeautyOrder[ordered_index]
+    return index >= 0 && index < 9
+        ? kBeautyOrder[index]
         : -1;
-}
-
-bool ReaderOverlay::is_public_comments_row(int index) const
-{
-    return m_weread_mode && index == 5;
 }
 
 ReaderOverlay::Geometry ReaderOverlay::geometry() const
@@ -440,13 +420,6 @@ void ReaderOverlay::adjust_setting(int delta)
             return;
         }
     } else if (m_tab == Tab::Beauty) {
-        if (is_public_comments_row(m_setting_focus)) {
-            const bool enabled = !weread::store::public_comments_enabled();
-            if (weread::store::set_public_comments_enabled(enabled)) {
-                m_settings_dirty = true;
-            }
-            return;
-        }
         switch (beauty_base_index(m_setting_focus)) {
         case 0:
             style.underline_type = reader_style_next_underline_type(style.underline_type, delta);
@@ -487,7 +460,7 @@ void ReaderOverlay::adjust_setting(int delta)
 
 int ReaderOverlay::active_setting_count() const
 {
-    return m_tab == Tab::Beauty ? BEAUTY_COUNT + (m_weread_mode ? 1 : 0)
+    return m_tab == Tab::Beauty ? BEAUTY_COUNT
         : SETTING_COUNT - (m_book_path.empty() ? 2 : 0);
 }
 
@@ -547,7 +520,7 @@ int ReaderOverlay::hit_setting(int x, int y, int *direction, bool *right_margin)
         int minus_x = plus_x - STEP_BOX_GAP - VALUE_W - STEP_BOX_GAP - STEP_BOX_W;
         bool toggle = (m_tab == Tab::Settings && (index == 7 || index == 8)) ||
                       (m_tab == Tab::Beauty &&
-                       (is_public_comments_row(index) || beauty_index <= 1 ||
+                       (beauty_index <= 1 ||
                         beauty_index == 4 || beauty_index == 5 || beauty_index == 8));
         if (toggle && x >= minus_x && x < plus_x + STEP_BOX_W) {
             *direction = 1;
@@ -962,7 +935,7 @@ void ReaderOverlay::draw_settings(const Geometry &g)
 
         std::string name;
         std::string value;
-        if (m_tab == Tab::Beauty) beauty_text(index, m_weread_mode, m_profile, &name, &value);
+        if (m_tab == Tab::Beauty) beauty_text(index, m_profile, &name, &value);
         else setting_text(index, m_script_mode, m_script_load_failed,
                           m_writing_mode, m_profile, &name, &value);
         int text_y = row_y0 + std::max(1, (row_h - system_font::line_height()) / 2);
@@ -986,7 +959,7 @@ void ReaderOverlay::draw_settings(const Geometry &g)
             int control_text_y = box_y + std::max(0, (box_h - system_font::line_height()) / 2);
             bool toggle = (m_tab == Tab::Settings && (index == 7 || index == 8)) ||
                           (m_tab == Tab::Beauty &&
-                           (is_public_comments_row(index) || beauty_index <= 1 ||
+                           (beauty_index <= 1 ||
                             beauty_index == 4 || beauty_index == 5 || beauty_index == 8));
             if (toggle) {
                 int toggle_w = plus_x + STEP_BOX_W - minus_x;

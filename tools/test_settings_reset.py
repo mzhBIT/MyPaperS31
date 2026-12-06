@@ -101,7 +101,6 @@ void fixture() {
     nvs["ds_chat"]={{"api_key","test-deepseek-key"},{"model","1"},
                     {"tx_key","test-tencent-key"},{"ali_key","test-alibaba-key"}};
     nvs["amap"]={{"api_key","test-map-key"},{"last_zoom","16"}};
-    nvs["weread"]={{"cookies","login"},{"api_key","session-token"}};
     nvs["stocks"]={{"watchlist","my-list"}};
     nvs["calibration"]={{"vcom","1230"}};
     nvs["phone"]={{"ringtone","my-tone"},{"messages","history"}};
@@ -109,7 +108,6 @@ void fixture() {
 int main() {
     fixture(); assert(settings_restore_defaults()==ESP_OK);
     assert(nvs["wifi_cfg"].empty() && nvs["ds_chat"].empty() && nvs["amap"].empty());
-    assert(nvs["weread"].at("cookies")=="login" && nvs["weread"].count("api_key"));
     assert(nvs["stocks"].at("watchlist")=="my-list" && nvs["calibration"].at("vcom")=="1230");
     assert(!nvs["phone"].count("ringtone") && nvs["phone"].at("messages")=="history");
     assert(s_power_mode==0 && !s_wifi_initialized && !driver_live && handles.empty());

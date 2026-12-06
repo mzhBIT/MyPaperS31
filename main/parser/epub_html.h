@@ -8,7 +8,7 @@
 #include "renderer/ParagraphAlignment.h"
 
 struct EpubFootnoteRef {
-    enum class Kind : uint8_t { LinkedFootnote, RubyText, InlineSup, WereadComment };
+    enum class Kind : uint8_t { LinkedFootnote, RubyText, InlineSup };
     size_t byte_start = 0;
     size_t byte_end = 0;
     std::string target;

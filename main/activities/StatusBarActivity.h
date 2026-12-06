@@ -21,6 +21,6 @@ protected:
             app_status_bar_layout::contains(event.x,event.y,M5.Display.width());
     }
 private:
-    app_status_bar::State _status_bar{true};
+    app_status_bar::State _status_bar;
     std::string _header_title;
 };

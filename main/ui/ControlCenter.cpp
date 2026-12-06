@@ -1,5 +1,6 @@
 #include "ui/ControlCenter.h"
 #include "activities/ActivityManager.h"
+#include "audio/audio_radio.h"
 #include "frontlight/frontlight.h"
 #include "ui/FrontlightControls.h"
 #include "ui/BatteryStatus.h"
@@ -42,6 +43,12 @@ public:
         _battery_charging = battery_status::charging();
         _free_psram_kb = read_free_psram();
         _free_sram_kb = read_free_sram();
+        _volume = audio_radio_get_volume();
+        _font_px = system_font::pixel_size();
+        _line_height = system_font::line_height();
+        _compact = panel_height() > M5.Display.height();
+        while (_font_px > 16 && panel_height() > M5.Display.height())
+            _line_height = system_font::line_height(--_font_px);
         _last_battery_check = lgfx::millis();
         draw();
     }
@@ -63,7 +70,7 @@ public:
     bool on_key(int key) override {
         if (key == APP_KEY_BACK || key == APP_KEY_OK) { _closing = true; return true; }
         if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            adjust(_focus, frontlight_controls::value(Kind(_focus)) + (key == APP_KEY_UP ? 1 : -1)*frontlight_controls::step(Kind(_focus)));
+            adjust_step(_focus, key == APP_KEY_UP ? 1 : -1);
             save(); return true;
         }
         return true;
@@ -93,9 +100,9 @@ public:
             } else if (event.y >= panel_height())
                 _closing = true;
             else for (int row=0; row<rows(); ++row) {
-                if (event.y < slider_y(row)-40 || event.y >= slider_y(row)+40) continue;
+                if (!slider_row_hit(row, event.y, 40)) continue;
                 const int delta = event.x < 90 ? -1 : event.x >= M5.Display.width()-90 ? 1 : 0;
-                if (delta) adjust(row, frontlight_controls::value(Kind(row)) + delta*frontlight_controls::step(Kind(row)));
+                if (delta) adjust_step(row, delta);
                 save(); break;
             }
         }
@@ -123,6 +130,7 @@ public:
         }
 #endif
         if (_closing) { ActivityManager::instance().pop(); return; }
+        if (_drag < 0) sync_volume();
         if (!contact.down && uint32_t(lgfx::millis()-_last_battery_check) >= 1000) {
             _last_battery_check = lgfx::millis();
             const int level = read_battery();
@@ -166,25 +174,32 @@ private:
     bool _battery_charging = false;
     size_t _free_psram_kb = 0;
     size_t _free_sram_kb = 0;
-    static constexpr unsigned BATTERY_DIRTY = 1u << 2;
-    static constexpr unsigned PSRAM_DIRTY = 1u << 3;
-    bool _unsaved = false, _closing = false;
+    static constexpr unsigned BATTERY_DIRTY = 1u << 3;
+    static constexpr unsigned PSRAM_DIRTY = 1u << 4;
+    int _volume = 0;
+    int _font_px = 0, _line_height = 0;
+    bool _compact = false, _volume_pending = false;
+    bool _frontlight_unsaved = false, _closing = false;
     bool _shutdown = false;
     int _drag = -1, _focus = 0;
     unsigned _dirty = 0;
-    static int rows() { return frontlight_controls::has_temperature() ? 2 : 1; }
-    // Brightness has no endpoint captions; avoid reserving a second text line.
-    static int row_height(int row) { return row == 0 ? system_font::line_height()+104 : 2*system_font::line_height()+88; }
-    static int row_top(int row) {
-        int y=header_layout::height;
-        for (int i=0; i<row; ++i) y += row_height(i);
+    static int volume_row() { return frontlight_controls::has_temperature() ? 2 : 1; }
+    static int rows() { return volume_row() + 1; }
+    static bool has_endpoint_labels(int row) { return row == Kind::Temperature && row < volume_row(); }
+    int row_height(int row) const {
+        if (has_endpoint_labels(row)) return 2 * _line_height + (_compact ? 50 : 88);
+        return _line_height + (_compact ? 46 : 104);
+    }
+    int row_top(int row) const {
+        int y = header_layout::height;
+        for (int i = 0; i < row; ++i) y += row_height(i);
         return y;
     }
-    static int slider_y(int row) { return row_top(row)+system_font::line_height()+38; }
-    static int battery_y() { return row_top(rows())+8; }
-    static int battery_height() { return system_font::line_height()+24; }
-    static int psram_y() { return battery_y()+battery_height(); }
-    static int panel_height() { return psram_y()+battery_height()+24; }
+    int slider_y(int row) const { return row_top(row) + _line_height + (_compact ? 20 : 38); }
+    int battery_y() const { return row_top(rows()) + (_compact ? 4 : 8); }
+    int battery_height() const { return _line_height + (_compact ? 12 : 24); }
+    int psram_y() const { return battery_y() + battery_height(); }
+    int panel_height() const { return psram_y() + battery_height() + (_compact ? 20 : 24); }
     static size_t read_free_psram() {
         return heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024;
     }
@@ -196,18 +211,19 @@ private:
     }
     void draw_battery() {
         M5.Display.fillRect(0, battery_y(), M5.Display.width(), battery_height(), TFT_WHITE);
-        system_font::draw_left(M5.Display, ui_locale::text(ui_locale::TextId::BatteryLevel), 24, battery_y()+8);
+        const int y = battery_y() + (battery_height() - _line_height) / 2;
+        system_font::draw_left_sized(M5.Display, ui_locale::text(ui_locale::TextId::BatteryLevel), 24, y, _font_px);
         const std::string label = _battery_level >= 0 ? std::to_string(_battery_level)+"%" : "--%";
-        system_font::draw_right(M5.Display, label, M5.Display.width()-24, battery_y()+8);
+        system_font::draw_right_sized(M5.Display, label, M5.Display.width()-24, y, _font_px);
         if (_battery_charging) battery_status::draw_charging_mark(
-            M5.Display.width()-24-system_font::measure(label)-24,
-            battery_y()+8+(system_font::line_height()-20)/2);
+            M5.Display.width()-24-system_font::measure(label, _font_px)-24,
+            y+(_line_height-20)/2);
     }
     void draw_psram() {
         M5.Display.fillRect(0, psram_y(), M5.Display.width(), battery_height(), TFT_WHITE);
         const std::string label = ui_locale::text(ui_locale::TextId::FreeMemory);
         const std::string value = std::to_string(_free_psram_kb)+"KB/"+std::to_string(_free_sram_kb)+"KB";
-        int px=system_font::pixel_size();
+        int px=_font_px;
         while(px>16) {
             const int measured=system_font::measure(label,px)+system_font::measure(value,px);
             const int available=M5.Display.width()-72;
@@ -220,32 +236,81 @@ private:
     }
     static int left() { return 110; }
     static int right() { return M5.Display.width()-110; }
-    static int slider_hit(int x, int y) {
+    bool slider_row_hit(int row, int y, int radius) const {
+        const int dy = y - slider_y(row);
+        return dy >= -radius && dy < radius && y >= row_top(row) && y < row_top(row + 1);
+    }
+    int slider_hit(int x, int y) const {
         if (x < left()-16 || x > right()+16) return -1;
         for (int row=0; row<rows(); ++row)
-            if (y >= slider_y(row)-30 && y < slider_y(row)+30) return row;
+            if (slider_row_hit(row, y, 30)) return row;
         return -1;
     }
-    void save() { if (_unsaved) { frontlight_save_settings(); _unsaved = false; } }
+    void sync_volume() {
+        const int volume = audio_radio_get_volume();
+        if (volume == _volume) return;
+        _volume = volume;
+        _dirty |= 1u << volume_row();
+    }
+    void save() {
+        if (_frontlight_unsaved) {
+            frontlight_save_settings();
+            _frontlight_unsaved = false;
+        }
+        if (_volume_pending) {
+            _volume_pending = false;
+            // The shared setter writes NVS. Commit once per gesture.
+            if (_volume != audio_radio_get_volume()) {
+                const esp_err_t result = audio_radio_set_volume(_volume);
+                if (result != ESP_OK)
+                    ESP_LOGW("CONTROL_CENTER", "volume adjustment failed: %s", esp_err_to_name(result));
+            }
+            sync_volume();
+        }
+    }
+    void adjust_step(int row, int direction) {
+        const int step = row == volume_row() ? 10 : frontlight_controls::step(Kind(row));
+        adjust(row, value(row) + direction * step);
+    }
+    int value(int row) const {
+        return row == volume_row() ? _volume * 10 : frontlight_controls::value(Kind(row));
+    }
     void adjust(int row, int next) {
         next = std::clamp(next, 0, 1000);
         _focus = row;
-        if (next == frontlight_controls::value(Kind(row))) return;
-        frontlight_controls::preview(Kind(row), next);
-        _dirty |= 1u << row; _unsaved = true;
+        if (row == volume_row()) {
+            const int volume = (next + 5) / 10;
+            if (_volume == volume) return;
+            _volume = volume;
+            _volume_pending = true;
+        } else {
+            if (next == value(row)) return;
+            frontlight_controls::preview(Kind(row), next);
+            _frontlight_unsaved = true;
+        }
+        _dirty |= 1u << row;
     }
     void preview(int row, int x) { adjust(row, frontlight_controls::from_x(x,left(),right())); }
-    static void draw_row(int row) {
+    void draw_step_button(const char* text, int x, int y) const {
+        system_font::draw_left_sized(M5.Display, text, x - system_font::measure(text, _font_px) / 2,
+                                     y - _line_height / 2, _font_px);
+    }
+    void draw_row(int row) const {
         const int width = M5.Display.width(), y = slider_y(row), top = row_top(row);
+        const int title_y = top + (_compact ? 4 : 12);
+        const bool volume = row == volume_row();
+        const char* title = volume ? ui_locale::text(ui_locale::TextId::Volume) : frontlight_controls::title(Kind(row));
+        const std::string label = volume ? std::to_string(_volume) + "%" : frontlight_controls::label(Kind(row));
         M5.Display.fillRect(0, top, width, row_height(row), TFT_WHITE);
-        system_font::draw_left(M5.Display, frontlight_controls::title(Kind(row)), 24, top+12);
-        system_font::draw_right(M5.Display, frontlight_controls::label(Kind(row)), width-24, top+12);
-        frontlight_controls::draw_slider(M5.Display, Kind(row), left(), right(), y);
-        system_font::draw_center(M5.Display, "-", 48, y-system_font::line_height()/2);
-        system_font::draw_center(M5.Display, "+", width-48, y-system_font::line_height()/2);
-        if (row == 1) {
-            system_font::draw_left(M5.Display, ui_locale::text(ui_locale::TextId::WarmLight), left()-14, y+30);
-            system_font::draw_right(M5.Display, ui_locale::text(ui_locale::TextId::CoolLight), right()+14, y+30);
+        system_font::draw_left_sized(M5.Display, title, 24, title_y, _font_px);
+        system_font::draw_right_sized(M5.Display, label, width-24, title_y, _font_px);
+        frontlight_controls::draw_slider(M5.Display, value(row), left(), right(), y);
+        draw_step_button("-", 48, y);
+        draw_step_button("+", width-48, y);
+        if (has_endpoint_labels(row)) {
+            const int caption_y = y + (_compact ? 18 : 30);
+            system_font::draw_left_sized(M5.Display, ui_locale::text(ui_locale::TextId::WarmLight), left()-14, caption_y, _font_px);
+            system_font::draw_right_sized(M5.Display, ui_locale::text(ui_locale::TextId::CoolLight), right()+14, caption_y, _font_px);
         }
     }
     void draw() {

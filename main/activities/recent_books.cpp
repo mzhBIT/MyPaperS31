@@ -389,10 +389,10 @@ static bool file_exists(const std::string &path)
     return !path.empty() && stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
 }
 
-static bool is_weread_record(const RecentBook &book)
+static bool is_retired_reader_record(const RecentBook &book)
 {
     if (strcasecmp(book.type.c_str(), "weread") == 0) return true;
-    const std::string root = app_paths::weread_books_dir();
+    const std::string root = "/sdcard/.reader/weread/books";
     return book.path == root ||
            (book.path.size() > root.size() &&
             book.path.compare(0, root.size(), root) == 0 &&
@@ -458,9 +458,8 @@ size_t recent_books_load(std::vector<RecentBook> *books)
         if (!read_line(fp, &book.path)) break;
         if (!read_line(fp, &book.type) || !read_line(fp, &book.title) || !read_line(fp, &book.cover_path)) break;
         normalize_book(&book);
-        // WeRead owns its shelf and progress independently. Also reject legacy
-        // entries by storage path in case an older build saved the wrong type.
-        if (is_weread_record(book)) continue;
+        // Skip legacy online-reader entries even if their type was mislabelled.
+        if (is_retired_reader_record(book)) continue;
         if (book.path.empty() || !file_exists(book.path)) continue;
 
         bool duplicate = false;
@@ -499,7 +498,7 @@ bool recent_book_save(const char *path, const char *type, const char *title, con
     RecentBook candidate;
     candidate.path = path;
     candidate.type = type;
-    if (is_weread_record(candidate)) return true;
+    if (is_retired_reader_record(candidate)) return true;
 
     std::vector<RecentBook> books;
     recent_books_load(&books);

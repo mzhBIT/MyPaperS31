@@ -5,10 +5,13 @@
 #include "ui/ListFocus.h"
 
 #include "activities/StatusBarActivity.h"
+#include "activities/WeatherActivity.h"
+#include "weather/Weather.h"
 #include "activities/ActivityManager.h"
 #include "activities/EpdDiagnosticActivity.h"
 #include "activities/RssReaderActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
+#include "activities/EmulatorActivity.h"
 #include "activities/XhsReaderActivity.h"
 #endif
 #include "activities/TextInputActivity.h"
@@ -74,6 +77,9 @@ enum SettingItemIndex {
     SETTINGS_FRONTLIGHT,
     SETTINGS_APPS,
     SETTINGS_EPD_DIAGNOSTICS,
+#if CONFIG_IDF_TARGET_ESP32S31
+    SETTINGS_LABORATORY,
+#endif
     SETTINGS_RSS_CACHE,
     SETTINGS_DATE_TIME,
     SETTINGS_HOME_ICON_FRAMES,
@@ -2267,9 +2273,9 @@ private:
     static constexpr int ROW_Y = HEADER_H;
     static constexpr int ROW_H = 210;
 #if CONFIG_IDF_TARGET_ESP32S31
-    static constexpr int ROW_COUNT = 4;
+    static constexpr int ROW_COUNT = 5;
 #else
-    static constexpr int ROW_COUNT = 3;
+    static constexpr int ROW_COUNT = 4;
 #endif
     int _focus = 0;
     bool _shown = false;
@@ -2279,6 +2285,7 @@ private:
         if (_focus == 0) ActivityManager::instance().push(new AiSettingsActivity());
         else if (_focus == 1) ActivityManager::instance().push(new MapSettingsActivity());
         else if (_focus == 2) launch_rss_online_settings();
+        else if (_focus == 3) launch_weather_settings();
 #if CONFIG_IDF_TARGET_ESP32S31
         else launch_xhs_settings();
 #endif
@@ -2294,7 +2301,7 @@ private:
         AmapConfig amap;
         const bool map_configured = amap_config_load(&amap);
         const char *titles[] = {
-            text(TextId::AiModels), text(TextId::Map), text(TextId::RssNews),
+            text(TextId::AiModels), text(TextId::Map), text(TextId::RssNews), text(TextId::Weather),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(TextId::Xiaohongshu),
 #endif
@@ -2306,6 +2313,7 @@ private:
                 : text(TextId::ApiKeyNotConfigured),
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
             load_rss_online_config().ready() ? text(TextId::ApiKeyConfigured) : text(TextId::ApiKeyNotConfigured),
+            weather::load_config().ready() ? "JWT" : text(TextId::NotConfigured),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
 #endif
@@ -2329,6 +2337,52 @@ private:
         M5.Display.endWrite();
     }
 };
+
+#if CONFIG_IDF_TARGET_ESP32S31
+class LaboratorySettingsActivity final : public StatusBarActivity {
+public:
+    void on_create() override {}
+
+    void on_show() override
+    {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        auto &gfx = M5.Display;
+        const int width = gfx.width();
+        const int text_y = HEADER_H + (SETTINGS_ROW_H - system_font::line_height()) / 2;
+        gfx.startWrite();
+        gfx.setEpdMode(epd_mode_t::epd_text);
+        gfx.fillScreen(TFT_WHITE);
+        draw_header(text(TextId::Laboratory));
+        gfx.drawFastHLine(PAD, HEADER_H + SETTINGS_ROW_H - 1, width - 2 * PAD, TFT_BLACK);
+        list_focus::draw(gfx, PAD, HEADER_H, SETTINGS_ROW_H, true);
+        system_font::draw_left(gfx, text(TextId::Emulator), PAD + list_focus::text_inset(),
+                               text_y, TFT_BLACK);
+        system_font::draw_right(gfx, ">", width - PAD - 20, text_y, TFT_BLACK);
+        gfx.display();
+        gfx.endWrite();
+    }
+
+    bool on_touch(const TouchEvent &event) override
+    {
+        if (status_bar_touch(event)) return true;
+        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
+        if (event.type == TouchEventType::Tap &&
+            event.y >= HEADER_H && event.y < HEADER_H + SETTINGS_ROW_H) {
+            return on_key(APP_KEY_OK);
+        }
+        return false;
+    }
+
+    bool on_key(int key) override
+    {
+        if (key == APP_KEY_BACK) ActivityManager::instance().pop();
+        else if (key == APP_KEY_OK) launch_emulator();
+        else return false;
+        return true;
+    }
+};
+#endif
 
 class RestoreDefaultsActivity final : public StatusBarActivity {
 public:
@@ -2573,6 +2627,9 @@ private:
         else if (_focus == SETTINGS_FRONTLIGHT) ActivityManager::instance().push(new FrontlightSettingsActivity());
         else if (_focus == SETTINGS_APPS) ActivityManager::instance().push(new AppSettingsActivity());
         else if (_focus == SETTINGS_EPD_DIAGNOSTICS) launch_epd_diagnostics();
+#if CONFIG_IDF_TARGET_ESP32S31
+        else if (_focus == SETTINGS_LABORATORY) ActivityManager::instance().push(new LaboratorySettingsActivity());
+#endif
         else if (_focus == SETTINGS_RSS_CACHE) ActivityManager::instance().push(new RssCacheSettingsActivity());
         else if (_focus == SETTINGS_DATE_TIME) ActivityManager::instance().push(new DateTimeSettingsActivity());
         else if (_focus == SETTINGS_RESTORE_DEFAULTS) ActivityManager::instance().push(new RestoreDefaultsActivity());
@@ -2637,12 +2694,15 @@ private:
 #endif
         draw_item(SETTINGS_FRONTLIGHT, text(TextId::Frontlight), std::to_string(frontlight_get_percent()) + "%");
         std::string apps = std::string(text(TextId::AiModels)) + " / " + text(TextId::Map) +
-            " / " + text(TextId::RssNews);
+            " / " + text(TextId::RssNews) + " / " + text(TextId::Weather);
 #if CONFIG_IDF_TARGET_ESP32S31
         apps += std::string(" / ") + text(TextId::Xiaohongshu);
 #endif
         draw_item(SETTINGS_APPS, text(TextId::AppSettings), apps);
         draw_item(SETTINGS_EPD_DIAGNOSTICS, text(TextId::EpdDiagnostics), text(TextId::EpdDiagnosticsDetail));
+#if CONFIG_IDF_TARGET_ESP32S31
+        draw_item(SETTINGS_LABORATORY, text(TextId::Laboratory), text(TextId::Emulator));
+#endif
         RssCacheInfo rss_cache = rss_cache_info();
         char rss_detail[64] = {};
         std::snprintf(rss_detail, sizeof(rss_detail), "%u %s, %s",

@@ -1,5 +1,5 @@
 #include "map/AmapClient.h"
-#include "weread/WereadJson.h"
+#include "utils/Json.h"
 #include <cmath>
 #include <cstdlib>
 
@@ -7,7 +7,7 @@ namespace {
 std::string field(std::string_view object, const char *name)
 {
     std::string_view raw; std::string value;
-    if (weread::json::member(object, name, &raw)) weread::json::string(raw, &value);
+    if (app_json::member(object, name, &raw)) app_json::string(raw, &value);
     return value;
 }
 bool point(const std::string &text, double &lon, double &lat)
@@ -44,13 +44,13 @@ AmapSearchResult AmapClient::parse_location_response(std::string_view body, bool
         place.address = "IP city estimate";
     } else {
         std::string_view regeo;
-        if (!weread::json::member(body,"regeocode",&regeo)) {
+        if (!app_json::member(body,"regeocode",&regeo)) {
             result.error = "Invalid location response"; return result;
         }
         place.address = field(regeo,"formatted_address");
         if (place.address.empty()) { result.error = "Address unavailable"; return result; }
         std::string_view component;
-        weread::json::member(regeo,"addressComponent",&component);
+        app_json::member(regeo,"addressComponent",&component);
         place.name = field(component,"district") + field(component,"township");
         if (place.name.empty()) place.name = place.address;
         place.longitude = lon; place.latitude = lat;
@@ -73,10 +73,10 @@ AmapSearchResult AmapClient::parse_search_response(std::string_view body)
         return result;
     }
     std::string_view places;
-    if (!weread::json::member(body, "pois", &places) || places.empty() || places.front() != '[') {
+    if (!app_json::member(body, "pois", &places) || places.empty() || places.front() != '[') {
         result.error = "Invalid search response"; return result;
     }
-    weread::json::ObjectIterator iterator(places);
+    app_json::ObjectIterator iterator(places);
     std::string_view poi;
     for (int i = 0; i < 10 && iterator.next(&poi); ++i) {
         AmapPlace place; place.name = field(poi, "name");

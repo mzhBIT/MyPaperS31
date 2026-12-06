@@ -542,6 +542,7 @@ bool TextRenderer::begin(const ReaderTextStyle &style)
                    _style.glyph_pool_initial_bytes != style.glyph_pool_initial_bytes ||
                    _style.allow_glyph_pool_growth != style.allow_glyph_pool_growth ||
                    _style.glyph_pool_owner != style.glyph_pool_owner ||
+                   _style.retry_glyph_load_failures != style.retry_glyph_load_failures ||
                    _style.share_font_stream != style.share_font_stream ||
                    _style.font_stream_windows != style.font_stream_windows;
     if (!changed && (_ft_ready || _bin_ready)) return true;
@@ -1607,7 +1608,9 @@ const TextRenderer::Glyph *TextRenderer::getGlyph(uint32_t codepoint)
                 return &_glyph_cache.back();
             }
         }
-        if (std::find(_missing_codepoints.begin(), _missing_codepoints.end(), codepoint) == _missing_codepoints.end()) {
+        // Shared UI faces can outlive transient SD or allocation failures.
+        if (!_style.retry_glyph_load_failures &&
+            std::find(_missing_codepoints.begin(), _missing_codepoints.end(), codepoint) == _missing_codepoints.end()) {
             _missing_codepoints.push_back(codepoint);
         }
         return nullptr;

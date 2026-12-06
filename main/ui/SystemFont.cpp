@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <strings.h>
 #include <nvs.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -31,11 +32,14 @@ struct Bank {
     int px = 0;
     uint32_t revision = UINT32_MAX;
     TextRenderer primary, builtin, fallback;
-    bool primary_ok = false, builtin_ok = false, fallback_tried = false, fallback_ok = false;
+    bool primary_ok = false, builtin_ok = false, fallback_ok = false;
+    int64_t retry_faces_at = 0;
+    int64_t retry_fallback_at = 0;
     void clear() {
         primary.end(); builtin.end(); fallback.end();
         px = 0; revision = UINT32_MAX; last_used = 0;
-        primary_ok = builtin_ok = fallback_tried = fallback_ok = false;
+        primary_ok = builtin_ok = fallback_ok = false;
+        retry_faces_at = retry_fallback_at = 0;
     }
 };
 // The shelf has fixed roles plus scaled buttons/navigation/dialogs. Eight banks
@@ -45,6 +49,7 @@ std::array<Bank, 12> banks;
 uint32_t bank_tick = 0;
 constexpr size_t UI_GLYPH_POOL_BUDGET = 768 * 1024;
 constexpr int UI_GLYPH_POOL_INITIAL = 8 * 1024;
+constexpr int64_t FONT_OPEN_RETRY_US = 2 * 1000 * 1000;
 size_t pool_bytes() {
     size_t total=0;
     for (const auto &b : banks)
@@ -113,29 +118,42 @@ ReaderTextStyle style(const std::string &path, int px, Bank *owner=nullptr, bool
     result.glyph_pool_owner = owner;
     result.font_stream_windows = 4; // 64 KiB UI stream cache.
     result.share_font_stream = true; // One file/cache per font, across sizes.
+    result.retry_glyph_load_failures = true;
     return result;
+}
+void open_ui_faces(Bank &b) {
+    const bool use_builtin = embedded_font::matches(selected_path.c_str());
+    if (!b.primary_ok && (use_builtin || font_file(selected_path)) &&
+        make_pool_room(&b, UI_GLYPH_POOL_INITIAL)) {
+        b.primary_ok = b.primary.begin(style(use_builtin ? embedded_font::path : selected_path, b.px, &b));
+        if (!b.primary_ok) b.primary.end();
+    }
+    if (!use_builtin && !b.builtin_ok && make_pool_room(&b, UI_GLYPH_POOL_INITIAL)) {
+        b.builtin_ok = b.builtin.begin(style(embedded_font::path, b.px, &b, true));
+        if (!b.builtin_ok) b.builtin.end();
+    }
+    b.retry_faces_at = b.primary_ok && (use_builtin || b.builtin_ok)
+        ? 0 : esp_timer_get_time() + FONT_OPEN_RETRY_US;
 }
 Bank &bank(int px) {
     initialize();
     px = px > 0 ? std::max(8, std::min(system_font::max_size * 2, px)) : size_px;
-    for (auto &b : banks) if (b.px == px && b.revision == revision) { b.last_used = ++bank_tick; return b; }
+    for (auto &b : banks) {
+        if (b.px != px || b.revision != revision) continue;
+        b.last_used = ++bank_tick;
+        if (b.retry_faces_at && esp_timer_get_time() >= b.retry_faces_at) open_ui_faces(b);
+        return b;
+    }
     Bank *slot = &*std::min_element(banks.begin(), banks.end(),
         [](const Bank &a, const Bank &b) { return a.last_used < b.last_used; });
     for (auto &b : banks) if (b.px == 0 || b.revision != revision) { slot = &b; break; }
     // Release all faces, including a previously used SD fallback. Resetting
     // only primary left an unused fallback's file descriptor pinned.
     slot->clear();
-    make_pool_room(slot, 2*UI_GLYPH_POOL_INITIAL);
     slot->px = px;
     slot->last_used = ++bank_tick;
     slot->revision = revision;
-    slot->fallback_tried = slot->fallback_ok = false;
-    const std::string resolved = embedded_font::matches(selected_path.c_str()) || !font_file(selected_path)
-        ? embedded_font::path : selected_path;
-    slot->primary_ok = slot->primary.begin(style(resolved, px, slot));
-    slot->builtin_ok = false;
-    if (!slot->primary_ok || resolved != embedded_font::path)
-        slot->builtin_ok = slot->builtin.begin(style(embedded_font::path, px, slot, true));
+    open_ui_faces(*slot);
     return *slot;
 }
 TextRenderer *face_for(Bank &b, uint32_t cp) {
@@ -143,8 +161,7 @@ TextRenderer *face_for(Bank &b, uint32_t cp) {
     if (b.builtin_ok && b.builtin.hasGlyph(cp)) return &b.builtin;
     // The UI subset cannot cover arbitrary filenames/messages. Open one
     // complete SD font lazily and use it only for missing codepoints.
-    if (!b.fallback_tried) {
-        b.fallback_tried = true;
+    if (!b.fallback_ok && esp_timer_get_time() >= b.retry_fallback_at) {
         auto fonts = scan_fonts();
         auto preferred = std::find(fonts.begin(), fonts.end(), "/sdcard/fonts/pingxianzhensong.ttf");
         if (preferred == fonts.end()) preferred = std::find(fonts.begin(), fonts.end(), "/sdcard/fonts/Hei.ttf");
@@ -155,6 +172,10 @@ TextRenderer *face_for(Bank &b, uint32_t cp) {
                 b.fallback_ok = true;
                 break;
             }
+        }
+        if (!b.fallback_ok) {
+            b.fallback.end();
+            b.retry_fallback_at = esp_timer_get_time() + FONT_OPEN_RETRY_US;
         }
     }
     if (b.fallback_ok && b.fallback.hasGlyph(cp)) return &b.fallback;
