@@ -16,6 +16,25 @@ menu "MyPaperS31 optional hardware"
         help
             Probe NT26 with AT at normal system boot. Hide 4G/SIM options if
             absent; start the full data connection only when 4G is selected.
+
+    config MYPAPER_S31_CELLULAR_WAKE
+        bool "Experimental NT26 light-sleep wake on GPIO3"
+        depends on MYPAPER_S31_CELLULAR && !PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP
+        default n
+        help
+            Leave a registered external SIM reachable in light sleep. GPIO3
+            SRDY wakes the MCU to check for voice calls and incoming SMS.
+            Verify that the NT26 firmware signals these events before enabling
+            on production boards. The modem remains powered in standby.
+
+    config MYPAPER_S31_CELLULAR_STANDBY_ACTIVE_TEST
+        bool "Test normal cellular processing with the standby screen"
+        depends on MYPAPER_S31_CELLULAR_WAKE
+        default n
+        help
+            Keep the CPU and cellular worker running with their normal
+            polling while the standby screen is shown. Use this only to
+            compare incoming call latency against light sleep.
 endmenu
 
 menu "MyPaperS31 touch mapping"

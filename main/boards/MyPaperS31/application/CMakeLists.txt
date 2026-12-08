@@ -3,17 +3,18 @@ list(REMOVE_ITEM srcs
     "boards/MyPaperP4/BoardP4.cpp"
     "frontlight/frontlight.cpp"
     "usb/usb_modem_probe.c"
-    "modem/ml307_sms.cpp"
+    "modem/ml307_sms.cpp" "activities/PhoneActivity.cpp"
     "audio/audio_radio.c" "audio/m5_i2c_codec_ctrl.cpp")
 list(TRANSFORM srcs PREPEND "${CMAKE_CURRENT_LIST_DIR}/../../../")
-list(APPEND srcs "../BoardS31.cpp" "../FrontlightS31.cpp" "../UnavailableHardware.cpp" "../KeysS31.cpp" "../AccelerometerS31.cpp" "../StandbyS31.cpp" "../UsbAudioPort.cpp"
+list(APPEND srcs "../BoardS31.cpp" "../FrontlightS31.cpp" "../UnavailableHardware.cpp" "../KeysS31.cpp" "../AccelerometerS31.cpp" "../StandbyS31.cpp" "../UsbAudioPort.cpp" "../VibrationS31.cpp"
                 "../../../audio/audio_radio_s31.cpp" "../../../audio/file_duration.cpp"
                 "../../../input/S31TouchSampler.cpp")
 # Dependency discovery runs before Kconfig; REQUIRES must remain unconditional.
 # Optional hardware implementation sources are excluded below; unused driver
 # functions are discarded by the linker and never initialized at runtime.
 if(CONFIG_MYPAPER_S31_CELLULAR)
-    list(APPEND srcs "../cellular/CellularS31.cpp" "../cellular/uart_eth_modem.cc")
+    list(APPEND srcs "../cellular/CellularS31.cpp" "../cellular/uart_eth_modem.cc"
+                    "../cellular/PhoneCallS31.cpp" "../cellular/SmsS31.cpp" "../cellular/SmsArchiveS31.cpp" "../../../activities/PhoneActivityS31.cpp")
 endif()
 if(CONFIG_MYPAPER_S31_CAMERA)
     list(APPEND srcs "../camera/CameraS31.cpp" "../camera/PhotoStorage.cpp" "../../../activities/CameraActivity.cpp")

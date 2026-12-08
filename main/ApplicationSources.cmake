@@ -8,6 +8,7 @@ set(srcs
     "usb/usb_msc_mode.cpp"
     "usb/usb_modem_probe.c"
     "modem/ml307_sms.cpp"
+    "modem/SmsPdu.cpp"
     "time/time_basis.cpp"
     "time/network_time.cpp"
     "input/adc_keys.cpp"

@@ -14,6 +14,8 @@
 #include <lgfx/utility/lgfx_miniz.h>
 #include <nvs.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <mutex>
 #include <new>
@@ -114,13 +116,14 @@ bool unpack_gzip(Response &response)
     return true;
 }
 
-Response get(const Config &config, const std::string &authorization, const std::string &path, const Job &job)
+Response get(const Config &config, const std::string &authorization, const std::string &path,
+             const Job &job, int timeout_ms = 6500)
 {
     Response response;
     const std::string url = "https://" + config.host + path;
     esp_http_client_config_t options{};
     options.url = url.c_str();
-    options.timeout_ms = 6500;
+    options.timeout_ms = timeout_ms;
     options.buffer_size = 2048;
     options.buffer_size_tx = 1024;
     options.crt_bundle_attach = esp_crt_bundle_attach;
@@ -199,7 +202,20 @@ void fetch(Work &work, const std::string &authorization)
                                   location + endpoint.limit, job);
         if (response.error == Error::None && endpoint.parse(response.body(), job.forecast)) continue;
         job.error = response.error == Error::None ? Error::Service : response.error;
-        if (job.error == Error::Credentials || job.error == Error::Quota || job.error == Error::Network) break;
+        if (job.error == Error::Credentials || job.error == Error::Quota || job.error == Error::Network) return;
+    }
+
+    if (!job.cancelled.load() && job.forecast.available()) {
+        // The air quality endpoint accepts at most two fractional digits.
+        char coordinates[32];
+        std::snprintf(coordinates, sizeof(coordinates), "%.2f/%.2f",
+                      std::strtod(job.place.latitude.c_str(), nullptr),
+                      std::strtod(job.place.longitude.c_str(), nullptr));
+        const auto response = get(work.config, authorization,
+            std::string("/airquality/v1/current/") + coordinates + "?lang=" + work.language, job, 3500);
+        if (response.error == Error::None) job.forecast.air_quality = parse_air_quality(response.body());
+        if (job.forecast.air_quality.empty() && !job.cancelled.load())
+            ESP_LOGI(tag, "air quality unavailable: error=%d", int(response.error));
     }
 }
 

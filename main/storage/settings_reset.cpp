@@ -83,5 +83,9 @@ esp_err_t settings_restore_defaults()
     }
     const esp_err_t ringtone_result = clear_preferences("phone", "ringtone");
     if (ringtone_result != ESP_OK) return ringtone_result;
+    const esp_err_t vibration_result = clear_preferences("phone", "vibrate");
+    if (vibration_result != ESP_OK) return vibration_result;
+    const esp_err_t sms_tone_result = clear_preferences("phone", "sms_tone");
+    if (sms_tone_result != ESP_OK) return sms_tone_result;
     return verify_credentials_erased();
 }

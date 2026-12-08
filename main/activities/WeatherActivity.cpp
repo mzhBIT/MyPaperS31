@@ -62,11 +62,11 @@ void left(const std::string &label, int x, int y, int px, int max_width)
 
 int label_px() { return std::clamp(system_font::pixel_size(), 24, 36); }
 
-void begin_page()
+void begin_page(epd_mode_t mode = epd_mode_t::epd_text)
 {
     M5.Display.startWrite();
     M5.Display.setDither(false);
-    M5.Display.setEpdMode(epd_mode_t::epd_text);
+    M5.Display.setEpdMode(mode);
     M5.Display.fillScreen(TFT_WHITE);
 }
 void end_page()
@@ -305,6 +305,7 @@ private:
     int _selected = 0;
     size_t _hour_start = 0;
     bool _dirty = true, _details = false, _shown = false;
+    bool _first_draw = true;
     bool _closing = false, _return_home = false;
 
     int action_y() const { return M5.Display.height() - 72; }
@@ -358,6 +359,7 @@ private:
         } else if (job->forecast.available()) {
             auto &fresh = job->forecast;
             if (std::isfinite(fresh.now.temperature)) _forecast.now = std::move(fresh.now);
+            _forecast.air_quality = std::move(fresh.air_quality);
             if (fresh.hours_used) {
                 _forecast.hours = std::move(fresh.hours);
                 _forecast.hours_used = fresh.hours_used;
@@ -446,14 +448,23 @@ private:
         const auto &now = _forecast.now;
         const int hero_end = hourly_y();
         centered(_place.name, w / 2, header + 42, px + 8, w - 2 * pad);
-        icon(now.icon, w / 4, (header + hero_end) / 2 + 20, 96);
-        centered(number(now.temperature, "°"), 5 * w / 8, (header + hero_end) / 2 + 14, 96, w / 2);
-        centered(now.text.empty() ? "--" : now.text, 5 * w / 8, hero_end - 82, px, w / 2);
+        const int icon_x = w / 3, temperature_x = w - icon_x;
+        const int summary_width = temperature_x - icon_x - pad;
+        const int caption_y = hero_end - 82;
+        const int value_y = caption_y - 72;
+        icon(now.icon, icon_x, value_y, 96);
+        centered(number(now.temperature, "°"), temperature_x, value_y, 96, summary_width);
+
         if (_forecast.days_used) {
             const auto &day = _forecast.days[0];
-            centered(std::string(text(TextId::WeatherLow)) + " " + number(day.low, "°") + "    " +
-                text(TextId::WeatherHigh) + " " + number(day.high, "°"), w / 2, hero_end - 35, px, w - 2 * pad);
+            centered(number(day.low, "°") + " / " + number(day.high, "°"),
+                     icon_x, caption_y, px, summary_width);
         }
+        const int detail_y = hero_end - 34;
+        centered(now.text.empty() ? "--" : now.text, icon_x, detail_y, px, summary_width);
+        centered(std::string(text(TextId::WeatherAir)) + " " +
+                     (_forecast.air_quality.empty() ? "--" : _forecast.air_quality),
+                 temperature_x, detail_y, px, summary_width);
 
         M5.Display.drawFastHLine(pad, hero_end, w - 2 * pad, TFT_BLACK);
         left(text(TextId::WeatherHourly), pad, hero_end + 27, px, w - 2 * pad);
@@ -535,7 +546,7 @@ private:
     void draw()
     {
         const int w = M5.Display.width();
-        begin_page();
+        begin_page(std::exchange(_first_draw, false) ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
         draw_header(text(_results.empty() ? TextId::Weather : TextId::WeatherCity));
         if (!_results.empty()) draw_cities(w);
         else if (_forecast.available()) {

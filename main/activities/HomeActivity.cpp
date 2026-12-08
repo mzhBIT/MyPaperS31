@@ -19,6 +19,9 @@
 #include "activities/WifiTransferActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/XhsReaderActivity.h"
+#if CONFIG_MYPAPER_S31_CELLULAR
+#include "modem/cellular_network.h"
+#endif
 #endif
 #include "recent_books.h"
 #include "renderer/CoverThumbnail.h"
@@ -78,9 +81,13 @@ static void go_settings(){ launch_settings(); }
 static void go_music()   { launch_music(); }
 static void go_deepseek(){ launch_deepseek(); }
 static void go_map()     { launch_map(); }
-#if !CONFIG_IDF_TARGET_ESP32S31
+#if !CONFIG_IDF_TARGET_ESP32S31 || CONFIG_MYPAPER_S31_CELLULAR
 static void go_sms()     { launch_sms(); }
+#endif
+#if !CONFIG_IDF_TARGET_ESP32S31
 static void go_phone()   { launch_phone(); }
+#elif CONFIG_MYPAPER_S31_CELLULAR
+static void go_phone()   { launch_s31_phone(); }
 #endif
 static void go_calculator() { launch_calculator(); }
 #if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CAMERA
@@ -110,6 +117,12 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Calculator, go_calculator},
 #if CONFIG_IDF_TARGET_ESP32S31
         {ui_locale::TextId::Xiaohongshu, launch_xhs_reader},
+#if CONFIG_MYPAPER_S31_CELLULAR
+        {ui_locale::TextId::Phone, go_phone},
+        {ui_locale::TextId::Messages, go_sms},
+#else
+        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
+#endif
 #if CONFIG_MYPAPER_S31_CAMERA
         {ui_locale::TextId::Camera, go_camera},
 #else
@@ -122,9 +135,6 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr},
-#if CONFIG_IDF_TARGET_ESP32S31
-        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
-#endif
     },
 };
 static int g_page = 0;
@@ -160,6 +170,11 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Calculator,
 #if CONFIG_IDF_TARGET_ESP32S31
         HomeIconId::Xiaohongshu,
+#if CONFIG_MYPAPER_S31_CELLULAR
+        HomeIconId::Phone, HomeIconId::Messages,
+#else
+        HomeIconId::Count, HomeIconId::Count,
+#endif
 #if CONFIG_MYPAPER_S31_CAMERA
         HomeIconId::Camera,
 #else
@@ -171,22 +186,41 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Count, HomeIconId::Count,
         HomeIconId::Count, HomeIconId::Count, HomeIconId::Count, HomeIconId::Count,
         HomeIconId::Count,
-#if CONFIG_IDF_TARGET_ESP32S31
-        HomeIconId::Count, HomeIconId::Count,
-#endif
     },
 };
 
 static void configure_optional_apps() {
-#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CAMERA
+#if CONFIG_IDF_TARGET_ESP32S31
+#if CONFIG_MYPAPER_S31_CELLULAR
+    const bool has_cellular = cellular_network_available();
+    if (has_cellular) {
+        const auto swap_tiles = [](HomeIconId first_page_icon, HomeIconId second_page_icon) {
+            const auto first = std::find(g_icons[0], g_icons[0] + MENU_CNT, first_page_icon);
+            const auto second = std::find(g_icons[1], g_icons[1] + MENU_CNT, second_page_icon);
+            if (first == g_icons[0] + MENU_CNT || second == g_icons[1] + MENU_CNT) return;
+
+            std::swap(g_menu[0][first - g_icons[0]], g_menu[1][second - g_icons[1]]);
+            std::iter_swap(first, second);
+        };
+        swap_tiles(HomeIconId::Clock, HomeIconId::Phone);
+        swap_tiles(HomeIconId::Transfer, HomeIconId::Messages);
+    }
+#endif
     // Keep actions/icons aligned and pack every visible item at the front.
     // Both drawing and hit testing use this same contiguous menu array.
     for (int page = 0; page < HOME_PAGE_CNT; ++page) {
         int visible = 0;
         for (int index = 0; index < MENU_CNT; ++index) {
             if (!g_menu[page][index].action) continue;
+#if CONFIG_MYPAPER_S31_CAMERA
             if (g_menu[page][index].text_id == ui_locale::TextId::Camera &&
                 !mypaper::board::s31::camera::available()) continue;
+#endif
+#if CONFIG_MYPAPER_S31_CELLULAR
+            const auto id = g_menu[page][index].text_id;
+            if ((id == ui_locale::TextId::Phone || id == ui_locale::TextId::Messages) &&
+                !has_cellular) continue;
+#endif
             g_menu[page][visible] = g_menu[page][index];
             g_icons[page][visible++] = g_icons[page][index];
         }

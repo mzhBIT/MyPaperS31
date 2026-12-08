@@ -15,11 +15,15 @@
 
 #include "audio/audio_radio.h"
 #include "audio/S31Microphone.h"
+#include "audio/S31CallAudio.h"
 #include "wifi/wifi_setting.h"
 #include "audio/file_duration.h"
 #include "audio/usb_audio_output.h"
 #include "audio/S31UsbPcm.h"
 #include "boards/MyPaperS31/Pins.h"
+#if CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/PhoneCallS31.h"
+#endif
 
 #include "esp_ae_bit_cvt.h"
 #include "esp_ae_ch_cvt.h"
@@ -111,6 +115,7 @@ constexpr uint8_t PCA_PORT0_CONFIG = 0x06;
 constexpr uint8_t PCA_PORT1_OUTPUT = 0x03;
 constexpr uint8_t PCA_PORT1_CONFIG = 0x07;
 constexpr uint8_t PCA_PA_MASK = 1u << (pins::pa_enable_io & 7);
+constexpr uint8_t PCA_CALL_ROUTE_MASK = 1u << pins::cellular_audio_select_io;
 constexpr uint8_t PCA_BT_POWER_MASK = 1u << (pins::bt_power_io & 7);
 
 constexpr unsigned CODEC_DMA_DESC_NUM = 6;
@@ -121,9 +126,13 @@ std::atomic<int> s_state{AUDIO_PLAYBACK_IDLE};
 std::atomic<int> s_volume{30};
 std::atomic<int> s_usb_volume{20};
 std::atomic<bool> s_force_speaker{false}, s_active_usb{false}, s_usb_loss_pause{false};
+std::atomic<bool> s_ringtone_requested{false}, s_ringtone_playback{false};
 std::atomic<uint32_t> s_active_rate{DEFAULT_OUTPUT_RATE};
 std::atomic<uint64_t> s_played_time_us{0};
 std::mutex s_backend_mutex;
+std::mutex s_pa_mutex;
+std::atomic<bool> s_call_audio{false};
+std::atomic<bool> s_speaker_restore_pending{false};
 std::mutex s_pcm_mutex; // Format/conversion/write and route changes share this barrier.
 uint8_t *s_pcm_workspace=nullptr; // One PSRAM chunk, owned under s_pcm_mutex.
 uint8_t s_usb_channels = 2, s_usb_bits = 16;
@@ -219,8 +228,21 @@ bool pca_output_bit(uint8_t output_reg, uint8_t config_reg, uint8_t mask, bool h
     return true;
 }
 
+// The caller holds s_pa_mutex. Silence the amplifier before moving the switch.
+bool restore_speaker_locked()
+{
+    const bool muted = pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, false);
+    const bool restored = muted &&
+        pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_CALL_ROUTE_MASK, false);
+    s_speaker_restore_pending.store(!restored);
+    return restored;
+}
+
 void pa_set(bool on)
 {
+    std::lock_guard<std::mutex> route(s_pa_mutex);
+    if (s_call_audio.load() || s_speaker_restore_pending.load() ||
+        (on && s_ringtone_playback.load() && !s_ringtone_requested.load())) return;
     const bool ok = on ? m5::In_I2C.bitOn(pins::io_address, PCA_PORT0_OUTPUT,
                                           PCA_PA_MASK, 100000)
                        : m5::In_I2C.bitOff(pins::io_address, PCA_PORT0_OUTPUT,
@@ -232,12 +254,17 @@ void pa_set(bool on)
     }
 }
 
+bool force_speaker_output()
+{
+    return s_force_speaker.load() || s_ringtone_playback.load();
+}
+
 // USB Host is optional: charger/PC VBUS and unavailable devices must never
 // prevent the speaker path from starting. Called under s_lock (or at init).
 esp_err_t ensure_usb_host()
 {
     std::lock_guard<std::mutex> lifecycle(s_usb_lifecycle_mutex);
-    if (s_force_speaker.load() || s_output_mode.load()==AUDIO_OUTPUT_SPEAKER)
+    if (force_speaker_output() || s_output_mode.load()==AUDIO_OUTPUT_SPEAKER)
         return ESP_ERR_NOT_SUPPORTED;
     s_usb_retry_ms.store(uint32_t(esp_timer_get_time()/1000));
     const esp_err_t result=usb_audio_output_init();
@@ -259,7 +286,7 @@ void finish_usb_host()
 // converters cannot render with one rate and submit to another sink.
 esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
 {
-    const bool want_usb = !manual_speaker_fallback && !s_force_speaker.load() &&
+    const bool want_usb = !manual_speaker_fallback && !force_speaker_output() &&
         s_output_mode.load() != AUDIO_OUTPUT_SPEAKER && usb_audio_output_is_connected();
     if (want_usb) {
         const uint8_t preferred=s31_usb_pcm::valid_bits(s_source_pcm_bits) ? s_source_pcm_bits : 16;
@@ -289,7 +316,7 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
         ESP_LOGI(TAG,"output USB: %u Hz %u ch %u bit",unsigned(rate),channels,bits);
         return ESP_OK;
     }
-    if (s_output_mode.load()==AUDIO_OUTPUT_USB && !s_force_speaker.load() &&
+    if (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output() &&
         !manual_speaker_fallback) return ESP_ERR_NOT_FOUND;
     if (s_usb_streaming) usb_audio_output_stop();
     s_usb_streaming=false;
@@ -1566,6 +1593,7 @@ bool join_worker_locked()
           usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
           s_source_pcm_bits=16; }
         (void)xSemaphoreTake(s_exited, 0);
+        s_ringtone_playback.store(false);
         s_stop.store(false);
         s_pause.store(false);
         return true;
@@ -1577,6 +1605,7 @@ bool join_worker_locked()
         return false;
     }
     s_worker = nullptr;
+    s_ringtone_playback.store(false);
     { std::lock_guard<std::mutex> pcm(s_pcm_mutex);
       usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
       s_source_pcm_bits=16; }
@@ -1801,6 +1830,11 @@ extern "C" {
 
 static esp_err_t initialize_audio(bool use_usb)
 {
+    if (s_call_audio.load()) return ESP_ERR_INVALID_STATE;
+    if (s_speaker_restore_pending.load()) {
+        std::lock_guard<std::mutex> route(s_pa_mutex);
+        if (!restore_speaker_locked()) return ESP_FAIL;
+    }
     if (s_initialized.load()) return ESP_OK;
     ensure_sync();
     load_settings();
@@ -1844,9 +1878,13 @@ esp_err_t audio_radio_play(const char *url)
     if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))) return ESP_ERR_INVALID_ARG;
     const esp_err_t init = audio_radio_init();
     if (init != ESP_OK) return init;
-    if (s_output_mode.load()==AUDIO_OUTPUT_USB && !s_force_speaker.load())
+    if (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output())
         usb_audio_output_wait_connected(1500);
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_call_audio.load()) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!join_worker_locked()) {
         xSemaphoreGive(s_lock);
         return ESP_FAIL;
@@ -1886,15 +1924,16 @@ esp_err_t audio_radio_play(const char *url)
     return result == ESP_GMF_ERR_OK ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t audio_radio_play_file(const char *path)
+static esp_err_t play_file(const char *path, bool ringtone)
 {
     if (path == nullptr) return ESP_ERR_INVALID_ARG;
+    if (ringtone && !s_ringtone_requested.load()) return ESP_ERR_INVALID_STATE;
     const esp_audio_simple_dec_type_t type = type_from_path(path);
     if (type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) return ESP_ERR_NOT_SUPPORTED;
 
-    esp_err_t err = audio_radio_init();
+    const auto err = audio_radio_init();
     if (err != ESP_OK) return err;
-    if (s_output_mode.load()==AUDIO_OUTPUT_USB && !s_force_speaker.load())
+    if (!ringtone && s_output_mode.load() == AUDIO_OUTPUT_USB && !force_speaker_output())
         usb_audio_output_wait_connected(1500);
 
     FILE *file = fopen(path, "rb");
@@ -1920,12 +1959,21 @@ esp_err_t audio_radio_play_file(const char *path)
     job->size = (uint32_t)size;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!join_worker_locked()) {
+    const bool cancelled = s_call_audio.load() || (ringtone && !s_ringtone_requested.load());
+    if (cancelled || !join_worker_locked()) {
         xSemaphoreGive(s_lock);
         fclose(file);
         delete job;
-        return ESP_FAIL;
+        return cancelled ? ESP_ERR_INVALID_STATE : ESP_FAIL;
     }
+    if (ringtone && !s_ringtone_requested.load()) {
+        s_state.store(AUDIO_PLAYBACK_STOPPED);
+        xSemaphoreGive(s_lock);
+        fclose(file);
+        delete job;
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ringtone_playback.store(ringtone);
     s_played_frames.store(0);
     s_played_time_us.store(0);
     s_duration_ms.store(0);
@@ -1935,7 +1983,7 @@ esp_err_t audio_radio_play_file(const char *path)
     {
         std::lock_guard<std::mutex> pcm(s_pcm_mutex);
         const esp_err_t route=select_sink_locked();
-        if (route!=ESP_OK && (s_output_mode.load()==AUDIO_OUTPUT_USB && !s_force_speaker.load())) {
+        if (route!=ESP_OK && (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output())) {
             s_state.store(AUDIO_PLAYBACK_ERROR); xSemaphoreGive(s_lock);
             fclose(file); delete job; return route;
         }
@@ -1944,6 +1992,7 @@ esp_err_t audio_radio_play_file(const char *path)
     const BaseType_t created = xTaskCreate(worker_task, "s31_audio", WORKER_STACK_BYTES,
                                            job, WORKER_PRIORITY, &handle);
     if (created != pdPASS) {
+        s_ringtone_playback.store(false);
         s_state.store(AUDIO_PLAYBACK_ERROR);
         xSemaphoreGive(s_lock);
         fclose(file);
@@ -1951,10 +2000,15 @@ esp_err_t audio_radio_play_file(const char *path)
         return ESP_ERR_NO_MEM;
     }
     s_worker = handle;
-    queue_duration(path);
+    if (!ringtone) queue_duration(path);
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "playing %s (%u bytes, type %d)", path, (unsigned)size, (int)type);
     return ESP_OK;
+}
+
+esp_err_t audio_radio_play_file(const char *path)
+{
+    return play_file(path, false);
 }
 
 esp_err_t audio_radio_play_default(void)
@@ -2050,8 +2104,11 @@ esp_err_t audio_radio_get_file_timing(uint32_t *elapsed_ms, uint32_t *duration_m
 esp_err_t audio_radio_set_volume(int volume)
 {
     if (volume < 0 || volume > 100) return ESP_ERR_INVALID_ARG;
+#if CONFIG_MYPAPER_S31_CELLULAR
+    if (pins::phone::call_volume() >= 0) return pins::phone::set_call_volume(volume);
+#endif
     load_settings();
-    const bool usb=!s_force_speaker.load() && (s_active_usb.load() ||
+    const bool usb=!force_speaker_output() && (s_active_usb.load() ||
         (!s_initialized.load() && s_output_mode.load()==AUDIO_OUTPUT_USB));
     if (usb) {
         s_usb_volume.store(volume);
@@ -2064,8 +2121,12 @@ esp_err_t audio_radio_set_volume(int volume)
 
 int audio_radio_get_volume(void)
 {
+#if CONFIG_MYPAPER_S31_CELLULAR
+    const int call_volume = pins::phone::call_volume();
+    if (call_volume >= 0) return call_volume;
+#endif
     load_settings();
-    return !s_force_speaker.load() && (s_active_usb.load() ||
+    return !force_speaker_output() && (s_active_usb.load() ||
         (!s_initialized.load() && s_output_mode.load()==AUDIO_OUTPUT_USB)) ? s_usb_volume.load() : s_volume.load();
 }
 
@@ -2130,7 +2191,7 @@ void audio_radio_service_output(void)
     ensure_sync();
     if (xSemaphoreTake(s_lock,0)!=pdTRUE) return;
     const uint32_t now=uint32_t(esp_timer_get_time()/1000);
-    if (!s_force_speaker.load() && s_output_mode.load()!=AUDIO_OUTPUT_SPEAKER &&
+    if (!force_speaker_output() && s_output_mode.load()!=AUDIO_OUTPUT_SPEAKER &&
         (s_usb_retry_ms.load()==0 || now-s_usb_retry_ms.load()>=5000))
         (void)ensure_usb_host();
     if (s_initialized.load()) {
@@ -2141,7 +2202,7 @@ void audio_radio_service_output(void)
             pa_set(false);
             ESP_LOGI(TAG,"USB unplugged: playback paused");
         }
-        if (connected && !s_force_speaker.load() && s_output_mode.load()!=AUDIO_OUTPUT_SPEAKER) {
+        if (connected && !force_speaker_output() && s_output_mode.load()!=AUDIO_OUTPUT_SPEAKER) {
             std::lock_guard<std::mutex> pcm(s_pcm_mutex);
             // Driver disconnect may occur before the PCM sink sees it.
             if (s_usb_loss_pause.load()) s_usb_streaming=false;
@@ -2205,6 +2266,73 @@ void *audio_radio_get_player(void)
 }
 
 }  // extern "C"
+
+namespace s31_call_audio {
+void request_ringtone(bool enabled)
+{
+    s_ringtone_requested.store(enabled);
+}
+
+esp_err_t play_ringtone(const char *path)
+{
+    return play_file(path, true);
+}
+
+void stop_ringtone()
+{
+    if (!s_ringtone_playback.load()) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_ringtone_playback.load()) {
+        pa_set(false);
+        const bool stopped = join_worker_locked();
+        s_state.store(stopped ? AUDIO_PLAYBACK_STOPPED : AUDIO_PLAYBACK_ERROR);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t start()
+{
+    std::unique_lock<std::mutex> backend(s_backend_mutex, std::defer_lock);
+    const auto deadline = esp_timer_get_time() + 500000;
+    while (!backend.try_lock()) {
+        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (s_call_audio.load()) return ESP_ERR_INVALID_STATE;
+    // Playback starts that already passed audio_radio_init() can still be
+    // waiting on s_lock. Set the route before releasing that semaphore.
+    const bool initialized = s_initialized.load();
+    if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    esp_err_t result = ESP_FAIL;
+    pa_set(false);
+    if (!initialized || join_worker_locked()) {
+        if (initialized) s_state.store(AUDIO_PLAYBACK_STOPPED);
+        std::lock_guard<std::mutex> route(s_pa_mutex);
+        if (pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, false) &&
+            pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_CALL_ROUTE_MASK, true) &&
+            pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, true)) {
+            s_speaker_restore_pending.store(false);
+            s_call_audio.store(true);
+            result = ESP_OK;
+        } else {
+            restore_speaker_locked();
+        }
+    }
+    if (s_lock) xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "NT26 call audio start: %s", esp_err_to_name(result));
+    return result;
+}
+
+esp_err_t stop()
+{
+    std::lock_guard<std::mutex> route(s_pa_mutex);
+    bool restored = false;
+    for (int attempt = 0; attempt < 3 && !restored; ++attempt) restored = restore_speaker_locked();
+    s_call_audio.store(false);
+    ESP_LOGI(TAG, "NT26 call audio restore: %s", restored ? "speaker path" : "failed");
+    return restored ? ESP_OK : ESP_FAIL;
+}
+} // namespace s31_call_audio
 
 namespace s31_microphone {
 

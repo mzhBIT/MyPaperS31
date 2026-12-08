@@ -1,9 +1,13 @@
 #include "activities/SmsActivity.h"
 
-#include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/StatusBarActivity.h"
 #include "activities/TextInputActivity.h"
 #include "modem/ml307_sms.h"
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/SmsArchiveS31.h"
+#include "boards/MyPaperS31/cellular/SmsS31.h"
+#endif
 #include "time/time_basis.h"
 #include "ui/SystemFont.h"
 #include "ui/HeaderLayout.h"
@@ -20,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <utility>
@@ -34,7 +39,7 @@
 namespace {
 
 constexpr const char *TAG = "SMS_UI";
-constexpr int HEADER_H = header_layout::height;
+constexpr int HEADER_H = app_status_bar::height;
 constexpr int FOOTER_H = 86;
 constexpr int ROW_COUNT = 5;
 constexpr int SIDE_PAD = 22;
@@ -43,13 +48,18 @@ constexpr int BUBBLE_PAD_X = 20;
 constexpr int BUBBLE_PAD_Y = 14;
 constexpr int BUBBLE_GAP = 16;
 constexpr int BUBBLE_LINE_GAP = 3;
-constexpr size_t UI_MAX_MESSAGES = ML307_SMS_MAX_MESSAGES * 2;
+constexpr size_t UI_MODEM_AND_SENT_MESSAGES = ML307_SMS_MAX_MESSAGES * 2;
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+constexpr size_t UI_MAX_MESSAGES = UI_MODEM_AND_SENT_MESSAGES + ML307_SMS_MAX_MESSAGES * 2;
+#else
+constexpr size_t UI_MAX_MESSAGES = UI_MODEM_AND_SENT_MESSAGES;
+#endif
 constexpr const char *SENT_STORE_DIR = "/sdcard/.reader/sms";
 constexpr const char *SENT_STORE_PATH = "/sdcard/.reader/sms/sent.tsv";
 constexpr const char *SENT_STORE_TEMP_PATH = "/sdcard/.reader/sms/sent.tsv.tmp";
 constexpr const char *SENT_STORE_BACKUP_PATH = "/sdcard/.reader/sms/sent.tsv.bak";
 
-enum class WorkKind { List, Send, Delete };
+enum class WorkKind { CachedList, List, Send, Delete };
 
 struct WorkResult {
     WorkKind kind;
@@ -104,6 +114,96 @@ void recover_sent_store()
     }
 }
 
+#if CONFIG_IDF_TARGET_ESP32S31
+constexpr const char *INBOX_CACHE = "/sdcard/.reader/sms/inbox.bin";
+constexpr const char *INBOX_TEMP = "/sdcard/.reader/sms/inbox.tmp";
+constexpr const char *INBOX_BACKUP = "/sdcard/.reader/sms/inbox.bak";
+constexpr uint32_t INBOX_VERSION = 0x534D5301;
+
+struct InboxRecord {
+    int64_t sort_key;
+    int32_t index;
+    uint8_t flags;
+    uint8_t reserved[3];
+    char address[ML307_SMS_ADDRESS_SIZE];
+    char timestamp[ML307_SMS_TIME_SIZE];
+    char text[ML307_SMS_TEXT_SIZE];
+};
+
+void load_inbox_cache(WorkResult &result)
+{
+    auto *file = std::fopen(INBOX_CACHE, "rb");
+    if (!file) file = std::fopen(INBOX_BACKUP, "rb");
+    if (!file) return;
+    uint32_t header[2]{};
+    if (std::fread(header, sizeof(header), 1, file) == 1 &&
+        header[0] == INBOX_VERSION && header[1] <= ML307_SMS_MAX_MESSAGES) {
+        for (uint32_t i = 0; i < header[1]; ++i) {
+            InboxRecord record{};
+            if (std::fread(&record, sizeof(record), 1, file) != 1 || record.index < 0 ||
+                (record.flags & ~3u) || !std::memchr(record.address, 0, sizeof(record.address)) ||
+                !std::memchr(record.timestamp, 0, sizeof(record.timestamp)) ||
+                !std::memchr(record.text, 0, sizeof(record.text))) {
+                result.count = 0;
+                break;
+            }
+            auto &message = result.messages[result.count++];
+            message.sort_key = record.sort_key;
+            message.index = record.index;
+            message.unread = (record.flags & 1) != 0;
+            message.outgoing = (record.flags & 2) != 0;
+            std::memcpy(message.address, record.address, sizeof(record.address));
+            std::memcpy(message.timestamp, record.timestamp, sizeof(record.timestamp));
+            std::memcpy(message.text, record.text, sizeof(record.text));
+        }
+    }
+    std::fclose(file);
+}
+
+bool save_inbox_cache(const WorkResult &result)
+{
+    mkdir("/sdcard/.reader", 0775);
+    mkdir(SENT_STORE_DIR, 0775);
+    auto *file = std::fopen(INBOX_TEMP, "wb");
+    if (!file) return false;
+    const uint32_t header[]{INBOX_VERSION, static_cast<uint32_t>(result.count)};
+    bool ok = std::fwrite(header, sizeof(header), 1, file) == 1;
+    for (size_t i = 0; ok && i < result.count; ++i) {
+        const auto &message = result.messages[i];
+        InboxRecord record{};
+        record.sort_key = message.sort_key;
+        record.index = message.index;
+        record.flags = (message.unread ? 1 : 0) | (message.outgoing ? 2 : 0);
+        std::memcpy(record.address, message.address, sizeof(record.address));
+        std::memcpy(record.timestamp, message.timestamp, sizeof(record.timestamp));
+        std::memcpy(record.text, message.text, sizeof(record.text));
+        ok = std::fwrite(&record, sizeof(record), 1, file) == 1;
+    }
+    const bool closed = std::fclose(file) == 0;
+    if (!ok || !closed) {
+        std::remove(INBOX_TEMP);
+        return false;
+    }
+    // When only the backup exists after an interruption, keep it until the
+    // new snapshot is in place.
+    struct stat existing{};
+    const bool has_current = stat(INBOX_CACHE, &existing) == 0;
+    if ((!has_current && errno != ENOENT) ||
+        (has_current && ((std::remove(INBOX_BACKUP) != 0 && errno != ENOENT) ||
+                         std::rename(INBOX_CACHE, INBOX_BACKUP) != 0))) {
+        std::remove(INBOX_TEMP);
+        return false;
+    }
+    if (std::rename(INBOX_TEMP, INBOX_CACHE) != 0) {
+        if (has_current) std::rename(INBOX_BACKUP, INBOX_CACHE);
+        std::remove(INBOX_TEMP);
+        return false;
+    }
+    std::remove(INBOX_BACKUP);
+    return true;
+}
+#endif
+
 bool append_sent_record(const char *address, const char *text, int64_t utc_seconds)
 {
     recover_sent_store();
@@ -131,7 +231,7 @@ void load_sent_records(WorkResult *result)
     if (!file) return;
     char line[ML307_SMS_TEXT_SIZE * 2 + ML307_SMS_ADDRESS_SIZE * 2 + 64];
     size_t line_number = 0;
-    while (result->count < UI_MAX_MESSAGES && std::fgets(line, sizeof(line), file)) {
+    while (result->count < UI_MODEM_AND_SENT_MESSAGES && std::fgets(line, sizeof(line), file)) {
         const size_t current_line = line_number++;
         if (current_line > static_cast<size_t>(INT_MAX - 2)) break;
         char *first = std::strchr(line, '\t');
@@ -242,12 +342,25 @@ esp_err_t delete_sent_record(int index, const char *address, const char *text)
     return ESP_OK;
 }
 
+struct WorkQueue {
+    QueueHandle_t handle = xQueueCreate(2, sizeof(WorkResult *));
+
+    ~WorkQueue() {
+        if (!handle) return;
+        WorkResult *result = nullptr;
+        while (xQueueReceive(handle, &result, 0) == pdTRUE) std::free(result);
+        vQueueDelete(handle);
+    }
+};
+
 struct WorkJob {
     WorkKind kind;
     int index;
+    uint64_t archive_id;
+    int64_t sort_key;
     char address[ML307_SMS_ADDRESS_SIZE];
     char text[ML307_SMS_TEXT_SIZE];
-    QueueHandle_t queue;
+    std::shared_ptr<WorkQueue> queue;
 };
 
 void sms_worker(void *argument)
@@ -258,11 +371,28 @@ void sms_worker(void *argument)
     if (!result) result = static_cast<WorkResult *>(std::calloc(1, sizeof(WorkResult)));
     if (result) {
         result->kind = job->kind;
-        if (job->kind == WorkKind::List) {
+        if (job->kind == WorkKind::CachedList) {
+            result->error = ESP_OK;
+#if CONFIG_IDF_TARGET_ESP32S31
+            load_inbox_cache(*result);
+#endif
+            load_sent_records(result);
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            mypaper::board::s31::sms_archive::load_newest(result->messages, UI_MAX_MESSAGES, result->count);
+#endif
+        } else if (job->kind == WorkKind::List) {
             result->error = ml307_sms_list(result->messages,
                                             ML307_SMS_MAX_MESSAGES,
                                             &result->count);
-            if (result->error == ESP_OK) load_sent_records(result);
+            if (result->error == ESP_OK) {
+#if CONFIG_IDF_TARGET_ESP32S31
+                if (!save_inbox_cache(*result)) ESP_LOGW(TAG, "Could not save SMS inbox cache");
+#endif
+                load_sent_records(result);
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+                mypaper::board::s31::sms_archive::load_newest(result->messages, UI_MAX_MESSAGES, result->count);
+#endif
+            }
         } else if (job->kind == WorkKind::Send) {
             result->error = ml307_sms_send(job->address, job->text);
             if (result->error == ESP_OK) {
@@ -275,14 +405,41 @@ void sms_worker(void *argument)
                 }
             }
         } else {
-            result->error = job->index <= -2
-                ? delete_sent_record(job->index, job->address, job->text)
-                : ml307_sms_delete(job->index);
-        }
-        if (xQueueSend(job->queue, &result, pdMS_TO_TICKS(1000)) != pdTRUE) {
-            std::free(result);
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            if (job->archive_id) {
+                result->error = mypaper::board::s31::sms_archive::remove(job->archive_id);
+            } else
+#endif
+            {
+                if (job->index <= -2) {
+                    result->error = delete_sent_record(job->index, job->address, job->text);
+                } else {
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+                    result->error = mypaper::board::s31::sms::delete_selected(
+                        job->index, job->address, job->text, job->sort_key);
+#else
+                    result->error = ml307_sms_delete(job->index);
+#endif
+                }
+            }
+#if CONFIG_IDF_TARGET_ESP32S31
+            if (result->error == ESP_OK && job->index >= 0) {
+                load_inbox_cache(*result);
+                auto *end = result->messages + result->count;
+                auto *kept = std::remove_if(result->messages, end, [&](const auto &message) {
+                    return message.index == job->index && std::strcmp(message.address, job->address) == 0 &&
+                           std::strcmp(message.text, job->text) == 0;
+                });
+                if (kept != end) {
+                    result->count = static_cast<size_t>(kept - result->messages);
+                    if (!save_inbox_cache(*result)) ESP_LOGW(TAG, "Could not update SMS inbox cache");
+                }
+            }
+#endif
         }
     }
+    if (xQueueSend(job->queue->handle, &result, pdMS_TO_TICKS(1000)) != pdTRUE)
+        std::free(result);
     delete job;
     vTaskDelete(nullptr);
 }
@@ -352,43 +509,45 @@ struct BubbleLayout {
     int x = 0;
 };
 
-class SmsActivity final : public Activity {
+Activity *visible_sms = nullptr;
+
+class SmsActivity final : public StatusBarActivity {
 public:
     bool can_standby() const override { return !_busy; }
-    SmsActivity()
-    {
-        _queue = xQueueCreate(2, sizeof(WorkResult *));
-    }
+    ~SmsActivity() override { on_hide(); }
 
-    ~SmsActivity() override
+    void on_hide() override
     {
-        if (_queue) {
-            WorkResult *result = nullptr;
-            while (xQueueReceive(_queue, &result, 0) == pdTRUE) std::free(result);
-            vQueueDelete(_queue);
-        }
+        if (visible_sms == this) visible_sms = nullptr;
     }
 
     void on_create() override
     {
-        draw_page(ui_locale::text(ui_locale::TextId::LoadingMessages));
-        start_work(WorkKind::List);
+        _status = ui_locale::text(ui_locale::TextId::LoadingMessages);
+        start_work(WorkKind::CachedList);
     }
 
     void on_show() override
     {
+        visible_sms = this;
         if (!_input.visible()) draw_page(_status);
     }
 
     void loop() override
     {
-        if (!_queue) return;
+        if (!_input.visible()) StatusBarActivity::loop();
+        if (!_queue->handle) return;
         WorkResult *result = nullptr;
-        if (xQueueReceive(_queue, &result, 0) == pdTRUE) {
+        if (xQueueReceive(_queue->handle, &result, 0) == pdTRUE) {
             _busy = false;
-            _task = nullptr;
-            handle_result(*result);
-            std::free(result);
+            if (result) {
+                handle_result(*result);
+                std::free(result);
+            } else {
+                _status = std::string(ui_locale::text(ui_locale::TextId::SmsOperationFailedPrefix)) +
+                          esp_err_to_name(ESP_ERR_NO_MEM);
+                draw_page(_status);
+            }
         }
         if (!_busy && !_input.visible() && ml307_sms_take_new_message_hint()) {
             _status = ui_locale::text(ui_locale::TextId::NewMessageRefreshing);
@@ -401,7 +560,7 @@ public:
     {
         if (_input.visible()) return _input.handle_touch(event);
         if (event.type == TouchEventType::Back ||
-            (event.type == TouchEventType::Tap && header_layout::left_hit(event.x, event.y, 120))) {
+            (event.type == TouchEventType::Tap && header_layout::left_hit(event.x, event.y, 120, HEADER_H))) {
             if (_detail >= 0) {
                 _detail = -1;
                 _selected_message = -1;
@@ -414,6 +573,7 @@ public:
             }
             return true;
         }
+        if (status_bar_touch(event)) return true;
         if (event.type == TouchEventType::SwipeUp) {
             if (_detail >= 0) change_thread(1);
             else change_page(1);
@@ -424,9 +584,11 @@ public:
             else change_page(-1);
             return true;
         }
-        if (event.type != TouchEventType::Tap || _busy) return false;
+        if (event.type != TouchEventType::Tap ||
+            (_busy && _work != WorkKind::List && _work != WorkKind::CachedList)) return false;
         const int height = M5.Display.height();
         if (event.y >= height - FOOTER_H) {
+            if (_busy) return true;
             if (_detail >= 0) {
                 if (event.x < M5.Display.width() / 2) {
                     start_delete();
@@ -497,8 +659,7 @@ public:
     }
 
 private:
-    QueueHandle_t _queue = nullptr;
-    TaskHandle_t _task = nullptr;
+    std::shared_ptr<WorkQueue> _queue = std::make_shared<WorkQueue>();
     ui::TextInputOverlay _input;
     std::vector<ml307_sms_message_t> _messages;
     std::vector<Conversation> _conversations;
@@ -511,9 +672,23 @@ private:
     int _selected_message = -1;
     std::vector<BubbleLayout> _bubbles;
     bool _busy = false;
+    bool _mailbox_current = false;
+    WorkKind _work = WorkKind::CachedList;
 
     void handle_result(const WorkResult &result)
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (result.error == ESP_ERR_NOT_SUPPORTED && result.kind == WorkKind::Send) {
+            _status = ui_locale::text(ui_locale::TextId::SmsSendUnavailable);
+            draw_page(_status);
+            return;
+        }
+#endif
+        if (result.error == ESP_ERR_NOT_FINISHED && result.kind == WorkKind::Send) {
+            _status = ui_locale::text(ui_locale::TextId::SmsSendUnconfirmed);
+            draw_page(_status);
+            return;
+        }
         if (result.error != ESP_OK) {
             _status = ml307_sms_is_ready()
                 ? std::string(ui_locale::text(ui_locale::TextId::SmsOperationFailedPrefix)) +
@@ -522,7 +697,8 @@ private:
             draw_page(_status);
             return;
         }
-        if (result.kind == WorkKind::List) {
+        if (result.kind == WorkKind::List || result.kind == WorkKind::CachedList) {
+            _mailbox_current = result.kind == WorkKind::List;
             const std::string open_key = _detail >= 0 &&
                 _detail < static_cast<int>(_conversations.size())
                 ? _conversations[static_cast<size_t>(_detail)].key : std::string();
@@ -547,7 +723,11 @@ private:
             const int pages = std::max(1, static_cast<int>(
                 (_conversations.size() + ROW_COUNT - 1) / ROW_COUNT));
             _page = std::min(_page, pages - 1);
-            _status = _conversations.empty() ? ui_locale::text(ui_locale::TextId::NoMessages) : "";
+            if (result.kind == WorkKind::CachedList) {
+                _status = ui_locale::text(ui_locale::TextId::Refreshing);
+            } else {
+                _status = _conversations.empty() ? ui_locale::text(ui_locale::TextId::NoMessages) : "";
+            }
         } else if (result.kind == WorkKind::Send) {
             _status = ui_locale::text(ui_locale::TextId::MessageSent);
         } else {
@@ -555,7 +735,8 @@ private:
             _selected_message = -1;
         }
         draw_page(_status);
-        if (result.kind != WorkKind::List) start_work(WorkKind::List);
+        if (result.kind == WorkKind::CachedList) start_work(WorkKind::List);
+        else if (result.kind != WorkKind::List) start_work(WorkKind::CachedList);
     }
 
     void rebuild_conversations()
@@ -629,21 +810,25 @@ private:
     }
 
     void start_work(WorkKind kind, int index = -1,
-                    const std::string &address = {}, const std::string &text = {})
+                    const std::string &address = {}, const std::string &text = {},
+                    uint64_t archive_id = 0, int64_t sort_key = 0)
     {
-        if (_busy || !_queue) return;
+        if (_busy || !_queue->handle) return;
         auto *job = new WorkJob{};
         job->kind = kind;
         job->index = index;
+        job->archive_id = archive_id;
+        job->sort_key = sort_key;
         job->queue = _queue;
         std::snprintf(job->address, sizeof(job->address), "%s", address.c_str());
         std::snprintf(job->text, sizeof(job->text), "%s", text.c_str());
+        _work = kind;
         _busy = true;
+        if (kind == WorkKind::List || kind == WorkKind::CachedList) _mailbox_current = false;
         BaseType_t created = xTaskCreatePinnedToCore(
-            sms_worker, "ml307_sms_ui", 7168, job, 4, &_task, 0);
+            sms_worker, "sms_ui", 7168, job, 4, nullptr, 0);
         if (created != pdPASS) {
             delete job;
-            _task = nullptr;
             _busy = false;
             _status = ui_locale::text(ui_locale::TextId::SmsTaskStartFailed);
             draw_page(_status);
@@ -661,15 +846,18 @@ private:
         }
         const auto &message = _messages[
             _bubbles[static_cast<size_t>(_selected_message)].message_index];
-        if ((message.outgoing && message.index > -2) ||
-            (!message.outgoing && message.index < 0)) {
+        const bool can_delete = message.archive_id ||
+            (message.index >= 0 && _mailbox_current) ||
+            (message.outgoing && message.index <= -2);
+        if (!can_delete) {
             _status = ui_locale::text(ui_locale::TextId::CannotLocateMessage);
             draw_page(_status);
             return;
         }
         _status = ui_locale::text(ui_locale::TextId::Deleting);
         draw_page(_status);
-        start_work(WorkKind::Delete, message.index, message.address, message.text);
+        start_work(WorkKind::Delete, message.index, message.address, message.text,
+                   message.archive_id, message.sort_key);
     }
 
     void open_address_input()
@@ -718,14 +906,6 @@ private:
         if (target == _thread_scroll) return;
         _thread_scroll = target;
         draw_page("");
-    }
-
-    void draw_header(const char *title)
-    {
-        M5.Display.fillRect(0, 0, M5.Display.width(), HEADER_H, TFT_WHITE);
-        system_font::draw_left(M5.Display, "<", 24, header_layout::text_y(), TFT_BLACK);
-        system_font::draw_center(M5.Display, title, M5.Display.width() / 2, header_layout::text_y(), TFT_BLACK);
-        header_layout::draw_separator(M5.Display);
     }
 
     void draw_footer(const char *left, const char *right)
@@ -807,7 +987,7 @@ private:
             if (y >= view_bottom || y + bubble.height <= HEADER_H) continue;
             const auto &message = _messages[bubble.message_index];
             M5.Display.fillRoundRect(bubble.x, y, bubble.width, bubble.height,
-                                     12, message.outgoing ? TFT_WHITE : TFT_LIGHTGRAY);
+                                     12, TFT_WHITE);
             M5.Display.drawRoundRect(bubble.x, y, bubble.width, bubble.height,
                                      12, TFT_BLACK);
             if (static_cast<int>(i) == _selected_message) {
@@ -866,5 +1046,6 @@ private:
 
 void launch_sms()
 {
-    ActivityManager::instance().push(new SmsActivity());
+    auto &manager = ActivityManager::instance();
+    if (!visible_sms) manager.push(new SmsActivity());
 }

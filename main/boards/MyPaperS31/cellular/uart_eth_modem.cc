@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "uart_eth_modem.h"
+#include "CellularWakeS31.h"
+#include "PhoneCallS31.h"
+#include "SmsS31.h"
 #include "TcpHandshakeTrace.h"
 
 #include <cstdio>
@@ -155,8 +158,10 @@ esp_err_t UartEthModem::StartTransport(bool initialize_network) {
         return ret;
     }
 
-    // Allocate frame reassembly buffer
-    reassembly_buffer_ = static_cast<uint8_t*>(heap_caps_malloc(kMaxFrameSize, MALLOC_CAP_INTERNAL));
+    // AT lists may use the full 12-bit payload length. Only CPU copies use
+    // this buffer; UHCI continues receiving into its separate DMA buffers.
+    reassembly_buffer_ = static_cast<uint8_t*>(heap_caps_malloc_prefer(
+        kMaxAtFrameSize, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!reassembly_buffer_) {
         ESP_LOGE(kTag, "Failed to allocate reassembly buffer");
         CleanupResources(false);
@@ -286,143 +291,193 @@ esp_err_t UartEthModem::Stop() {
 }
 
 esp_err_t UartEthModem::SendAt(const std::string& cmd, std::string& response, uint32_t timeout_ms) {
-    std::lock_guard<std::mutex> lock(at_mutex_);
-
-    // Check again after acquiring mutex in case Stop() was called while waiting
-    if (stop_flag_.load()) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    // Allow AT commands during initialization even if not connected
-    if (!handshake_done_.load() && !initializing_.load() && !initialized_.load()) {
-        ESP_LOGE(kTag, "Failed to send AT command: not initialized");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    at_command_response_.clear();
-    at_collect_until_done_ = false;
-    at_until_marker_.clear();
-    waiting_for_at_response_ = true;
-    xEventGroupClearBits(event_group_, kEventAtResponse);  // Clear any pending
-
-    // Add \r if not present
-    std::string cmd_with_cr = cmd;
-    if (cmd_with_cr.empty() || cmd_with_cr.back() != '\r') {
-        cmd_with_cr += '\r';
-    }
-
-    // Send AT command frame
-    esp_err_t ret = SendFrame(reinterpret_cast<const uint8_t*>(cmd_with_cr.c_str()), cmd_with_cr.size(), FrameType::kAtCommand);
-    if (ret != ESP_OK) {
-        waiting_for_at_response_ = false;
-        at_collect_until_done_ = false;
-        at_until_marker_.clear();
-        return ret;
-    }
-
-    // Wait for response
-    EventBits_t bits = xEventGroupWaitBits(
-        event_group_,
-        kEventAtResponse | kEventStop,
-        pdTRUE,   // Clear on exit
-        pdFALSE,  // Wait for any bit
-        pdMS_TO_TICKS(timeout_ms)
-    );
-    if (bits & kEventStop) {
-        waiting_for_at_response_ = false;
-        at_collect_until_done_ = false;
-        at_until_marker_.clear();
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!(bits & kEventAtResponse)) {
-        ESP_LOGW(kTag, "AT timeout: %s", cmd.c_str());
-        waiting_for_at_response_ = false;
-        at_collect_until_done_ = false;
-        at_until_marker_.clear();
-        return ESP_ERR_TIMEOUT;
-    }
-
-    waiting_for_at_response_ = false;
-    at_collect_until_done_ = false;
-    at_until_marker_.clear();
-    response = at_command_response_;
-
-    // Check for OK/ERROR
-    if (response.find("OK") != std::string::npos) {
-        return ESP_OK;
-    } else if (response.find("ERROR") != std::string::npos) {
-        return ESP_FAIL;
-    }
-
-    // Response contains neither OK nor ERROR (unexpected)
-    return ESP_FAIL;
+    return SendAtCollectUntil(cmd, response, timeout_ms, "OK");
 }
 
-esp_err_t UartEthModem::SendAtCollectUntil(const std::string& cmd,
-                                            std::string& response,
-                                            uint32_t timeout_ms,
-                                            const char* done_marker) {
+esp_err_t UartEthModem::SendAtCollectUntil(const std::string& cmd, std::string& response,
+                                          uint32_t timeout_ms, const char* done_marker) {
+    if (!done_marker || !done_marker[0]) return ESP_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lock(at_mutex_);
+    const auto payload = cmd.empty() || cmd.back() != '\r' ? cmd + '\r' : cmd;
+    const auto ret = SendAtPayloadLocked(payload, response, timeout_ms, done_marker);
+    if (ret == ESP_ERR_TIMEOUT)
+        ESP_LOGW(kTag, "AT collect timeout: %s bytes=%zu", cmd.c_str(), response.size());
+    return ret;
+}
 
-    if (stop_flag_.load()) {
+esp_err_t UartEthModem::SendSmsPdu(const std::string& pdu, size_t tpdu_bytes) {
+    std::lock_guard<std::mutex> lock(at_mutex_);
+    if (sms_editors_unavailable_) return ESP_ERR_NOT_SUPPORTED;
+    std::string response;
+    const std::string cancel(1, '\x1b');
+    const auto body = pdu + '\x1a';
+    sms_prompt_active_.store(true);
+    const auto prompt = SendAtPayloadLocked("AT+CMGS=" + std::to_string(tpdu_bytes) + '\r',
+                                            response, 5000, ">", AtReply::SmsPrompt);
+    if (prompt == ESP_OK) {
+        const auto result = SendAtPayloadLocked(body, response, 60000, "+CMGS:", AtReply::SmsSubmit);
+        if (result != ESP_OK && result != ESP_FAIL && !stop_flag_.load())
+            SendAtPayloadLocked(cancel, response, 700, "OK");
+        return result;
+    }
+    if (prompt == ESP_ERR_TIMEOUT || prompt == ESP_ERR_NOT_SUPPORTED)
+        SendAtPayloadLocked(cancel, response, 700, "OK");
+    sms_prompt_active_.store(false);
+    // When CMGS has no editor prompt, nothing has been submitted. Try the
+    // standard storage path before sending any PDU over the wire.
+    if (prompt == ESP_ERR_NOT_SUPPORTED) return SendStoredSmsLocked(body, tpdu_bytes);
+    return prompt;
+}
+
+esp_err_t UartEthModem::SendStoredSmsLocked(const std::string& body, size_t tpdu_bytes) {
+    std::string response;
+    const auto storage_result = SendAtPayloadLocked("AT+CPMS?\r", response, 2000, "OK");
+    if (storage_result != ESP_OK) {
+        ESP_LOGW("S31_SMS", "draft storage query failed: %s", esp_err_to_name(storage_result));
+        return storage_result;
+    }
+    char read_store[16]{}, write_store[16]{};
+    unsigned used = 0, capacity = 0;
+    const auto storage = response.find("+CPMS:");
+    if (storage == std::string::npos ||
+        std::sscanf(response.c_str() + storage, "+CPMS: \"%15[^\"]\" , %*u , %*u , \"%15[^\"]\" , %u , %u",
+                    read_store, write_store, &used, &capacity) != 4 ||
+        std::string_view(read_store) != write_store) {
+        // CMGD uses the read store, while CMGW and CMSS use the write
+        // store. Never clean up an index from a different storage.
+        ESP_LOGW("S31_SMS", "draft storage cannot be matched: read=%s write=%s", read_store, write_store);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (used >= capacity) {
+        ESP_LOGW("S31_SMS", "draft storage is full: used=%u capacity=%u", used, capacity);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const std::string cancel(1, '\x1b');
+    sms_prompt_active_.store(true);
+    const auto prompt = SendAtPayloadLocked("AT+CMGW=" + std::to_string(tpdu_bytes) + ",2\r",
+                                            response, 5000, ">", AtReply::SmsPrompt);
+    if (prompt != ESP_OK) {
+        // Both editor commands returned a bare OK in the same AT session.
+        if (prompt == ESP_ERR_NOT_SUPPORTED) sms_editors_unavailable_ = true;
+        if (prompt == ESP_ERR_TIMEOUT || prompt == ESP_ERR_NOT_SUPPORTED)
+            SendAtPayloadLocked(cancel, response, 700, "OK");
+        sms_prompt_active_.store(false);
+        return prompt;
+    }
+
+    const auto stored = SendAtPayloadLocked(body, response, 8000, "+CMGW:", AtReply::SmsSubmit);
+    if (stored != ESP_OK) {
+        if (stored != ESP_FAIL && !stop_flag_.load())
+            SendAtPayloadLocked(cancel, response, 700, "OK");
+        return stored;
+    }
+    const int index = mypaper::board::s31::sms::parse_send_reply(response, "+CMGW:").reference;
+    if (index < 0) return ESP_ERR_INVALID_RESPONSE;
+    const auto id = std::to_string(index);
+    const auto checked = SendAtPayloadLocked("AT+CMGR=" + id + '\r', response, 2000, "OK");
+    if (checked != ESP_OK || !mypaper::board::s31::sms::matches_stored_draft(
+            response, std::string_view(body).substr(0, body.size() - 1))) {
+        ESP_LOGW("S31_SMS", "draft readback did not verify: %s", esp_err_to_name(checked));
+        return checked != ESP_OK ? checked : ESP_ERR_INVALID_RESPONSE;
+    }
+    const auto sent = SendAtPayloadLocked("AT+CMSS=" + id + '\r', response, 60000, "+CMSS:", AtReply::SmsSubmit);
+    if (sent == ESP_OK || sent == ESP_FAIL) {
+        const auto removed = SendAtPayloadLocked("AT+CMGD=" + id + '\r', response, 2000, "OK");
+        if (removed != ESP_OK)
+            ESP_LOGW("S31_SMS", "draft cleanup failed: %s", esp_err_to_name(removed));
+    }
+    return sent;
+}
+
+esp_err_t UartEthModem::SendAtPayloadLocked(const std::string& payload, std::string& response,
+                                           uint32_t timeout_ms, const char* marker, AtReply reply) {
+    response.clear();
+    if (stop_flag_.load() || (!handshake_done_.load() && !initializing_.load() && !initialized_.load())) {
+        if (reply == AtReply::SmsSubmit) sms_prompt_active_.store(false);
         return ESP_ERR_INVALID_STATE;
     }
-    if (!handshake_done_.load() && !initializing_.load() && !initialized_.load()) {
-        ESP_LOGE(kTag, "Failed to send AT command: not initialized");
-        return ESP_ERR_INVALID_STATE;
+    constexpr EventBits_t at_events = kEventAtResponse | kEventSmsProgress;
+    {
+        std::lock_guard<std::mutex> lock(at_response_mutex_);
+        at_command_response_.clear();
+        at_until_marker_ = marker;
+        at_reply_ = reply;
+        waiting_for_at_response_ = true;
+        xEventGroupClearBits(event_group_, at_events);
     }
-    if (done_marker == nullptr || done_marker[0] == '\0') {
-        return ESP_ERR_INVALID_ARG;
+    const auto started = esp_timer_get_time();
+    const auto wire = SendFrame(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
+                                FrameType::kAtCommand);
+    if (reply == AtReply::SmsSubmit) sms_prompt_active_.store(false);
+    const auto written = esp_timer_get_time();
+    EventBits_t bits = 0;
+    if (wire == ESP_OK || (wire == ESP_ERR_TIMEOUT && reply != AtReply::Command)) {
+        const auto events = (reply == AtReply::Command ? kEventAtResponse : at_events) | kEventStop;
+        bits = xEventGroupWaitBits(event_group_, events, pdTRUE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+        if ((bits & kEventSmsProgress) && !(bits & (kEventAtResponse | kEventStop))) {
+            // Allow a separate editor prompt or the final OK after CMGS.
+            bits |= xEventGroupWaitBits(event_group_, kEventAtResponse | kEventStop,
+                                        pdTRUE, pdFALSE, pdMS_TO_TICKS(1000));
+        }
     }
-
-    at_command_response_.clear();
-    at_collect_until_done_ = true;
-    at_until_marker_ = done_marker;
-    waiting_for_at_response_ = true;
-    xEventGroupClearBits(event_group_, kEventAtResponse);
-
-    std::string cmd_with_cr = cmd;
-    if (cmd_with_cr.empty() || cmd_with_cr.back() != '\r') {
-        cmd_with_cr += '\r';
-    }
-
-    esp_err_t ret = SendFrame(
-        reinterpret_cast<const uint8_t*>(cmd_with_cr.c_str()),
-        cmd_with_cr.size(), FrameType::kAtCommand);
-    if (ret != ESP_OK) {
+    {
+        std::lock_guard<std::mutex> lock(at_response_mutex_);
+        response.swap(at_command_response_);
         waiting_for_at_response_ = false;
-        at_collect_until_done_ = false;
         at_until_marker_.clear();
-        return ret;
     }
 
-    EventBits_t bits = xEventGroupWaitBits(
-        event_group_, kEventAtResponse | kEventStop, pdTRUE, pdFALSE,
-        pdMS_TO_TICKS(timeout_ms));
-    if (bits & kEventStop) {
-        waiting_for_at_response_ = false;
-        at_collect_until_done_ = false;
-        at_until_marker_.clear();
-        return ESP_ERR_INVALID_STATE;
+    if (reply != AtReply::Command) {
+        const auto parsed = mypaper::board::s31::sms::parse_send_reply(
+            response, reply == AtReply::SmsSubmit ? marker : "+CMGS:");
+        const bool editor_ack = reply == AtReply::SmsPrompt && wire == ESP_OK &&
+                                parsed.ok && !parsed.prompt && !parsed.error;
+        const bool draft = std::string_view(marker) == "+CMGW:";
+        auto result = wire;
+        if (bits & kEventStop) result = ESP_ERR_INVALID_STATE;
+        else if (parsed.error) result = ESP_FAIL;
+        else if (reply == AtReply::SmsSubmit && parsed.reference >= 0) result = ESP_OK;
+        else if (reply == AtReply::SmsPrompt && parsed.prompt) result = ESP_OK;
+        else if (editor_ack) result = ESP_ERR_NOT_SUPPORTED;
+        else if (wire == ESP_OK || wire == ESP_ERR_TIMEOUT) {
+            result = reply == AtReply::SmsSubmit && !draft ? ESP_ERR_NOT_FINISHED : ESP_ERR_TIMEOUT;
+        }
+        const char* stage = "submit";
+        if (reply == AtReply::SmsPrompt) stage = payload.starts_with("AT+CMGW=") ? "draft-prompt" : "prompt";
+        else if (draft) stage = "draft-store";
+        else if (std::string_view(marker) == "+CMSS:") stage = "submit-stored";
+        ESP_LOG_LEVEL(result == ESP_OK ? ESP_LOG_INFO : ESP_LOG_WARN, "S31_SMS",
+                      "send stage=%s tx=%s tx_time=%lld ms wait=%lld ms bytes=%u "
+                      "prompt=%d ref=%d ok=%d editor_ack=%d cms=%d result=%s",
+                      stage, esp_err_to_name(wire),
+                      static_cast<long long>((written - started) / 1000),
+                      static_cast<long long>((esp_timer_get_time() - written) / 1000),
+                      unsigned(response.size()), parsed.prompt, parsed.reference, parsed.ok,
+                      editor_ack, parsed.cms_error, esp_err_to_name(result));
+        return result;
     }
 
-    response = at_command_response_;
-    waiting_for_at_response_ = false;
-    at_collect_until_done_ = false;
-    at_until_marker_.clear();
-
-    if (!(bits & kEventAtResponse)) {
-        ESP_LOGW(kTag, "AT collect timeout: %s", cmd.c_str());
-        return ESP_ERR_TIMEOUT;
+    if (payload.starts_with("AT+CMGL=") &&
+        (wire != ESP_OK || !(bits & kEventAtResponse))) {
+        ESP_LOGW(kTag, "CMGL transport: tx=%s tx_ms=%ld wait_ms=%ld bytes=%zu",
+                 esp_err_to_name(wire), long((written - started) / 1000),
+                 long((esp_timer_get_time() - written) / 1000), response.size());
     }
-
+    if (wire != ESP_OK) return wire;
+    if (bits & kEventStop) return ESP_ERR_INVALID_STATE;
+    if (!(bits & kEventAtResponse)) return ESP_ERR_TIMEOUT;
     if (response.find("+CME ERROR") != std::string::npos ||
         response.find("+CMS ERROR") != std::string::npos ||
-        (response.find("ERROR") != std::string::npos &&
-         response.find("OK") == std::string::npos)) {
+        (response.find("ERROR") != std::string::npos && response.find(marker) == std::string::npos))
         return ESP_FAIL;
-    }
     return ESP_OK;
+}
+
+bool UartEthModem::IsReadyForLightSleep() {
+    return working_state_.load() == WorkingState::Idle && !uart_uhci_.IsReceiving() &&
+           !IsSrdyLow() && gpio_get_level(config_.mrdy_pin) != 0 &&
+           uxQueueMessagesWaiting(tx_queue_) == 0;
 }
 
 void UartEthModem::SetNetworkEventCallback(UartEthModemEventCallback callback) {
@@ -575,10 +630,11 @@ esp_err_t UartEthModem::InitUart() {
 }
 
 esp_err_t UartEthModem::InitGpio() {
-    // MRDY pin (output) - Master Ready/Busy
+    // MRDY is driven by the host. Enable the input buffer so the sleep
+    // readiness check can read the actual level even while driving the pin.
     gpio_config_t io_conf = {};
     io_conf.pin_bit_mask = (1ULL << config_.mrdy_pin);
-    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.mode = GPIO_MODE_INPUT_OUTPUT;
     io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.intr_type = GPIO_INTR_DISABLE;
@@ -950,6 +1006,7 @@ TickType_t UartEthModem::CalculateNextTimeout() {
     }
 
     if (state == WorkingState::Active) {
+        if (sms_prompt_active_.load()) return pdMS_TO_TICKS(100);
         // In active state, calculate remaining time until idle timeout
         int64_t now_us = esp_timer_get_time();
         int64_t elapsed_us = now_us - last_activity_time_us_;
@@ -1057,7 +1114,7 @@ void UartEthModem::HandleRxData(UartUhci::RxBuffer* buffer) {
             uint16_t payload_len = header->GetPayloadLength();
             size_t frame_size = sizeof(FrameHeader) + payload_len;
 
-            if (frame_size > kMaxFrameSize) {
+            if (frame_size > MaxRxFrameSize(header->GetType())) {
                 ESP_LOGW(kTag, "Frame too large: %d bytes", frame_size);
                 offset++;
                 continue;
@@ -1100,7 +1157,7 @@ void UartEthModem::HandleRxData(UartUhci::RxBuffer* buffer) {
                     uint16_t payload_len = header->GetPayloadLength();
                     reassembly_expected_ = sizeof(FrameHeader) + payload_len;
 
-                    if (reassembly_expected_ > kMaxFrameSize) {
+                    if (reassembly_expected_ > MaxRxFrameSize(header->GetType())) {
                         ESP_LOGW(kTag, "Reassembled frame too large: %d bytes", reassembly_expected_);
                         reassembly_size_ = 0;
                         reassembly_expected_ = 0;
@@ -1114,7 +1171,7 @@ void UartEthModem::HandleRxData(UartUhci::RxBuffer* buffer) {
             size_t need = reassembly_expected_ - reassembly_size_;
             size_t copy_size = std::min(remaining, need);
 
-            if (reassembly_size_ + copy_size > kMaxFrameSize) {
+            if (reassembly_size_ + copy_size > kMaxAtFrameSize) {
                 ESP_LOGW(kTag, "Reassembly buffer overflow");
                 reassembly_size_ = 0;
                 reassembly_expected_ = 0;
@@ -1183,9 +1240,8 @@ void UartEthModem::HandleIdleTimeout() {
             EnterActiveState();
         }
     } else if (state == WorkingState::Active) {
-        // Timeout in active state, enter pending idle
-
-        EnterPendingIdleState();
+        // SMS submission must finish writing its PDU before the UART sleeps.
+        if (!sms_prompt_active_.load()) EnterPendingIdleState();
     } else if (state == WorkingState::PendingIdle) {
         // Check if SRDY is high
         if (!IsSrdyLow()) {
@@ -1484,33 +1540,37 @@ void UartEthModem::HandleAtResponse(const char* data, size_t length) {
     std::string response(data, length);
 
     // Parse URC or response
+    const bool incoming_hint = mypaper::board::s31::phone::observe_incoming_urc(response);
+    const bool sms_hint = mypaper::board::s31::sms::observe_urc(response);
     ParseAtResponse(response);
+    if (incoming_hint) ESP_LOGI("S31_PHONE", "NT26 incoming call indication received");
+    if (incoming_hint || sms_hint) mypaper::board::s31::cellular_wake::notify_modem_alert();
 
-    if (!waiting_for_at_response_) {
-        return;
-    }
-
-    // Local SendAtCollectUntil: keep accumulating until done_marker / ERROR
-    if (at_collect_until_done_ && !at_until_marker_.empty()) {
+    std::lock_guard<std::mutex> lock(at_response_mutex_);
+    if (!waiting_for_at_response_) return;
+    constexpr size_t max_at_response = 64 * 1024;
+    if (response.size() > max_at_response - at_command_response_.size()) {
+        at_command_response_ = "ERROR";
+    } else {
         at_command_response_ += response;
-        if (response.find("+CME ERROR") != std::string::npos ||
-            response.find("+CMS ERROR") != std::string::npos ||
-            (response.find("ERROR") != std::string::npos &&
-             response.find("OK") == std::string::npos)) {
-            xEventGroupSetBits(event_group_, kEventAtResponse);
-            return;
-        }
-        if (at_command_response_.find(at_until_marker_) != std::string::npos) {
-            xEventGroupSetBits(event_group_, kEventAtResponse);
-        }
-        return;
     }
-
-    // Only signal completion for final AT responses (OK/ERROR), not for URCs like ECRDY
-    if (response.find("OK") != std::string::npos || response.find("ERROR") != std::string::npos) {
-        at_command_response_ = response;
-        xEventGroupSetBits(event_group_, kEventAtResponse);
+    EventBits_t bits = 0;
+    if (at_reply_ == AtReply::Command) {
+        if (at_command_response_.find(at_until_marker_) != std::string::npos ||
+            at_command_response_.find("ERROR") != std::string::npos)
+            bits = kEventAtResponse;
+    } else {
+        const auto reply = mypaper::board::s31::sms::parse_send_reply(
+            at_command_response_, at_reply_ == AtReply::SmsSubmit ? at_until_marker_ : "+CMGS:");
+        if ((at_reply_ == AtReply::SmsSubmit && reply.reference >= 0) ||
+            (at_reply_ == AtReply::SmsPrompt && reply.ok))
+            bits |= kEventSmsProgress;
+        if (reply.error || (at_reply_ == AtReply::SmsPrompt && reply.prompt) ||
+            (at_reply_ == AtReply::SmsSubmit && reply.reference >= 0 && reply.ok))
+            bits |= kEventAtResponse;
     }
+    if (bits & kEventAtResponse) waiting_for_at_response_ = false;
+    if (bits) xEventGroupSetBits(event_group_, bits);
 }
 
 esp_err_t UartEthModem::SendAtWithRetry(const std::string& cmd, std::string& response, uint32_t timeout_ms, int max_retries) {

@@ -2,8 +2,7 @@
 
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32S31
-#include "boards/MyPaperS31/Pins.h"
-#include <M5Unified.h>
+#include "boards/MyPaperS31/VibrationS31.h"
 #endif
 
 #include <esp_log.h>
@@ -36,16 +35,6 @@ int64_t remaining_us = int64_t(duration) * second;
 int64_t deadline = 0;
 int64_t alarm_end = 0;
 bool motor_on = false;
-
-#if CONFIG_IDF_TARGET_ESP32S31
-bool set_motor(bool on)
-{
-    using namespace mypaper::board::s31;
-    constexpr uint8_t motor = 1u << motor_io; // TCA9555 P0.3, active high.
-    return on ? m5::In_I2C.bitOn(io_address, 2, motor, 100000)
-              : m5::In_I2C.bitOff(io_address, 2, motor, 100000);
-}
-#endif
 
 void notify()
 {
@@ -81,7 +70,7 @@ void countdown_task(void *)
                 next = std::min(alarm_end, now + (wanted ? pulse_us : second) - phase);
             }
             if (motor_on != wanted) {
-                if (set_motor(wanted)) motor_on = wanted;
+                if (mypaper::board::s31::vibration::set_countdown(wanted)) motor_on = wanted;
                 else next = next ? std::min(next, now + retry_us) : now + retry_us;
             }
 #endif

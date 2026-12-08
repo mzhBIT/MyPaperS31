@@ -23,6 +23,7 @@ typedef struct {
     char address[ML307_SMS_ADDRESS_SIZE];
     char timestamp[ML307_SMS_TIME_SIZE];
     char text[ML307_SMS_TEXT_SIZE];
+    uint64_t archive_id;
 } ml307_sms_message_t;
 
 /* Register a native USB client for ML307A interface 2 Bulk AT transport. */

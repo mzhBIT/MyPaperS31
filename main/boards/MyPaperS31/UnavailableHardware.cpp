@@ -19,6 +19,8 @@ bool usb_modem_probe_is_online() { return false; }
 esp_err_t usb_modem_probe_wait_online(int) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t ml307_sms_transport_init() { return unavailable("ML307 AT"); }
 esp_err_t ml307_sms_transport_enable(uint8_t) { return ESP_ERR_NOT_SUPPORTED; }
+
+#if !CONFIG_MYPAPER_S31_CELLULAR
 bool ml307_sms_is_ready() { return false; }
 bool ml307_sms_take_new_message_hint() { return false; }
 esp_err_t ml307_sms_list(ml307_sms_message_t*, size_t, size_t* count) {
@@ -30,6 +32,7 @@ esp_err_t ml307_sms_send(const char*, const char*) { return unavailable("SMS"); 
 esp_err_t ml307_sms_get_time_utc(int64_t*) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t ml307_sms_get_time(char*, size_t, int64_t*) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t ml307_sms_delete(int) { return ESP_ERR_NOT_SUPPORTED; }
+#endif
 esp_err_t ml307_voice_query(ml307_call_info_t* info) {
     if (info) *info={};
     return ESP_ERR_NOT_SUPPORTED;

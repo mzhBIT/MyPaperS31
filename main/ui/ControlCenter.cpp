@@ -17,6 +17,9 @@
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "boards/MyPaperS31/StandbyS31.h"
+#if CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/PhoneCallS31.h"
+#endif
 #endif
 
 namespace {
@@ -179,6 +182,9 @@ private:
     int _volume = 0;
     int _font_px = 0, _line_height = 0;
     bool _compact = false, _volume_pending = false;
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+    bool _volume_targets_call = false;
+#endif
     bool _frontlight_unsaved = false, _closing = false;
     bool _shutdown = false;
     int _drag = -1, _focus = 0;
@@ -259,9 +265,26 @@ private:
         }
         if (_volume_pending) {
             _volume_pending = false;
-            // The shared setter writes NVS. Commit once per gesture.
-            if (_volume != audio_radio_get_volume()) {
+            // Commit once per gesture. A completed call must not make a
+            // pending slider change fall through to the media volume.
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            namespace phone = mypaper::board::s31::phone;
+            const int call_volume = phone::call_volume();
+            if (_volume_targets_call != (call_volume >= 0)) {
+                sync_volume();
+                return;
+            }
+            const int previous = _volume_targets_call ? call_volume : audio_radio_get_volume();
+#else
+            const int previous = audio_radio_get_volume();
+#endif
+            if (_volume != previous) {
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+                const esp_err_t result = _volume_targets_call ? phone::set_call_volume(_volume)
+                                                              : audio_radio_set_volume(_volume);
+#else
                 const esp_err_t result = audio_radio_set_volume(_volume);
+#endif
                 if (result != ESP_OK)
                     ESP_LOGW("CONTROL_CENTER", "volume adjustment failed: %s", esp_err_to_name(result));
             }
@@ -282,6 +305,9 @@ private:
             const int volume = (next + 5) / 10;
             if (_volume == volume) return;
             _volume = volume;
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            if (!_volume_pending) _volume_targets_call = mypaper::board::s31::phone::call_volume() >= 0;
+#endif
             _volume_pending = true;
         } else {
             if (next == value(row)) return;

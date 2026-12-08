@@ -1,5 +1,8 @@
 #include "modem/cellular_network.h"
 #include "uart_eth_modem.h"
+#include "PhoneCallS31.h"
+#include "CellularWakeS31.h"
+#include "SmsS31.h"
 #include "boards/MyPaperS31/Pins.h"
 #include "wifi/wifi_setting.h"
 #include <M5Unified.h>
@@ -8,6 +11,7 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <nvs.h>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -16,12 +20,16 @@
 #endif
 
 namespace {
+namespace phone = mypaper::board::s31::phone;
+namespace sms = mypaper::board::s31::sms;
 constexpr const char *TAG = "CELLULAR_S31";
 constexpr const char *NVS_NAME = "cellular_s31";
 std::mutex command_mutex;
 TaskHandle_t worker = nullptr;
 std::atomic<bool> wanted{false}, suspended{false}, stopped{true};
 std::atomic<bool> hardware_missing{false};
+std::atomic<bool> park_requested{false}, parked{false};
+std::atomic<int64_t> wake_confirmation_until{0};
 std::atomic<bool> boot_modem_present{false};
 std::atomic<uint32_t> request{0}, revision{0};
 std::atomic<cellular_state_t> state{CELLULAR_OFF};
@@ -80,9 +88,17 @@ void run(void *) {
     uint32_t active_request = 0;
     int persisted_slot = preferred_slot.load();
     int64_t last_signal = 0;
+    int64_t previous_wake_deadline = 0;
+    int64_t next_wake_query = 0;
     for (;;) {
         const uint32_t current = request.load();
         if (modem && (!wanted.load() || suspended.load() || active_request != current)) {
+            sms::service(nullptr, false);
+            phone::service(modem.get(), false);
+            if (phone::busy()) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+                continue;
+            }
             publish(CELLULAR_STOPPING);
             modem->Stop(); // Joins tasks before releasing GPIO, DMA and netif.
             modem.reset();
@@ -145,6 +161,41 @@ void run(void *) {
                     unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
             }
         }
+        if (modem && active_request == request.load()) sms::service_alert();
+        if (park_requested.load() && modem && active_request == request.load() &&
+            modem->IsInitialized() && modem->GetSimSlot() == 0) {
+            // Honor a ring indication that arrives just before sleep or as
+            // the confirmation window closes. Other AT work stays parked.
+            if (!phone::busy() && phone::incoming_check_pending())
+                phone::service(modem.get(), true, 500);
+            parked.store(!phone::busy() && !sms::has_pending_work() && !sms::alert_pending() &&
+                         modem->IsReadyForLightSleep());
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(40));
+            continue;
+        }
+        parked.store(false);
+        const bool enabled = wanted.load() && !suspended.load() &&
+                             wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR;
+        const auto wake_deadline = wake_confirmation_until.load();
+        const auto now_us = esp_timer_get_time();
+        if (wake_deadline != previous_wake_deadline) {
+            previous_wake_deadline = wake_deadline;
+            next_wake_query = 0;
+        }
+        if (enabled && modem && active_request == request.load() &&
+            now_us < wake_deadline && !phone::busy()) {
+            const auto remaining_ms = (wake_deadline - now_us) / 1000;
+            if (remaining_ms >= 100 &&
+                (now_us >= next_wake_query || phone::incoming_check_pending())) {
+                // SRDY may precede registration of the incoming call. Retry
+                // briefly, ahead of signal-strength and SMS maintenance.
+                phone::service(modem.get(), true, std::min<int64_t>(500, remaining_ms));
+                next_wake_query = esp_timer_get_time() + 350000;
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(40));
+            continue;
+        }
+        phone::service(modem.get(), enabled);
         if (modem && active_request == request.load()) {
             // Slot confirmation is atomic and arrives before registration. Do
             // not keep showing the old card while a new SIM searches for service.
@@ -162,7 +213,7 @@ void run(void *) {
                 } else if (state.load() == CELLULAR_ONLINE) publish(CELLULAR_SEARCHING);
             }
             const auto now = esp_timer_get_time();
-            if (!modem->IsInitializing() && modem->IsInitialized() && now - last_signal >= 5000000) {
+            if (!phone::busy() && !modem->IsInitializing() && modem->IsInitialized() && now - last_signal >= 5000000) {
                 const int signal = modem->GetSignalStrength();
                 if (csq.exchange(signal) != signal) ++revision;
                 last_signal = now;
@@ -172,6 +223,7 @@ void run(void *) {
             if (state.load() != CELLULAR_ERROR && state.load() != CELLULAR_NOT_PRESENT) publish(CELLULAR_OFF);
             stopped.store(true);
         }
+        sms::service(enabled ? modem.get() : nullptr, !phone::busy());
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
     }
 }
@@ -180,7 +232,7 @@ esp_err_t ensure_worker() {
     if (worker) return ESP_OK;
     const auto result = esp_register_shutdown_handler(shutdown);
     if (result != ESP_OK) return result;
-    if (xTaskCreate(run, "cellular_s31", 6144, nullptr, 4, &worker) != pdPASS) {
+    if (xTaskCreate(run, "cellular_s31", 7168, nullptr, 4, &worker) != pdPASS) {
         esp_unregister_shutdown_handler(shutdown);
         return ESP_ERR_NO_MEM;
     }
@@ -234,8 +286,9 @@ extern "C" esp_err_t cellular_network_start() {
     if (hardware_missing.load()) return ESP_ERR_NOT_FOUND;
     const auto result = ensure_worker();
     if (result != ESP_OK) return result;
-    if (!wanted.load() || state.load() == CELLULAR_ERROR || state.load() == CELLULAR_NO_SIM ||
-        state.load() == CELLULAR_REGISTRATION_DENIED) {
+    if (!wanted.load() || (!phone::busy() &&
+        (state.load() == CELLULAR_ERROR || state.load() == CELLULAR_NO_SIM ||
+         state.load() == CELLULAR_REGISTRATION_DENIED))) {
         ++request;
         stopped.store(false);
         wanted.store(true);
@@ -248,6 +301,7 @@ extern "C" esp_err_t cellular_network_stop(int timeout_ms) {
     // Worker never takes command_mutex. Keep starts/SIM changes out until the
     // stopped acknowledgement arrives, including concurrent application jobs.
     std::lock_guard<std::mutex> lock(command_mutex);
+    phone::hangup();
     wanted.store(false);
     ++request; // Invalidates late IP/registration callbacks immediately.
     wake();
@@ -287,6 +341,7 @@ extern "C" void cellular_network_get_status(cellular_status_t *out) {
 extern "C" esp_err_t cellular_network_set_sim_slot(int slot) {
     if (slot != 0 && slot != 1) return ESP_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lock(command_mutex);
+    if (phone::busy()) return ESP_ERR_INVALID_STATE;
     if (!boot_modem_present.load()) return ESP_ERR_NOT_FOUND;
     if (suspended.load() || wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR)
         return ESP_ERR_INVALID_STATE;
@@ -308,4 +363,42 @@ extern "C" esp_err_t cellular_network_suspend() {
 extern "C" void cellular_network_resume() {
     suspended.store(false);
     if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) (void)cellular_network_start();
+}
+
+
+namespace mypaper::board::s31::cellular_wake {
+void notify_modem_alert() { wake(); }
+
+bool requested_for_standby()
+{
+#if CONFIG_MYPAPER_S31_CELLULAR_WAKE
+    return wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR &&
+           cellular_network_is_online() && confirmed_slot.load() == 0;
+#else
+    return false;
+#endif
+}
+
+bool park()
+{
+    wake_confirmation_until.store(0);
+    parked.store(false);
+    park_requested.store(true);
+    wake();
+    const auto deadline = esp_timer_get_time() + 2200000;
+    while (!phone::busy() && !sms::has_pending_work() && esp_timer_get_time() < deadline) {
+        if (parked.load()) return true;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    unpark();
+    return false;
+}
+
+void unpark(int64_t confirmation_deadline_us)
+{
+    wake_confirmation_until.store(confirmation_deadline_us);
+    if (!confirmation_deadline_us && park_requested.load()) phone::request_incoming_check();
+    park_requested.store(false);
+    wake();
+}
 }

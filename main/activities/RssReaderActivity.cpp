@@ -2893,8 +2893,9 @@ private:
 
     void redraw_list()
     {
+        const bool news_items = _view == View::Items && !bing_wallpaper_mode();
         M5.Display.startWrite();
-        M5.Display.setEpdMode(epd_mode_t::epd_fast);
+        M5.Display.setEpdMode(news_items ? epd_mode_t::epd_text : epd_mode_t::epd_fast);
         M5.Display.fillScreen(TFT_WHITE);
         draw_topbar(status_title());
         int w = M5.Display.width();
@@ -2912,7 +2913,7 @@ private:
             // horizontal divider instead of boxing every feed/news title.
             M5.Display.drawFastHLine(PAD, y + rh - 2, w - PAD * 2, TFT_BLACK);
             M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
-            if (_view == View::Items && !bing_wallpaper_mode()) {
+            if (news_items) {
                 draw_news_row(g_items[idx], y, rh, PAD + 12, w - PAD - 14);
             } else if (_view == View::Items) {
                 const auto lines = wrap_text_lines(g_items[idx].title, w - PAD * 2 - 26, 3);
@@ -2946,7 +2947,7 @@ private:
                     PAD + 12, list_bottom() + 20);
             const int tabs_top = M5.Display.height() - FEED_TAB_H;
             const int half = w / 2;
-            const int px = std::min(36, system_font::pixel_size());
+            const int px = std::min(42, system_font::pixel_size());
             M5.Display.drawFastHLine(0, tabs_top, w, TFT_BLACK);
             for (int tab = 0; tab < 2; ++tab) {
                 const std::string title = ui_locale::text(tab == 0 ? ui_locale::TextId::RssLocal :

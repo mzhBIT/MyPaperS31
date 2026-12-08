@@ -167,6 +167,8 @@ public:
     esp_err_t SendAtCollectUntil(const std::string& cmd, std::string& response,
                                  uint32_t timeout_ms,
                                  const char* done_marker);
+    esp_err_t SendSmsPdu(const std::string& pdu, size_t tpdu_bytes);
+    bool IsReadyForLightSleep();
 
     /**
      * @brief Check if network is initialized
@@ -361,6 +363,13 @@ private:
     // Synchronization primitives
     QueueHandle_t event_queue_ = nullptr;
     std::mutex at_mutex_;
+    bool sms_editors_unavailable_ = false; // Protected by at_mutex_ for this modem session.
+    std::mutex at_response_mutex_;
+    enum class AtReply { Command, SmsPrompt, SmsSubmit };
+    esp_err_t SendStoredSmsLocked(const std::string& body, size_t tpdu_bytes);
+    esp_err_t SendAtPayloadLocked(const std::string& payload, std::string& response,
+                                  uint32_t timeout_ms, const char* marker,
+                                  AtReply reply = AtReply::Command);
     EventGroupHandle_t event_group_ = nullptr;
 
     // UHCI DMA
@@ -368,7 +377,11 @@ private:
 
     // Frame reassembly buffer for incomplete frames
     // 用于不完整帧的重组缓冲区
-    static constexpr size_t kMaxFrameSize = 1600;
+    static constexpr size_t kMaxEthernetFrameSize = 1600;
+    static constexpr size_t kMaxAtFrameSize = sizeof(FrameHeader) + 0x0fff;
+    static constexpr size_t MaxRxFrameSize(FrameType type) {
+        return type == FrameType::kAtCommand ? kMaxAtFrameSize : kMaxEthernetFrameSize;
+    }
     uint8_t* reassembly_buffer_ = nullptr;
     size_t reassembly_size_ = 0;
     size_t reassembly_expected_ = 0;  // Expected total frame size (header + payload)
@@ -391,6 +404,7 @@ private:
     // Working state machine
     std::atomic<WorkingState> working_state_{WorkingState::Idle};
     int64_t last_activity_time_us_{0};
+    std::atomic<bool> sms_prompt_active_{false};
     static constexpr int64_t kIdleTimeoutMs = 500;
     static constexpr int64_t kAckTimeoutMs = 100;
     static constexpr int64_t kAckPulseUs = 50;
@@ -408,7 +422,7 @@ private:
     // AT response handling
     std::string at_command_response_;
     bool waiting_for_at_response_ = false;
-    bool at_collect_until_done_ = false;
+    AtReply at_reply_ = AtReply::Command;
     std::string at_until_marker_;
 
     // Callback
@@ -427,6 +441,7 @@ private:
     static constexpr uint32_t kEventHandshakeDone = (1 << 1);
     static constexpr uint32_t kEventStop = (1 << 2);
     static constexpr uint32_t kEventAtResponse = (1 << 4);
+    static constexpr uint32_t kEventSmsProgress = (1 << 5);
     static constexpr uint32_t kEventSrdyHigh = (1 << 7);
     static constexpr uint32_t kEventActiveState = (1 << 11);  // Set when entered active state with DMA ready
 

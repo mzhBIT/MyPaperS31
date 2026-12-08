@@ -215,6 +215,25 @@ bool parse_days(std::string_view body, Forecast &result)
     return result.days_used != 0;
 }
 
+std::string parse_air_quality(std::string_view body)
+{
+    json::ObjectIterator indexes(member(body, "indexes"));
+    std::string_view item;
+    std::string local, universal;
+    while (indexes.next(&item)) {
+        const auto code = field(item, "code", 24);
+        auto value = field(item, "aqiDisplay", 16);
+        if (code.empty() || value.empty()) continue;
+        if (code == "cn-mee") return value;
+        if (code == "qaqi") {
+            if (universal.empty()) universal = std::move(value);
+        } else if (local.empty()) {
+            local = std::move(value);
+        }
+    }
+    return local.empty() ? universal : local;
+}
+
 bool parse_cities(std::string_view body, std::vector<City> &result)
 {
     if (field(body, "code", 3) == "404") return true;

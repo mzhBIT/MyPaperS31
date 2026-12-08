@@ -1,4 +1,5 @@
 #include "activities/SettingActivity.h"
+#include <sdkconfig.h>
 #include "activities/SystemFontSettingsActivity.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
 #include "ui/standby_wallpaper.h"
@@ -23,6 +24,10 @@
 #include "map/AmapConfig.h"
 #include "map/MapCache.h"
 #include "activities/OfflineMapPickerActivity.h"
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+#include "activities/PhoneRingtonePickerActivity.h"
+#include "audio/phone_ringtone.h"
+#endif
 #include "storage/app_paths.h"
 #include "storage/settings_reset.h"
 #include <esp_system.h>
@@ -40,7 +45,6 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include "time/network_time.h"
-#include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "boards/MyPaperS31/StandbyS31.h"
 #endif
@@ -2231,6 +2235,112 @@ private:
     }
 };
 
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+class PhoneAlertSettingsActivity final : public StatusBarActivity {
+public:
+    void on_create() override {}
+    void on_show() override { draw(); }
+
+    bool on_touch(const TouchEvent &event) override
+    {
+        if (status_bar_touch(event)) return true;
+        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
+        if (event.type != TouchEventType::Tap || event.y < HEADER_H ||
+            event.y >= HEADER_H + ROW_H * ROW_COUNT) return false;
+        _focus = (event.y - HEADER_H) / ROW_H;
+        activate();
+        return true;
+    }
+
+    bool on_key(int key) override
+    {
+        if (key == APP_KEY_BACK) ActivityManager::instance().pop();
+        else if (key == APP_KEY_OK) activate();
+        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            _focus = (_focus + ROW_COUNT + (key == APP_KEY_DOWN ? 1 : -1)) % ROW_COUNT;
+            draw();
+        } else return false;
+        return true;
+    }
+
+private:
+    static constexpr int ROW_H = 112, ROW_COUNT = 5;
+    int _focus = 0;
+    std::string _notice;
+
+    void save_ringtone(const char *path, bool sms = false)
+    {
+        const auto result = sms ? sms_notification_set_path(path) : phone_ringtone_set_path(path);
+        _notice = result == ESP_OK ? (path[0] ? ui_locale::text(ui_locale::TextId::RingtoneSaved)
+                                             : ui_locale::text(ui_locale::TextId::NoRingtone))
+            : std::string(ui_locale::text(ui_locale::TextId::NvsSaveFailed)) + esp_err_to_name(result);
+    }
+
+    void activate()
+    {
+        if (_focus == 0) {
+            const auto result = phone_set_incoming_vibration(!phone_incoming_vibration_enabled());
+            _notice.clear();
+            if (result != ESP_OK)
+                _notice = std::string(ui_locale::text(ui_locale::TextId::NvsSaveFailed)) + esp_err_to_name(result);
+            draw();
+        } else if (_focus == 1 || _focus == 3) {
+            const bool sms = _focus == 3;
+            launch_phone_ringtone_picker([this, sms](const std::string &path) { save_ringtone(path.c_str(), sms); });
+        } else {
+            save_ringtone("", _focus == 4);
+            draw();
+        }
+    }
+
+    void draw()
+    {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        char path[384]{};
+        phone_ringtone_get_path(path, sizeof(path));
+        const std::string ringtone = file_basename(path);
+        sms_notification_get_path(path, sizeof(path));
+        const std::string sms_tone = file_basename(path);
+        const char *titles[] = {text(TextId::IncomingCallVibration), text(TextId::ChooseRingtone),
+                                text(TextId::NoRingtone), text(TextId::SmsTone), text(TextId::DisableSmsTone)};
+        const std::string values[] = {text(phone_incoming_vibration_enabled() ? TextId::On : TextId::Off),
+                                      ringtone.empty() ? text(TextId::NoRingtone) : ringtone, "",
+                                      sms_tone.empty() ? text(TextId::Off) : sms_tone, ""};
+        auto &display = M5.Display;
+        const int w = display.width(), left = PAD + list_focus::text_inset();
+        display.startWrite();
+        display.setEpdMode(epd_mode_t::epd_text);
+        display.fillScreen(TFT_WHITE);
+        draw_header(text(TextId::Phone));
+        for (int i = 0; i < ROW_COUNT; ++i) {
+            const int y = HEADER_H + i * ROW_H;
+            display.drawFastHLine(PAD, y + ROW_H - 1, w - 2 * PAD, TFT_BLACK);
+            list_focus::draw(display, PAD, y, ROW_H, i == _focus);
+            system_font::draw_left(display, titles[i], left, y + (values[i].empty() ? 24 : 8));
+            if (!values[i].empty()) {
+                constexpr int px = 24;
+                system_font::draw_left_sized(display, app_status_bar::fit(values[i], w - left - PAD - 25, px),
+                                             left, y + 64, px, TFT_DARKGRAY);
+            }
+            if (i == 1 || i == 3) system_font::draw_right(display, ">", w - PAD - 12, y + 28);
+        }
+        if (!_notice.empty())
+            system_font::draw_left(display, system_font::ellipsize(_notice, w - 2 * PAD),
+                                   PAD, HEADER_H + ROW_COUNT * ROW_H + 14);
+        display.display();
+        display.endWrite();
+    }
+
+    static std::string file_basename(const char *path)
+    {
+        const std::string value = path;
+        const auto slash = value.find_last_of('/');
+        return slash == std::string::npos ? value : value.substr(slash + 1);
+    }
+};
+#endif
+
 class AppSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override { draw(true); }
@@ -2247,8 +2357,8 @@ public:
             return true;
         }
         if (event.type != TouchEventType::Tap || event.y < ROW_Y ||
-            event.y >= ROW_Y + ROW_H * ROW_COUNT) return false;
-        _focus = (event.y - ROW_Y) / ROW_H;
+            event.y >= ROW_Y + row_height() * row_count()) return false;
+        _focus = (event.y - ROW_Y) / row_height();
         open_focused();
         return true;
     }
@@ -2259,7 +2369,7 @@ public:
             return true;
         }
         if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + ROW_COUNT + (key == APP_KEY_DOWN ? 1 : -1)) % ROW_COUNT;
+            _focus = (_focus + row_count() + (key == APP_KEY_DOWN ? 1 : -1)) % row_count();
             draw(false);
             return true;
         }
@@ -2271,14 +2381,23 @@ public:
     }
 private:
     static constexpr int ROW_Y = HEADER_H;
-    static constexpr int ROW_H = 210;
 #if CONFIG_IDF_TARGET_ESP32S31
-    static constexpr int ROW_COUNT = 5;
+    static constexpr int BASE_ROWS = 5;
 #else
-    static constexpr int ROW_COUNT = 4;
+    static constexpr int BASE_ROWS = 4;
 #endif
     int _focus = 0;
     bool _shown = false;
+
+    int row_count() const
+    {
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+        if (cellular_network_available()) return BASE_ROWS + 1;
+#endif
+        return BASE_ROWS;
+    }
+
+    int row_height() const { return std::min<int>(210, (M5.Display.height() - ROW_Y) / row_count()); }
 
     void open_focused()
     {
@@ -2287,7 +2406,10 @@ private:
         else if (_focus == 2) launch_rss_online_settings();
         else if (_focus == 3) launch_weather_settings();
 #if CONFIG_IDF_TARGET_ESP32S31
-        else launch_xhs_settings();
+        else if (_focus == 4) launch_xhs_settings();
+#if CONFIG_MYPAPER_S31_CELLULAR
+        else if (cellular_network_available()) ActivityManager::instance().push(new PhoneAlertSettingsActivity());
+#endif
 #endif
     }
 
@@ -2304,6 +2426,9 @@ private:
             text(TextId::AiModels), text(TextId::Map), text(TextId::RssNews), text(TextId::Weather),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(TextId::Xiaohongshu),
+#if CONFIG_MYPAPER_S31_CELLULAR
+            text(TextId::Phone),
+#endif
 #endif
         };
         const std::string details[] = {
@@ -2316,16 +2441,21 @@ private:
             weather::load_config().ready() ? "JWT" : text(TextId::NotConfigured),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
+#if CONFIG_MYPAPER_S31_CELLULAR
+            text(TextId::ChooseRingtone),
+#endif
 #endif
         };
         M5.Display.startWrite();
         M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_fast);
         M5.Display.fillScreen(TFT_WHITE);
         draw_header(text(TextId::AppSettings));
-        for (int i = 0; i < ROW_COUNT; ++i) {
-            const int top = ROW_Y + i * ROW_H;
-            M5.Display.drawFastHLine(PAD, top + ROW_H - 1, width - 2 * PAD, TFT_BLACK);
-            list_focus::draw(M5.Display, PAD, top, ROW_H, i == _focus);
+        const int row_h = row_height();
+        const int rows = row_count();
+        for (int i = 0; i < rows; ++i) {
+            const int top = ROW_Y + i * row_h;
+            M5.Display.drawFastHLine(PAD, top + row_h - 1, width - 2 * PAD, TFT_BLACK);
+            list_focus::draw(M5.Display, PAD, top, row_h, i == _focus);
             system_font::draw_left(M5.Display, titles[i], PAD + list_focus::text_inset(), top + 30, TFT_BLACK);
             system_font::draw_left(M5.Display,
                                    system_font::ellipsize(details[i], width - 2 * PAD - 80),

@@ -195,11 +195,21 @@ extern "C" void app_main(void)
 #endif
         touch_input_update();
 
+#if CONFIG_IDF_TARGET_ESP32S31
+#if CONFIG_MYPAPER_S31_CELLULAR
+        if (service_s31_incoming_call()) {
+            touch_input_cancel_until_release();
+            mypaper::board::s31::standby::note_user_activity();
+            continue;
+        }
+#endif
+#else
         if (ml307_voice_take_ring_hint()) {
             ActivityManager::instance().dismiss_overlay(true);
             if (phone_activity_is_current()) phone_activity_notify_ring();
             else launch_phone(true);
         }
+#endif
 
         if (!ActivityManager::instance().is_blocked()) {
             Activity *act = ActivityManager::instance().current();

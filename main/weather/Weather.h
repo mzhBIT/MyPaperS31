@@ -41,6 +41,7 @@ struct Day {
 };
 struct Forecast {
     Conditions now;
+    std::string air_quality;
     std::array<Conditions, hour_count> hours;
     std::array<Day, day_count> days;
     size_t hours_used = 0, days_used = 0;
@@ -70,6 +71,7 @@ std::string encode_query(std::string_view value);
 bool parse_now(std::string_view body, Forecast &result);
 bool parse_hours(std::string_view body, Forecast &result);
 bool parse_days(std::string_view body, Forecast &result);
+std::string parse_air_quality(std::string_view body);
 bool parse_cities(std::string_view body, std::vector<City> &result);
 Config load_config();
 Place load_place();
