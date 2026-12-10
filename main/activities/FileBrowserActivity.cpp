@@ -25,6 +25,7 @@
 #include "audio/audio_file_formats.h"
 #include "reader_font.h"
 #include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #include "ui/ReadingNavigation.h"
 #include "ui/HeaderLayout.h"
 #include "ui/UiLocale.h"
@@ -191,8 +192,8 @@ static uint32_t g_status_draw_ms=0;
 static uint32_t g_status_network=0;
 static bool g_status_charging=false;
 static void draw_status() {
-    g_status_clock=shelf_status_bar::draw();
     g_status_network=shelf_status_bar::network_state();
+    g_status_clock=shelf_status_bar::draw(g_status_network);
     g_status_charging=battery_status::charging();
     g_status_draw_ms=lgfx::millis();
 }
@@ -207,8 +208,7 @@ static void draw_topbar() {
     if(home_view()) {
         text(ui_locale::text(ui_locale::TextId::Files),36,91,52);
         auto add=fl::transfer_add;
-        M5.Display.fillRect(add.x+12,add.y+26,32,3,TFT_BLACK);
-        M5.Display.fillRect(add.x+26,add.y+12,3,32,TFT_BLACK);
+        draw_icon_1bpp(M5.Display, ui_icons::plus, add.x+add.w/2, add.y+add.h/2);
         const auto layout=content_layout();
         auto r=layout.storage_card;
         M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,24,gray(80));
@@ -546,8 +546,7 @@ public:
         M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,28,gray(80));
         M5.Display.drawRoundRect(r.x+1,r.y+1,r.w-2,r.h-2,27,gray(80));
         M5.Display.fillCircle(623,473,19,gray(224));
-        M5.Display.drawLine(616,466,630,480,TFT_BLACK);
-        M5.Display.drawLine(630,466,616,480,TFT_BLACK);
+        draw_icon_1bpp(M5.Display, ui_icons::close, 623, 473, TFT_BLACK, gray(224));
         const auto &entry=g_entries[g_focus];
         file_icon(48,467,entry.is_dir);
         text(fit_text(entry.name,490,ui_px(28)),102,462,ui_px(28));

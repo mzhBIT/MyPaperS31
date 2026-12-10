@@ -7,6 +7,7 @@
 #include "modem/cellular_network.h"
 #include "time/time_basis.h"
 #include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #include "ui/UiLocale.h"
 #include "ui/calculator_icons_1bpp.h"
 #include "ui/phone_dial_icon_1bpp.h"
@@ -590,19 +591,6 @@ private:
             draw_keypad(w);
         }
     }
-    void draw_call_arrow(int x, int cy, bool incoming)
-    {
-        const int direction = incoming ? 1 : -1;
-        const int tip_x = x + (incoming ? 2 : 20);
-        const int tip_y = cy + 9 * direction;
-        for (int dy = 0; dy < 2; ++dy) {
-            M5.Display.drawLine(tip_x + 18 * direction, tip_y - 18 * direction + dy,
-                                tip_x, tip_y + dy, TFT_BLACK);
-        }
-        M5.Display.fillRect(std::min(tip_x, tip_x + 8 * direction), tip_y, 9, 2, TFT_BLACK);
-        M5.Display.fillRect(tip_x, std::min(tip_y, tip_y - 8 * direction), 2, 9, TFT_BLACK);
-    }
-
     void list_row(int w, int y, const std::string &title, const std::string &detail,
                   const phone::Record *call = nullptr)
     {
@@ -620,7 +608,8 @@ private:
             if (missed) {
                 system_font::draw_left_sized(M5.Display, "?", x, system_font::centered_y("?", cy, px), px);
             } else {
-                draw_call_arrow(x, cy, call->incoming);
+                const auto &icon = call->incoming ? ui_icons::incoming_call : ui_icons::outgoing_call;
+                draw_icon_1bpp(M5.Display, icon, x + arrow_width / 2, cy);
             }
         }
         system_font::draw_left(M5.Display, system_font::ellipsize(detail, width), pad, y + detail_offset());

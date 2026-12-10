@@ -7,7 +7,6 @@
 #include "ui/HeaderLayout.h"
 #include "ui/SystemFont.h"
 #include "ui/UiLocale.h"
-#include "ui/home_status_icons.h"
 #include "ui/icon_bitmap_1bpp.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "modem/cellular_network.h"
@@ -453,27 +452,10 @@ private:
     static void draw_radio_icon(Radio radio, int x, int y, uint16_t ink, uint16_t background) {
         auto &display = M5.Display;
         if (radio == Radio::Wifi) {
-            static constexpr IconBitmap1bpp icon{home_status_icons::wifi, 48, 48, 6, 288, 24, 24};
-            draw_icon_1bpp(display, icon, x, y, ink, background, 42, 42);
-        } else if (radio == Radio::Bluetooth) {
-            for (int stroke = -1; stroke <= 1; ++stroke) {
-                const int c = x + stroke;
-                display.drawFastVLine(c, y - 21, 43, ink);
-                display.drawLine(c, y - 21, c + 12, y - 11, ink);
-                display.drawLine(c + 12, y - 11, c - 12, y + 12, ink);
-                display.drawLine(c - 12, y - 12, c + 12, y + 11, ink);
-                display.drawLine(c + 12, y + 11, c, y + 21, ink);
-            }
+            draw_icon_1bpp(display, ui_icons::wifi_large, x, y, ink, background);
         } else {
-            for (const int direction : {1, -1}) {
-                const int center = x - 5 * direction;
-                const int tip = y - 19 * direction;
-                const int shoulder = tip + 13 * direction;
-                const int tail = tip + 32 * direction;
-                display.fillTriangle(center, tip, center - 9 * direction, shoulder, center, shoulder, ink);
-                display.fillRect(std::min(center, center - 3 * direction), std::min(shoulder, tail),
-                                 4, 20, ink);
-            }
+            const auto &icon = radio == Radio::Bluetooth ? ui_icons::bluetooth : ui_icons::mobile_data_large;
+            draw_icon_1bpp(display, icon, x, y, ink, background);
         }
     }
 
@@ -501,11 +483,7 @@ private:
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::ControlCenter),
             M5.Display.width()/2, header_layout::text_y());
 #if CONFIG_IDF_TARGET_ESP32S31
-        // Vector power symbol: independent of the selected font/subset.
-        const int cx = M5.Display.width()-45, cy = header_layout::height/2;
-        for (int r=12; r<=14; ++r) M5.Display.drawCircle(cx, cy+2, r, TFT_BLACK);
-        M5.Display.fillRect(cx-7, cy-14, 15, 13, TFT_WHITE);
-        M5.Display.fillRoundRect(cx-1, cy-16, 3, 19, 1, TFT_BLACK);
+        draw_icon_1bpp(M5.Display, ui_icons::power, M5.Display.width()-45, header_layout::height/2);
 #else
         // P4 has no implemented hardware power-cut path; do not substitute sleep.
         system_font::draw_right(M5.Display, "x", M5.Display.width()-28, header_layout::text_y());

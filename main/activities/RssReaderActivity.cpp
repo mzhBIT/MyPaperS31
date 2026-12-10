@@ -19,6 +19,7 @@
 #include "renderer/TurboJpegDecoder.h"
 #include "storage/app_paths.h"
 #include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #include "ui/HeaderLayout.h"
 #include "ui/AppStatusBar.h"
 #include "ui/UiLocale.h"
@@ -2940,8 +2941,7 @@ private:
         }
         if (_view==View::Feeds) {
             const auto add=feed_add_rect();
-            system_font::draw_on_background(M5.Display,"+",add.x+(add.w-system_font::measure("+",48))/2,
-                system_font::centered_y("+",add.y+add.h/2,48),48,TFT_BLACK,TFT_WHITE);
+            draw_icon_1bpp(M5.Display, ui_icons::plus, add.x+add.w/2, add.y+add.h/2);
             if (!g_status.empty() && item_count())
                 system_font::draw_left(M5.Display, system_font::ellipsize(g_status, w - 132),
                     PAD + 12, list_bottom() + 20);
@@ -2993,10 +2993,8 @@ private:
         const bool active = !_source_filter.id.empty();
         if (active) M5.Display.fillCircle(x, y, SOURCE_FILTER_RADIUS, TFT_BLACK);
         else M5.Display.drawCircle(x, y, SOURCE_FILTER_RADIUS, TFT_BLACK);
-        const uint16_t color = active ? TFT_WHITE : TFT_BLACK;
-        M5.Display.fillRect(x - 12, y - 7, 24, 2, color);
-        M5.Display.fillRect(x - 8, y - 1, 16, 2, color);
-        M5.Display.fillRect(x - 4, y + 5, 8, 2, color);
+        draw_icon_1bpp(M5.Display, ui_icons::filter, x, y,
+                       active ? TFT_WHITE : TFT_BLACK, active ? TFT_BLACK : TFT_WHITE);
     }
 
     void draw_source_menu()

@@ -8,6 +8,7 @@
 #include "ui/Utf8Text.h"
 #include "ui/ListFocus.h"
 #include "ui/HeartIcon.h"
+#include "ui/UiIconData.h"
 #include "xhs/XhsReader.h"
 
 #include <algorithm>
@@ -50,11 +51,8 @@ void centered(const std::string &value, int x, int y, int px, uint16_t color = T
 
 void chevron(int cx, int cy, bool left)
 {
-    const int tip = cx + (left ? -8 : 8), end = cx + (left ? 8 : -8);
-    for (int offset = -1; offset <= 1; ++offset) {
-        M5.Display.drawLine(tip+offset, cy, end+offset, cy-15, TFT_BLACK);
-        M5.Display.drawLine(tip+offset, cy, end+offset, cy+15, TFT_BLACK);
-    }
+    const auto &icon = left ? ui_icons::chevron_left : ui_icons::chevron_right;
+    M5.Display.drawBitmap(cx-icon.anchor_x, cy-icon.anchor_y, icon.data, icon.width, icon.height, TFT_BLACK);
 }
 
 void likes_at(const std::string &likes, int x, int center_y, int px)

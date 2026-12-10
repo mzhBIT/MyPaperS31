@@ -7,6 +7,7 @@
 #include "audio/usb_audio_output.h"
 #include "ui/SystemFont.h"
 #include "ui/AppStatusBar.h"
+#include "ui/PlayerOutputControl.h"
 #include "ui/UiLocale.h"
 #include "ui/icon_bitmap_1bpp.h"
 #include "ui/music_icons_1bpp.h"
@@ -258,6 +259,7 @@ public:
         }
         update_state_if_changed();
         _status_bar.refresh(ui_locale::text(ui_locale::TextId::NetworkRadio));
+        _audio_output.refresh();
     }
 
     bool on_touch(const TouchEvent &event) override
@@ -279,10 +281,6 @@ public:
         // The home-aligned clock/status strip is not an invisible back button.
         if (app_status_bar_layout::back_hit(event.x,event.y)) {
             request_leave();
-            return true;
-        }
-        if (app_status_bar_layout::audio_output(M5.Display.width()).contains(event.x,event.y)) {
-            cycle_audio_output();
             return true;
         }
         if (hit_center(event.x, event.y, 207, MAIN_CONTROL_Y, 62, 55)) {
@@ -315,8 +313,8 @@ public:
             adjust_volume(-10);
             return true;
         }
-        if (hit_center(event.x, event.y, 579, BOTTOM_CONTROL_Y, 52, 46)) {
-            adjust_volume(10);
+        if (_audio_output.hit(event.x, event.y)) {
+            cycle_audio_output();
             return true;
         }
 
@@ -368,6 +366,7 @@ public:
     }
 private:
     app_status_bar::State _status_bar;
+    player_output_control::Control _audio_output;
     bool _wifi_ok = false;
     bool _show_list = true;
     bool _error_drawn = false;
@@ -859,12 +858,7 @@ private:
         draw_icon(MusicIconId::Sequence, 207, BOTTOM_CONTROL_Y);
         draw_icon(MusicIconId::Playlist, 342, BOTTOM_CONTROL_Y, _show_list);
         draw_icon(MusicIconId::VolumeDown, 474, BOTTOM_CONTROL_Y);
-        draw_icon(MusicIconId::VolumeUp, 579, BOTTOM_CONTROL_Y);
-    }
-
-    void draw_audio_output_selector()
-    {
-        app_status_bar::draw_audio_output(audio_radio_get_output_mode_name());
+        _audio_output.draw();
     }
 
     void cycle_audio_output()
@@ -898,10 +892,11 @@ private:
         if (_show_list) title = ui_locale::text(ui_locale::TextId::RadioStations);
         else if (_current >= 0) title = STATIONS[_current].name;
         else title = ui_locale::text(ui_locale::TextId::NetworkRadio);
-        system_font::draw_left(M5.Display,
-                               system_font::ellipsize(title, std::max(0,app_status_bar_layout::audio_output(M5.Display.width()).x-design_x(TITLE_X)-16)),
-                               design_x(TITLE_X), std::max(app_status_bar::height+8,design_y(TITLE_Y)), TFT_BLACK);
-        draw_audio_output_selector();
+        const int title_x = design_x(TITLE_X);
+        const int title_width = M5.Display.width() - 2 * title_x;
+        system_font::draw_left(M5.Display, system_font::ellipsize(title, title_width),
+                               title_x, std::max(app_status_bar::height + 8, design_y(TITLE_Y)),
+                               TFT_BLACK);
 
         M5.Display.drawRect(design_x(PANEL_X), design_y(PANEL_Y),
                             design_x(PANEL_W), design_y(PANEL_H), TFT_BLACK);

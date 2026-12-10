@@ -14,6 +14,18 @@ int main() {
             assert(cellular.x >= clock_right + 16);
             assert(cellular.x + cellular.w <= l::network_left(width, true));
         }
+        for (bool has_cellular : {false,true}) {
+            const auto with_bluetooth = l::title(width, clock_right, has_cellular, true);
+            assert(with_bluetooth.w <= l::title(width, clock_right, has_cellular).w);
+            if (with_bluetooth.w) {
+                assert(with_bluetooth.x + with_bluetooth.w <= l::network_left(width, has_cellular, true));
+            }
+            for (bool has_transport : {false,true}) {
+                const int bluetooth_x = l::bluetooth_center(width, has_cellular, has_transport);
+                assert(bluetooth_x - 7 >= l::network_left(width, has_cellular, true));
+                if (has_transport) assert(bluetooth_x + 7 < l::transport_center(width, has_cellular) - 14);
+            }
+        }
         const auto output=l::audio_output(width);
         assert(output.y>=l::height && output.x>=0 && output.x+output.w<=width);
         assert(output.contains(output.x,output.y));

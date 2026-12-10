@@ -134,8 +134,8 @@ class ReadingHomeActivity final : public Activity {
         }
     }
     void status() {
-        clock_=shelf_status_bar::draw();
         last_network_=shelf_status_bar::network_state();
+        clock_=shelf_status_bar::draw(last_network_);
         last_charging_=battery_status::charging();
         status_ms_=lgfx::millis();
     }

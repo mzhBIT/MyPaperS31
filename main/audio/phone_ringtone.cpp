@@ -23,11 +23,17 @@ namespace {
 
 constexpr char TAG[] = "PHONE_RING";
 constexpr char NVS_NAMESPACE[] = "phone";
-constexpr char NVS_KEY[] = "ringtone";
-constexpr char SMS_TONE_KEY[] = "sms_tone";
 constexpr char VIBRATION_KEY[] = "vibrate";
 constexpr char SMS_VIBRATION_KEY[] = "sms_vibrate";
 constexpr size_t PATH_SIZE = 384;
+
+struct Tone {
+    const char *path_key;
+    const char *enable_key;
+    std::atomic<bool> muted{false};
+};
+Tone s_phone_tone{"ringtone", "ring_enabled"};
+Tone s_sms_tone{"sms_tone", "sms_enabled"};
 
 enum class CommandType : uint8_t { Start, Stop, SmsTone };
 struct Command {
@@ -87,7 +93,7 @@ void worker(void *)
                 active = false;
                 current[0] = '\0';
                 s_sms_tone_active.store(false);
-            } else if (playable_file(command.path)) {
+            } else if (!(sms ? s_sms_tone : s_phone_tone).muted.load() && playable_file(command.path)) {
                 if (active && repeat && !sms && std::strcmp(current, command.path) == 0) continue;
                 if (active) stop_playback();
 #if !CONFIG_IDF_TARGET_ESP32S31
@@ -116,6 +122,11 @@ void worker(void *)
                 active = false;
                 s_sms_tone_active.store(false);
             }
+        }
+        if (active && (repeat ? s_phone_tone : s_sms_tone).muted.load()) {
+            stop_playback();
+            active = false;
+            s_sms_tone_active.store(false);
         }
         if (active) {
             const auto state = audio_radio_get_state();
@@ -154,21 +165,23 @@ bool ensure_worker()
     return false;
 }
 
-esp_err_t set_path(const char *key, const char *path)
+esp_err_t set_path(Tone &tone, const char *path)
 {
     if (!path || std::strlen(path) >= PATH_SIZE ||
         (path[0] && !playable_file(path))) return ESP_ERR_INVALID_ARG;
     nvs_handle_t handle = 0;
     esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (ret != ESP_OK) return ret;
-    ret = path[0] ? nvs_set_str(handle, key, path) : nvs_erase_key(handle, key);
+    ret = path[0] ? nvs_set_str(handle, tone.path_key, path) : nvs_erase_key(handle, tone.path_key);
     if (ret == ESP_ERR_NVS_NOT_FOUND && !path[0]) ret = ESP_OK;
+    if (ret == ESP_OK) ret = nvs_set_u8(handle, tone.enable_key, path[0] ? 1 : 0);
     if (ret == ESP_OK) ret = nvs_commit(handle);
     nvs_close(handle);
+    if (ret == ESP_OK) tone.muted.store(!path[0]);
     return ret;
 }
 
-esp_err_t get_path(const char *key, char *path, unsigned size)
+esp_err_t get_path(const Tone &tone, char *path, unsigned size, bool require_enabled = false)
 {
     if (!path || size == 0) return ESP_ERR_INVALID_ARG;
     path[0] = '\0';
@@ -176,8 +189,17 @@ esp_err_t get_path(const char *key, char *path, unsigned size)
     esp_err_t ret = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (ret == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
     if (ret != ESP_OK) return ret;
+    if (require_enabled) {
+        uint8_t enabled = 0;
+        ret = nvs_get_u8(handle, tone.enable_key, &enabled);
+        // A legacy saved path was audible before the separate switch existed.
+        if (ret != ESP_ERR_NVS_NOT_FOUND && (ret != ESP_OK || !enabled)) {
+            nvs_close(handle);
+            return ret;
+        }
+    }
     size_t length = size;
-    ret = nvs_get_str(handle, key, path, &length);
+    ret = nvs_get_str(handle, tone.path_key, path, &length);
     nvs_close(handle);
     if (ret == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
     if (ret != ESP_OK) path[0] = '\0';
@@ -194,7 +216,7 @@ bool vibration_enabled(const char *key)
     return result != ESP_OK || enabled != 0;
 }
 
-esp_err_t set_vibration(const char *key, bool enabled)
+esp_err_t set_switch(const char *key, bool enabled)
 {
     nvs_handle_t handle;
     auto result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -205,22 +227,45 @@ esp_err_t set_vibration(const char *key, bool enabled)
     return result;
 }
 
+bool tone_enabled(const Tone &tone)
+{
+    char path[PATH_SIZE];
+    return get_path(tone, path, sizeof(path), true) == ESP_OK && path[0];
+}
+
+esp_err_t set_tone_enabled(Tone &tone, bool enabled)
+{
+    if (enabled) {
+        char path[PATH_SIZE];
+        const auto result = get_path(tone, path, sizeof(path));
+        if (result != ESP_OK) return result;
+        if (!playable_file(path)) return ESP_ERR_NOT_FOUND;
+    }
+    const auto result = set_switch(tone.enable_key, enabled);
+    if (result == ESP_OK) tone.muted.store(!enabled);
+    return result;
+}
+
 } // namespace
 
-extern "C" esp_err_t phone_ringtone_set_path(const char *path) { return set_path(NVS_KEY, path); }
-extern "C" esp_err_t phone_ringtone_get_path(char *path, unsigned size) { return get_path(NVS_KEY, path, size); }
-extern "C" esp_err_t sms_notification_set_path(const char *path) { return set_path(SMS_TONE_KEY, path); }
-extern "C" esp_err_t sms_notification_get_path(char *path, unsigned size) { return get_path(SMS_TONE_KEY, path, size); }
+extern "C" esp_err_t phone_ringtone_set_path(const char *path) { return set_path(s_phone_tone, path); }
+extern "C" esp_err_t phone_ringtone_get_path(char *path, unsigned size) { return get_path(s_phone_tone, path, size); }
+extern "C" bool phone_ringtone_enabled(void) { return tone_enabled(s_phone_tone); }
+extern "C" esp_err_t phone_ringtone_set_enabled(bool enabled) { return set_tone_enabled(s_phone_tone, enabled); }
+extern "C" esp_err_t sms_notification_set_path(const char *path) { return set_path(s_sms_tone, path); }
+extern "C" esp_err_t sms_notification_get_path(char *path, unsigned size) { return get_path(s_sms_tone, path, size); }
+extern "C" bool sms_notification_enabled(void) { return tone_enabled(s_sms_tone); }
+extern "C" esp_err_t sms_notification_set_enabled(bool enabled) { return set_tone_enabled(s_sms_tone, enabled); }
 
 extern "C" bool phone_incoming_vibration_enabled(void) { return vibration_enabled(VIBRATION_KEY); }
-extern "C" esp_err_t phone_set_incoming_vibration(bool enabled) { return set_vibration(VIBRATION_KEY, enabled); }
+extern "C" esp_err_t phone_set_incoming_vibration(bool enabled) { return set_switch(VIBRATION_KEY, enabled); }
 extern "C" bool sms_vibration_enabled(void) { return vibration_enabled(SMS_VIBRATION_KEY); }
-extern "C" esp_err_t sms_set_vibration(bool enabled) { return set_vibration(SMS_VIBRATION_KEY, enabled); }
+extern "C" esp_err_t sms_set_vibration(bool enabled) { return set_switch(SMS_VIBRATION_KEY, enabled); }
 
 extern "C" void phone_ringtone_start(void)
 {
     Command command{};
-    if (phone_ringtone_get_path(command.path, sizeof(command.path)) != ESP_OK || !command.path[0]) {
+    if (get_path(s_phone_tone, command.path, sizeof(command.path), true) != ESP_OK || !command.path[0]) {
         if (s_sms_tone_active.load()) phone_ringtone_stop();
         return;
     }
@@ -250,7 +295,7 @@ extern "C" void sms_notification_start(void)
 {
     if (s_sms_tone_active.load()) return;
     Command command{};
-    if (sms_notification_get_path(command.path, sizeof(command.path)) != ESP_OK ||
+    if (get_path(s_sms_tone, command.path, sizeof(command.path), true) != ESP_OK ||
         !command.path[0] || !ensure_worker()) return;
     command.type = CommandType::SmsTone;
     s_sms_tone_active.store(true);

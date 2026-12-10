@@ -15,6 +15,7 @@
 #include "deepseek/DeepSeekConfig.h"
 #include "deepseek/DeepSeekSessionStore.h"
 #include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #include "ui/TextInputOverlay.h"
 #include "ui/UiLocale.h"
 #include "wifi/wifi_setting.h"
@@ -858,16 +859,10 @@ private:
                                input_y + std::max(0, (CHAT_INPUT_H - system_font::line_height()) / 2),
                                _busy ? TFT_BLACK : TFT_DARKGRAY);
 
-        // Attachment icon. It owns the former toolbar Image action.
-        const int plus_x = image_x + CHAT_INPUT_ICON_W / 2;
-        M5.Display.drawFastHLine(plus_x - 13, icon_center_y, 27, TFT_BLACK);
-        M5.Display.drawFastVLine(plus_x, icon_center_y - 13, 27, TFT_BLACK);
+        draw_icon_1bpp(M5.Display, ui_icons::plus_small, image_x + CHAT_INPUT_ICON_W / 2, icon_center_y);
 
 #if CONFIG_IDF_TARGET_ESP32S31
-        const int mic_x = voice_x + CHAT_INPUT_ICON_W / 2;
-        M5.Display.drawRoundRect(mic_x - 8, icon_center_y - 16, 16, 25, 8, TFT_BLACK);
-        M5.Display.drawFastVLine(mic_x, icon_center_y + 9, 12, TFT_BLACK);
-        M5.Display.drawFastHLine(mic_x - 11, icon_center_y + 21, 23, TFT_BLACK);
+        draw_icon_1bpp(M5.Display, ui_icons::microphone, voice_x + CHAT_INPUT_ICON_W / 2, icon_center_y);
 #endif
         M5.Display.display();
         M5.Display.endWrite();

@@ -7,6 +7,7 @@
 #include "time/time_basis.h"
 #include "wifi/wifi_setting.h"
 #include "modem/cellular_network.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
 #include <esp_wifi.h>
 #include <algorithm>
 #include <cstdlib>
@@ -36,6 +37,7 @@ constexpr uint32_t cell_visible = 1u << 4;
 constexpr uint32_t cell_registered = 1u << 5;
 constexpr uint32_t data_visible = 1u << 6;
 constexpr uint32_t data_online = 1u << 7;
+constexpr uint32_t bluetooth_visible = 1u << 8;
 constexpr uint32_t signal_mask = 7u;
 
 inline uint32_t network_state() {
@@ -55,6 +57,7 @@ inline uint32_t network_state() {
             if (cellular_network_is_online()) state |= data_online;
         }
     }
+    if (bluetooth_radio_is_enabled() && bluetooth_audio_connected()) state |= bluetooth_visible;
 #endif
     if (!(state & data_visible) && wifi_setting_is_enabled()) state |= wifi_visible;
     return state;
@@ -74,17 +77,6 @@ inline void draw_cellular(uint32_t state) {
         M5.Display.fillRect(bars_x + bar * 6, 51 - bar_height, 4, bar_height,
                             bar < level ? TFT_BLACK : gray(153));
     }
-}
-
-inline void draw_data_half_arrow(int x, int direction, uint16_t ink) {
-    auto &display = M5.Display;
-    const int tip = status_clock::center_y - direction * 13;
-    const int shoulder = tip + direction * 9;
-    const int tail = tip + direction * 22;
-    display.fillTriangle(x, tip, x - direction * 6, shoulder, x, shoulder, ink);
-    const int y = std::min(shoulder, tail);
-    const int height = std::abs(tail - shoulder) + 1;
-    display.fillRect(std::min(x, x - direction * 2), y, 3, height, ink);
 }
 
 inline void draw_wifi(int cx) {
@@ -127,14 +119,22 @@ inline void draw_wifi(int cx) {
 }
 inline void draw_network(uint32_t state) {
     const int width = M5.Display.width();
-    const int left = app_status_bar_layout::network_left(width, state & cell_visible);
+    const bool cellular = state & cell_visible;
+    const bool bluetooth = state & bluetooth_visible;
+    // Include the Bluetooth slot when clearing a disconnected icon on a partial redraw.
+    const int left = app_status_bar_layout::network_left(width, cellular, true);
     M5.Display.fillRect(left, 24, width - 78 - left, 32, TFT_WHITE);
-    if (state & cell_visible) draw_cellular(state);
-    const int transport_x = width - ((state & cell_visible) ? 158 : 114);
+    if (bluetooth) {
+        const int x = app_status_bar_layout::bluetooth_center(width, cellular,
+                                                              state & (wifi_visible | data_visible));
+        draw_icon_1bpp(M5.Display, ui_icons::bluetooth_status, x, status_clock::center_y);
+    }
+    if (cellular) draw_cellular(state);
+    const int transport_x = app_status_bar_layout::transport_center(width, cellular);
     if (state & data_visible) {
         const uint16_t ink = (state & data_online) ? TFT_BLACK : gray(153);
-        draw_data_half_arrow(transport_x - 3, 1, ink);
-        draw_data_half_arrow(transport_x + 3, -1, ink);
+        draw_icon_1bpp(M5.Display, ui_icons::mobile_data,
+                       transport_x, status_clock::center_y, ink);
     } else if (state & wifi_visible) {
         draw_wifi(transport_x);
     }
@@ -149,10 +149,10 @@ inline void draw_battery() {
     M5.Display.fillRect(x+51, 28, 17, 24, TFT_WHITE);
     if (battery_status::charging()) battery_status::draw_charging_mark(x+52, 30);
 }
-inline std::string draw() {
+inline std::string draw(uint32_t network = network_state()) {
     const auto clock = clock_text();
     draw_clock(clock);
-    draw_network(network_state());
+    draw_network(network);
     draw_battery();
     return clock;
 }

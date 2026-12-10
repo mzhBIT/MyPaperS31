@@ -210,7 +210,11 @@ std::atomic<bluetooth_audio_mode_t> s_bt_alert_restore{BLUETOOTH_AUDIO_LOCAL};
 std::mutex s_bt_devices_mutex;
 std::array<bluetooth_audio_device_t, 32> s_bt_devices{};
 size_t s_bt_device_count = 0;
+std::atomic<uint32_t> s_bt_scan_revision{0};
+std::atomic<uint32_t> s_bt_link_revision{0};
 char s_bt_name[64]{};
+char s_bt_pending_name[64]{};
+char s_bt_peer_name[64]{};
 char s_bt_line[160]{};
 size_t s_bt_line_size = 0;
 bool s_bt_line_overflow = false;
@@ -796,8 +800,13 @@ bool uart_send(const char *command)
     if (!s_uart_installed) return false;
     ESP_LOGI(TAG, "BT TX: %s", command);
     const size_t size = strlen(command);
-    return uart_write_bytes(UART_NUM_1, command, size) == int(size) &&
-           uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(100)) == ESP_OK;
+    const int written = uart_write_bytes(UART_NUM_1, command, size);
+    const auto drained = written == int(size) ? uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(100)) : ESP_FAIL;
+    if (drained != ESP_OK) {
+        ESP_LOGW(TAG, "BT TX incomplete: written=%d expected=%u drain=%s",
+                 written, unsigned(size), esp_err_to_name(drained));
+    }
+    return drained == ESP_OK;
 }
 
 bool uart_log_reply(uint32_t timeout_ms)
@@ -2206,13 +2215,14 @@ const char *audio_radio_get_output_mode_name(void)
         case AUDIO_OUTPUT_USB: return "USB";
         case AUDIO_OUTPUT_AUTO: return "AUTO";
         case AUDIO_OUTPUT_SPEAKER:
-        default: return "SPK";
+        default: return bluetooth_audio_headphones_connected() ? "BT" : "SPK";
     }
 }
 
 const char *audio_radio_get_active_output_name(void)
 {
-    return s_active_usb.load() ? "USB" : "SPK";
+    if (s_active_usb.load()) return "USB";
+    return bluetooth_audio_headphones_connected() ? "BT" : "SPK";
 }
 
 bool audio_radio_usb_connected(void)
@@ -2313,14 +2323,64 @@ bool valid_bt_address(std::string_view address)
     });
 }
 
-void observe_bt_line(std::string_view line)
+enum class BtLinkEvent { None, Connected, Disconnected };
+constexpr std::string_view reconnect_name_prefix = "RECONNECT DEVICE NAME";
+constexpr std::string_view connected_name_prefix = "CONNECTED DEVICE NAME";
+
+std::string_view reported_peer_name(std::string_view line)
 {
-    if (line == "CONNECT SUCCESS" || line.starts_with("RECONNECT DEVICE NAME")) {
-        s_bt_connected.store(true);
-    } else if (line == "CONNECT TIMEOUT" || line == "DISCONNECT" ||
-               line.starts_with("DISCONNECTED") || line == "CONNECT FAIL") {
-        s_bt_connected.store(false);
+    if (line.starts_with(reconnect_name_prefix)) line.remove_prefix(reconnect_name_prefix.size());
+    else if (line.starts_with(connected_name_prefix)) line.remove_prefix(connected_name_prefix.size());
+    else return {};
+    const auto first = line.find_first_not_of(" :=\t");
+    if (first == std::string_view::npos) return {};
+    line.remove_prefix(first);
+    size_t length = std::min(line.size(), sizeof(s_bt_peer_name) - 1);
+    while (length && length < line.size() && (static_cast<unsigned char>(line[length]) & 0xc0) == 0x80) --length;
+    return line.substr(0, length);
+}
+
+void publish_bt_link(bool connected, std::string_view reported_name = {})
+{
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    const bool was_connected = s_bt_connected.load();
+    std::string_view name;
+    if (connected) {
+        if (!reported_name.empty()) name = reported_name;
+        else if (s_bt_pending_name[0]) name = s_bt_pending_name;
+        else if (was_connected) name = s_bt_peer_name;
     }
+    const bool name_changed = name != s_bt_peer_name;
+    if (name_changed) {
+        if (name.empty()) s_bt_peer_name[0] = '\0';
+        else snprintf(s_bt_peer_name, sizeof(s_bt_peer_name), "%.*s", int(name.size()), name.data());
+    }
+    s_bt_pending_name[0] = '\0';
+    s_bt_connected.store(connected);
+    if (name_changed || was_connected != connected) s_bt_link_revision.fetch_add(1);
+    if (was_connected != connected) {
+        ESP_LOGI(TAG, "BT link: mode=%d connected=%d", int(s_bt_mode.load()), connected);
+    }
+}
+
+BtLinkEvent bt_link_event(std::string_view line)
+{
+    if (line.starts_with("AT+BT:") || line.starts_with("AT+LOCAL_NAME=") ||
+        line.starts_with("AT+SHORTCUT=")) return BtLinkEvent::None;
+    if (line.starts_with(reconnect_name_prefix) || line.starts_with(connected_name_prefix)) {
+        return BtLinkEvent::Connected;
+    }
+    if (line.find("DISCONNECT") != std::string_view::npos ||
+        line.find("CONNECT TIMEOUT") != std::string_view::npos ||
+        line.find("CONNECT FAIL") != std::string_view::npos) return BtLinkEvent::Disconnected;
+    if (line.find("CONNECT SUCCESS") != std::string_view::npos || line == "CONNECTED" ||
+        line.starts_with("CONNECTED:") || line.starts_with("CONNECTED DEVICE") ||
+        line == "A2DP CONNECTED" || line.starts_with("A2DP CONNECTED:")) return BtLinkEvent::Connected;
+    return BtLinkEvent::None;
+}
+
+bool observe_bt_line(std::string_view line)
+{
     constexpr std::string_view local_name = "AT+LOCAL_NAME=";
     if (line.starts_with(local_name)) {
         const auto name = line.substr(local_name.size());
@@ -2328,35 +2388,66 @@ void observe_bt_line(std::string_view line)
             std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
             snprintf(s_bt_name, sizeof(s_bt_name), "%.*s", int(name.size()), name.data());
         }
-        return;
+        return false;
     }
-    if (!line.starts_with("AT+BT:") || line.size() < 18) return;
-    const auto address = line.substr(6, 12);
-    if (!valid_bt_address(address)) return;
+    constexpr std::string_view device_prefix = "AT+BT:";
+    if (!line.starts_with(device_prefix)) {
+        const auto event = bt_link_event(line);
+        if (event != BtLinkEvent::None) {
+            publish_bt_link(event == BtLinkEvent::Connected, reported_peer_name(line));
+        } else if (!line.empty() && s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE) {
+            static int64_t next_log = 0;
+            const auto now = esp_timer_get_time();
+            if (now >= next_log) {
+                next_log = now + 1000000;
+                if (std::all_of(line.begin(), line.end(), [](unsigned char c) {
+                    return c >= 0x20 && c < 0x7f;
+                })) {
+                    ESP_LOGI(TAG, "BT receive UART: %.*s", int(std::min<size_t>(line.size(), 64)), line.data());
+                } else {
+                    ESP_LOGI(TAG, "BT receive UART: %u bytes", unsigned(line.size()));
+                }
+            }
+        }
+        return false;
+    }
+    if (line.size() < device_prefix.size() + 12) return false;
+    const auto address = line.substr(device_prefix.size(), 12);
+    if (!valid_bt_address(address)) return false;
     std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
     const auto end = s_bt_devices.begin() + s_bt_device_count;
     const auto item = std::find_if(s_bt_devices.begin(), end, [&](const auto &device) {
         return address == device.address;
     });
-    if (item == end) {
-        if (end == s_bt_devices.end()) return;
-        ++s_bt_device_count;
-    }
-    const auto name = line.substr(18);
+    if (item == end && end == s_bt_devices.end()) return true;
+    const auto name = line.substr(device_prefix.size() + address.size(), sizeof(item->name) - 1);
+    if (item != end && name == item->name) return true;
+    if (item == end) ++s_bt_device_count;
     snprintf(item->address, sizeof(item->address), "%.*s", int(address.size()), address.data());
     snprintf(item->name, sizeof(item->name), "%.*s", int(name.size()), name.data());
+    s_bt_scan_revision.fetch_add(1);
+    return true;
 }
+
+struct BtScanReply {
+    size_t bytes = 0;
+    bool started = false;
+};
 
 // The audio backend lock gives the UART a single reader during mode changes,
 // discovery, pairing and asynchronous connection notifications.
-esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false)
+esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false,
+                         BtScanReply *scan = nullptr)
 {
-    const auto deadline = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
+    const auto started_at = esp_timer_get_time();
+    const auto deadline = started_at + int64_t(timeout_ms) * 1000;
     do {
         if (interrupt_for_call && s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
         uint8_t bytes[128];
         const int size = uart_read_bytes(UART_NUM_1, bytes, sizeof(bytes),
                                          timeout_ms ? pdMS_TO_TICKS(20) : 0);
+        if (size < 0) return ESP_FAIL;
+        if (scan) scan->bytes += size;
         esp_err_t result = ESP_ERR_NOT_FINISHED;
         for (int i = 0; i < size; ++i) {
             const char c = char(bytes[i]);
@@ -2367,10 +2458,18 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
             }
             if (!s_bt_line_overflow && s_bt_line_size) {
                 std::string_view line(s_bt_line, s_bt_line_size);
-                const auto tail = line.find_last_not_of(" \t");
-                line = line.substr(0, tail == std::string_view::npos ? 0 : tail + 1);
-                observe_bt_line(line);
+                const auto first = line.find_first_not_of(" \t");
+                const auto last = line.find_last_not_of(" \t");
+                line = first == std::string_view::npos ? std::string_view{} : line.substr(first, last - first + 1);
+                const bool device = observe_bt_line(line);
+                if (scan && !scan->started &&
+                    (device || line.find("INQUIRING START") != std::string_view::npos)) {
+                    scan->started = true;
+                    ESP_LOGI(TAG, "BT scan started: reply=%s", device ? "device" : "inquiry");
+                }
                 if (expected && (line == expected ||
+                    (scan && !device && line.find(expected) != std::string_view::npos) ||
+                    (std::string_view(expected) == "CONNECT SUCCESS" && bt_link_event(line) == BtLinkEvent::Connected) ||
                     (std::string_view(expected) == "AT+LOCAL_NAME=" && line.starts_with(expected)))) result = ESP_OK;
                 else if (expected && (line == "ERROR" || line == "CONNECT FAIL")) result = ESP_FAIL;
                 else if (expected && line == "CONNECT TIMEOUT") result = ESP_ERR_TIMEOUT;
@@ -2379,20 +2478,31 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
             s_bt_line_overflow = false;
         }
         if (result != ESP_ERR_NOT_FINISHED) return result;
+        if (scan && !scan->started && esp_timer_get_time() - started_at >= 3000000) {
+            return scan->bytes ? ESP_ERR_NOT_FINISHED : ESP_ERR_TIMEOUT;
+        }
     } while (timeout_ms && esp_timer_get_time() < deadline);
     return expected ? ESP_ERR_TIMEOUT : ESP_OK;
 }
 
-esp_err_t request_bt_mode(bluetooth_audio_mode_t mode)
+esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false)
 {
     const char *prepare[] = {"AT+RX=2\r\n", "AT+TX=1\r\n", "AT+RX=1\r\n"};
     const char *commands[] = {"AT+MODE=1\r\n", "AT+MODE=2\r\n", "AT+MODE=3\r\n"};
     const char *replies[] = {"SET MODE 1", "SET MODE 2", "SET MODE 3"};
     const int index = int(mode) - 1;
     if (!uart_send(prepare[index])) return ESP_FAIL;
-    vTaskDelay(pdMS_TO_TICKS(700));
+    if (interrupt_for_call) {
+        const auto ready_at = esp_timer_get_time() + 700000;
+        while (esp_timer_get_time() < ready_at) {
+            if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(700));
+    }
     if (!uart_send(commands[index])) return ESP_FAIL;
-    return read_bt_events(replies[index], 1600);
+    return read_bt_events(replies[index], 1600, interrupt_for_call);
 }
 
 esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
@@ -2420,7 +2530,7 @@ esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
     uart_flush_input(UART_NUM_1);
     s_bt_line_size = 0;
     s_bt_line_overflow = false;
-    s_bt_connected.store(false);
+    publish_bt_link(false);
 
     const auto result = request_bt_mode(mode);
     if (result == ESP_OK) {
@@ -2457,6 +2567,10 @@ extern "C" bool bluetooth_radio_available() { return true; }
 extern "C" bool bluetooth_radio_is_enabled() { return s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL; }
 extern "C" bluetooth_audio_mode_t bluetooth_audio_mode() { return s_bt_mode.load(); }
 extern "C" bool bluetooth_audio_connected() { return s_bt_connected.load(); }
+extern "C" bool bluetooth_audio_headphones_connected()
+{
+    return s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && s_bt_connected.load();
+}
 
 extern "C" esp_err_t bluetooth_audio_set_mode(bluetooth_audio_mode_t mode)
 {
@@ -2475,14 +2589,39 @@ extern "C" esp_err_t bluetooth_audio_scan()
     std::lock_guard<std::mutex> backend(s_backend_mutex);
     if (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || !s_uart_installed ||
         wifi_setting_airplane_mode() || s_call_audio.load() || s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
+    // Drain pending events before clearing the results for this scan.
+    (void)read_bt_events(nullptr, 0);
+    if (s_bt_connected.load() || s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
     {
         std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
         s_bt_device_count = 0;
+        s_bt_scan_revision.fetch_add(1);
     }
-    if (!uart_send("AT+INQUIRING\r\n")) return ESP_FAIL;
-    const auto result = read_bt_events("INQ COMPLETE", 20000, true);
-    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
-    return s_bt_device_count && result == ESP_ERR_TIMEOUT ? ESP_OK : result;
+    s_bt_line_size = 0;
+    s_bt_line_overflow = false;
+    const auto scan_once = [](BtScanReply &reply) -> esp_err_t {
+        if (!uart_send("AT+INQUIRING\r\n")) return ESP_FAIL;
+        const auto result = read_bt_events("INQ COMPLETE", 20000, true, &reply);
+        std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+        ESP_LOGI(TAG, "BT scan: rx=%u started=%d devices=%u result=%s",
+                 unsigned(reply.bytes), reply.started, unsigned(s_bt_device_count), esp_err_to_name(result));
+        if (result == ESP_OK && !s_bt_device_count) return ESP_ERR_NOT_FOUND;
+        if (result != ESP_ERR_TIMEOUT || !reply.bytes) return result;
+        return s_bt_device_count ? ESP_OK : ESP_ERR_NOT_FINISHED;
+    };
+    BtScanReply reply;
+    auto result = scan_once(reply);
+    if (result != ESP_ERR_TIMEOUT || reply.bytes || s_call_audio_requested.load()) return result;
+
+    ESP_LOGW(TAG, "BT scan: no UART reply; reapplying transmit mode once");
+    result = request_bt_mode(BLUETOOTH_AUDIO_TRANSMIT, true);
+    if (result != ESP_OK) {
+        ESP_LOGW(TAG, "BT scan: transmit mode reply=%s", esp_err_to_name(result));
+        return result;
+    }
+    if (s_bt_connected.load() || s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+    reply = {};
+    return scan_once(reply);
 }
 
 extern "C" esp_err_t bluetooth_audio_connect(const char *address)
@@ -2494,10 +2633,44 @@ extern "C" esp_err_t bluetooth_audio_connect(const char *address)
     // Reopen I2S after the headphone link has established its clock.
     deinitialize_audio(false);
     if (s_initialized.load()) return ESP_ERR_INVALID_STATE;
+    (void)read_bt_events(nullptr, 0);
+    if (s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
+    {
+        std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+        const auto end = s_bt_devices.begin() + s_bt_device_count;
+        const auto device = std::find_if(s_bt_devices.begin(), end, [address](const auto &item) {
+            return strcmp(item.address, address) == 0;
+        });
+        const char *name = device != end && device->name[0] ? device->name : address;
+        snprintf(s_bt_pending_name, sizeof(s_bt_pending_name), "%s", name);
+    }
     char command[32];
     snprintf(command, sizeof(command), "AT+CONNECT=%s\r\n", address);
-    if (!uart_send(command)) return ESP_FAIL;
-    return read_bt_events("CONNECT SUCCESS", 15000, true);
+    const auto result = uart_send(command) ? read_bt_events("CONNECT SUCCESS", 15000, true) : ESP_FAIL;
+    if (result != ESP_OK && !s_bt_connected.load()) publish_bt_link(false);
+    return result;
+}
+
+extern "C" uint32_t bluetooth_audio_link_revision()
+{
+    return s_bt_link_revision.load();
+}
+
+extern "C" bool bluetooth_audio_get_peer_name(char *name, size_t capacity)
+{
+    if (!name || !capacity) return false;
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    if (!s_bt_connected.load() || !s_bt_peer_name[0]) {
+        name[0] = '\0';
+        return false;
+    }
+    snprintf(name, capacity, "%s", s_bt_peer_name);
+    return true;
+}
+
+extern "C" uint32_t bluetooth_audio_scan_revision()
+{
+    return s_bt_scan_revision.load();
 }
 
 extern "C" size_t bluetooth_audio_devices(bluetooth_audio_device_t *devices, size_t capacity)

@@ -1,5 +1,5 @@
 #pragma once
-#include <M5Unified.h>
+#include "ui/UiIconData.h"
 #include <sdkconfig.h>
 
 namespace battery_status {
@@ -19,10 +19,9 @@ inline bool charging() {
     return false;
 #endif
 }
-// Solid 12x20 lightning bolt; independent of font coverage and UI text size.
 inline void draw_charging_mark(int x, int y) {
-    M5.Display.fillTriangle(x+7, y, x, y+11, x+7, y+11, TFT_BLACK);
-    M5.Display.fillTriangle(x+5, y+8, x+12, y+8, x+3, y+20, TFT_BLACK);
+    const auto &icon = ui_icons::charging;
+    draw_icon_1bpp(M5.Display, icon, x + icon.anchor_x, y + icon.anchor_y);
 }
 // Fill only the existing icon interior; no percentage text or independent
 // refresh/timer. P4 keeps its original placeholder until a gauge is adapted.

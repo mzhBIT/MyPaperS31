@@ -347,8 +347,8 @@ class BookshelfActivity final : public Activity {
         if(slot<3) M5.Display.drawFastHLine(50,r.y+196,584,gray(96));
     }
     void status() {
-        last_clock=shelf_status_bar::draw();
         last_network=shelf_status_bar::network_state();
+        last_clock=shelf_status_bar::draw(last_network);
         last_charging=battery_status::charging();
         last_status_ms=lgfx::millis();
     }

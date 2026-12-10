@@ -13,6 +13,7 @@
 #include "ui/SystemFont.h"
 #include "ui/AppStatusBar.h"
 #include "ui/MusicLyricLayout.h"
+#include "ui/PlayerOutputControl.h"
 #include "ui/UiLocale.h"
 #include "ui/music_icons_1bpp.h"
 
@@ -63,8 +64,7 @@ constexpr int ALBUM_ART_X = COVER_X + (COVER_W - ALBUM_ART_SIZE) / 2;
 constexpr int ALBUM_ART_Y = COVER_Y + 48;
 constexpr int VIEW_INDICATOR_Y = COVER_Y + COVER_H - 14;
 constexpr int VOLUME_TOAST_H = 58;
-// Place the transient value beside the volume-up icon, vertically aligned
-// with the bottom controls and flush toward the screen's right edge.
+// Put the transient volume value to the right of the bottom controls.
 constexpr int VOLUME_TOAST_X = DESIGN_W - 72;
 constexpr int VOLUME_TOAST_Y = BOTTOM_CONTROL_Y - VOLUME_TOAST_H / 2;
 constexpr int VOLUME_TOAST_W = DESIGN_W - VOLUME_TOAST_X;
@@ -254,7 +254,10 @@ public:
         if (update_volume_toast()) return;
         update_progress_if_due();
         update_controls_if_state_changed();
-        if (!_refresh_frozen) _status_bar.refresh(ui_locale::text(ui_locale::TextId::Music));
+        if (!_refresh_frozen) {
+            _status_bar.refresh(ui_locale::text(ui_locale::TextId::Music));
+            _audio_output.refresh();
+        }
     }
 
     bool on_touch(const TouchEvent &event) override
@@ -285,10 +288,6 @@ public:
 
         if (app_status_bar_layout::back_hit(event.x,event.y)) {
             ActivityManager::instance().pop();
-            return true;
-        }
-        if (app_status_bar_layout::audio_output(M5.Display.width()).contains(event.x,event.y)) {
-            cycle_audio_output();
             return true;
         }
 
@@ -323,8 +322,8 @@ public:
             adjust_volume(-10);
             return true;
         }
-        if (hit_center(event.x, event.y, 579, BOTTOM_CONTROL_Y, 52, 46)) {
-            adjust_volume(10);
+        if (_audio_output.hit(event.x, event.y)) {
+            cycle_audio_output();
             return true;
         }
 
@@ -377,6 +376,7 @@ public:
     }
 private:
     app_status_bar::State _status_bar;
+    player_output_control::Control _audio_output;
     std::string _initial_path;
     std::vector<Track> _tracks;
     std::vector<int> _shuffle_order;
@@ -1192,12 +1192,7 @@ private:
         draw_icon(MusicIconId::Playlist, 342, BOTTOM_CONTROL_Y,
                   _view == ContentView::List);
         draw_icon(MusicIconId::VolumeDown, 474, BOTTOM_CONTROL_Y);
-        draw_icon(MusicIconId::VolumeUp, 579, BOTTOM_CONTROL_Y);
-    }
-
-    void draw_audio_output_selector()
-    {
-        app_status_bar::draw_audio_output(audio_radio_get_output_mode_name());
+        _audio_output.draw();
     }
 
     void cycle_audio_output()
@@ -1232,10 +1227,11 @@ private:
         if (_view == ContentView::List) title = ui_locale::text(ui_locale::TextId::SongList);
         else if (_current >= 0) title = track_title(_tracks[_current].path);
         else title = ui_locale::text(ui_locale::TextId::SelectSong);
-        system_font::draw_left(M5.Display,
-                               system_font::ellipsize(title, std::max(0,app_status_bar_layout::audio_output(M5.Display.width()).x-design_x(TITLE_X)-16)),
-                               design_x(TITLE_X), std::max(app_status_bar::height+8,design_y(TITLE_Y)), TFT_BLACK);
-        draw_audio_output_selector();
+        const int title_x = design_x(TITLE_X);
+        const int title_width = M5.Display.width() - 2 * title_x;
+        system_font::draw_left(M5.Display, system_font::ellipsize(title, title_width),
+                               title_x, std::max(app_status_bar::height + 8, design_y(TITLE_Y)),
+                               TFT_BLACK);
 
         M5.Display.drawRect(design_x(COVER_X), design_y(COVER_Y),
                             design_x(COVER_W), design_y(COVER_H), TFT_BLACK);

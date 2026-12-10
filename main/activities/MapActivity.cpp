@@ -19,6 +19,7 @@
 #include "renderer/TurboJpegDecoder.h"
 #include "storage/app_paths.h"
 #include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #include "ui/UiLocale.h"
 #include "wifi/wifi_setting.h"
 
@@ -426,6 +427,14 @@ private:
         _config.zoom=uint8_t(zoom); _selected_place.clear(); _route=std::move(original); _search_selected=true;
     }
 
+    static void draw_map_marker(int x, int y, const IconBitmap1bpp &icon) {
+        const auto &background = ui_icons::map_marker_background;
+        M5.Display.drawBitmap(x-background.anchor_x, y-background.anchor_y,
+                              background.data, background.width, background.height, TFT_WHITE);
+        M5.Display.drawBitmap(x-icon.anchor_x, y-icon.anchor_y,
+                              icon.data, icon.width, icon.height, TFT_BLACK);
+    }
+
     void draw_route() {
         if (!_route.success || _route.points.size()<2) return;
         const int64_t begin=esp_timer_get_time();
@@ -480,9 +489,8 @@ private:
         }
         for (const auto *p : {&_route.origin,&_route.destination}) {
             const auto xy=screen(p->longitude,p->latitude);
-            M5.Display.fillCircle(xy.first,xy.second,12,TFT_WHITE);
-            M5.Display.drawCircle(xy.first,xy.second,12,TFT_BLACK);
-            M5.Display.fillCircle(xy.first,xy.second,p==&_route.origin?4:8,TFT_BLACK);
+            draw_map_marker(xy.first, xy.second,
+                            p == &_route.origin ? ui_icons::map_origin : ui_icons::map_destination);
         }
         M5.Display.clearClipRect();
         ESP_LOGI(TAG,"route draw: points=%u segments=%u time=%lld us",
@@ -830,9 +838,7 @@ private:
         if (!_selected_place.empty() && _config.longitude == _display_config.longitude &&
             _config.latitude == _display_config.latitude) {
             const int cx = M5.Display.width()/2, cy = M5.Display.height()/2;
-            M5.Display.fillCircle(cx, cy, 12, TFT_WHITE);
-            M5.Display.drawCircle(cx, cy, 12, TFT_BLACK);
-            M5.Display.fillCircle(cx, cy, 5, TFT_BLACK);
+            draw_map_marker(cx, cy, ui_icons::map_selected);
             const auto name = system_font::ellipsize(_selected_place, M5.Display.width()-40);
             const int label_width = system_font::measure(name)+16;
             M5.Display.fillRect(cx-label_width/2, cy+18, label_width, system_font::line_height(), TFT_WHITE);

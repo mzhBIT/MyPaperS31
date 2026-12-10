@@ -23,6 +23,7 @@
 #include "ui/FrontlightControls.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "ui/ControlCenter.h"
+#include "ui/UiIconData.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "audio/audio_radio.h"
 #include <esp_app_desc.h>
@@ -2736,18 +2737,31 @@ public:
 
     void loop() override {
         StatusBarActivity::loop();
-        if (_network_job && _network_job->done.load(std::memory_order_acquire) && !M5.Display.displayBusy()) {
+        if (M5.Display.displayBusy()) return;
+        if (_network_job && _network_job->done.load(std::memory_order_acquire)) {
             const auto result = _network_job->result;
+            const bool scan = _network_job->bluetooth_scan;
             _network_job.reset();
             show_result(result);
+            if (scan) {
+                if (result == ESP_ERR_NOT_FOUND) _notice = text(TextId::BluetoothNoDevices);
+                else if (result == ESP_ERR_TIMEOUT) _notice = text(TextId::BluetoothScanNoReply);
+                else if (result == ESP_ERR_NOT_FINISHED) _notice = text(TextId::BluetoothScanIncomplete);
+            }
+            draw(false);
+            return;
+        }
+        if (_page != TextId::Bluetooth) return;
+        if (_network_job) {
+            if (_network_job->bluetooth_scan &&
+                uint32_t(lgfx::millis() - _last_bt_scan_draw) >= 650 &&
+                _shown_bt_scan_revision != bluetooth_audio_scan_revision()) {
+                draw(false);
+            }
+        } else if (_shown_bt_mode != bluetooth_audio_mode() ||
+                   _shown_bt_link_revision != bluetooth_audio_link_revision()) {
             draw(false);
         }
-#if CONFIG_IDF_TARGET_ESP32S31
-        if (_page == TextId::Bluetooth && !_network_job && !M5.Display.displayBusy() &&
-            (_shown_bt_mode != bluetooth_audio_mode() || _shown_bt_connected != bluetooth_audio_connected())) {
-            draw(false);
-        }
-#endif
     }
 
     bool on_touch(const TouchEvent &event) override {
@@ -2807,6 +2821,7 @@ private:
         std::function<esp_err_t()> run;
         esp_err_t result = ESP_OK;
         std::atomic_bool done{false};
+        bool bluetooth_scan = false;
     };
 
     TextId _page;
@@ -2818,7 +2833,8 @@ private:
     bool _shown = false;
 #if CONFIG_IDF_TARGET_ESP32S31
     bluetooth_audio_mode_t _shown_bt_mode = BLUETOOTH_AUDIO_LOCAL;
-    bool _shown_bt_connected = false;
+    uint32_t _shown_bt_link_revision = 0;
+    uint32_t _shown_bt_scan_revision = 0, _last_bt_scan_draw = 0;
 #endif
 
     static const char *text(TextId id) { return ui_locale::text(id); }
@@ -2826,6 +2842,23 @@ private:
     static int slider_left() { return PAD + 30; }
     static int slider_right() { return M5.Display.width() - PAD - 30; }
     static int row_height() { return std::max(94, 2 * system_font::line_height() + 12); }
+
+    static const IconBitmap1bpp *settings_icon(TextId id) {
+        switch (id) {
+        case TextId::AirplaneMode: return &ui_icons::send;
+        case TextId::Wlan: return &ui_icons::wifi;
+        case TextId::Bluetooth: return &ui_icons::bluetooth;
+        case TextId::MobileNetwork: return &ui_icons::mobile_data;
+        case TextId::DisplayAndBrightness: return &ui_icons::sun;
+        case TextId::SoundAndVibration: return &ui_icons::volume;
+        case TextId::NotificationsAndControlCenter: return &ui_icons::bell;
+        case TextId::SettingsApps: return &ui_icons::grid;
+        case TextId::SettingsAi: return &ui_icons::cpu;
+        case TextId::SystemAndUpdates: return &ui_icons::settings;
+        case TextId::Laboratory: return &ui_icons::tool;
+        default: return nullptr;
+        }
+    }
     int visible_rows() const {
         return std::max(1, (int(M5.Display.height()) - HEADER_H - (_notice.empty() ? 0 : 42)) / row_height());
     }
@@ -2851,9 +2884,11 @@ private:
         if (action) action();
     }
 
-    void change_network(std::function<esp_err_t()> operation, TextId progress = TextId::NetworkChanging) {
+    void change_network(std::function<esp_err_t()> operation, TextId progress = TextId::NetworkChanging,
+                        bool bluetooth_scan = false) {
         auto job = std::make_shared<NetworkJob>();
         job->run = std::move(operation);
+        job->bluetooth_scan = bluetooth_scan;
         auto *context = new (std::nothrow) std::shared_ptr<NetworkJob>(job);
         if (context && xTaskCreate([](void *arg) {
                 std::unique_ptr<std::shared_ptr<NetworkJob>> holder(static_cast<std::shared_ptr<NetworkJob> *>(arg));
@@ -2899,7 +2934,7 @@ private:
         switch (mode) {
         case AUDIO_OUTPUT_USB: return TextId::AudioOutputUsb;
         case AUDIO_OUTPUT_AUTO: return TextId::AudioOutputAuto;
-        default: return TextId::AudioOutputSpeaker;
+        default: return bluetooth_audio_headphones_connected() ? TextId::AudioOutputBluetooth : TextId::AudioOutputSpeaker;
         }
     }
 
@@ -2922,6 +2957,23 @@ private:
         launch_phone_ringtone_picker([this, sms](const std::string &path) {
             show_result(sms ? sms_notification_set_path(path.c_str()) : phone_ringtone_set_path(path.c_str()));
         }, sms);
+    }
+
+    void add_tone_switch(bool sms) {
+        const bool enabled = sms ? sms_notification_enabled() : phone_ringtone_enabled();
+        add(sms ? TextId::SmsTone : TextId::Ringtone, {}, [this, sms, enabled] {
+            const auto result = sms ? sms_notification_set_enabled(!enabled) : phone_ringtone_set_enabled(!enabled);
+            if (!enabled && result == ESP_ERR_NOT_FOUND) {
+                select_tone(sms);
+                return;
+            }
+            show_result(result);
+            draw(false);
+        }, false, enabled);
+        if (enabled) {
+            add(sms ? TextId::ChooseSmsTone : TextId::ChooseRingtone, tone_name(sms),
+                [this, sms] { select_tone(sms); });
+        }
     }
 #endif
 
@@ -2973,11 +3025,13 @@ private:
         }
         case TextId::Bluetooth: {
 #if CONFIG_IDF_TARGET_ESP32S31
+            _shown_bt_link_revision = bluetooth_audio_link_revision();
             const auto mode = bluetooth_audio_mode();
             const bool connected = bluetooth_audio_connected();
             const bool airplane = wifi_setting_airplane_mode();
             _shown_bt_mode = mode;
-            _shown_bt_connected = connected;
+            _shown_bt_scan_revision = bluetooth_audio_scan_revision();
+            _last_bt_scan_draw = lgfx::millis();
             add(TextId::Bluetooth, airplane ? text(TextId::AirplaneMode) : "",
                 airplane ? Action{} : Action([this, mode] {
                     change_network([mode] { return bluetooth_radio_set_enabled(mode == BLUETOOTH_AUDIO_LOCAL); },
@@ -2987,20 +3041,33 @@ private:
             const auto select_mode = [this](bluetooth_audio_mode_t selected) {
                 change_network([selected] { return bluetooth_audio_set_mode(selected); }, TextId::PleaseWait);
             };
-            add(TextId::BluetoothTransmit,
-                connected && mode == BLUETOOTH_AUDIO_TRANSMIT ? text(TextId::Connected) : "",
+            std::string transmit_detail;
+            if (connected && mode == BLUETOOTH_AUDIO_TRANSMIT) {
+                transmit_detail = text(TextId::Connected);
+                char name[64];
+                if (bluetooth_audio_get_peer_name(name, sizeof(name))) {
+                    transmit_detail += "  ";
+                    transmit_detail += name;
+                }
+            }
+            add(TextId::BluetoothTransmit, std::move(transmit_detail),
                 mode == BLUETOOTH_AUDIO_TRANSMIT ? Action{} :
                     Action([select_mode] { select_mode(BLUETOOTH_AUDIO_TRANSMIT); }),
                 false, mode == BLUETOOTH_AUDIO_TRANSMIT);
             char bluetooth_name[64]{};
             if (mode == BLUETOOTH_AUDIO_RECEIVE) bluetooth_audio_get_name(bluetooth_name, sizeof(bluetooth_name));
-            add(TextId::BluetoothReceive, bluetooth_name,
+            std::string receive_detail = bluetooth_name;
+            if (mode == BLUETOOTH_AUDIO_RECEIVE) {
+                if (!receive_detail.empty()) receive_detail += "  ";
+                receive_detail += text(connected ? TextId::Connected : TextId::BluetoothWaiting);
+            }
+            add(TextId::BluetoothReceive, std::move(receive_detail),
                 mode == BLUETOOTH_AUDIO_RECEIVE ? Action{} :
                     Action([select_mode] { select_mode(BLUETOOTH_AUDIO_RECEIVE); }),
                 false, mode == BLUETOOTH_AUDIO_RECEIVE);
             if (mode == BLUETOOTH_AUDIO_TRANSMIT && !connected) {
                 add(TextId::BluetoothScanDevices, {}, [this] {
-                    change_network(bluetooth_audio_scan, TextId::PleaseWait);
+                    change_network(bluetooth_audio_scan, TextId::BluetoothScanning, true);
                 });
                 bluetooth_audio_device_t devices[32];
                 const auto count = bluetooth_audio_devices(devices, 32);
@@ -3043,32 +3110,23 @@ private:
 #if CONFIG_MYPAPER_S31_CELLULAR
             if (cellular_network_available()) {
                 group(TextId::Phone);
-                const auto tone = tone_name(true);
-                group(TextId::SmsTone, tone.empty() ? text(TextId::Off) : tone);
-                add(TextId::SmsVibration, {}, [this] {
-                    show_result(sms_set_vibration(!sms_vibration_enabled())); draw(false);
-                }, false, sms_vibration_enabled());
+                group(TextId::Messages);
             }
 #endif
             break;
 #if CONFIG_MYPAPER_S31_CELLULAR
-        case TextId::Phone: {
-            const auto tone = tone_name(false);
+        case TextId::Phone:
             add(TextId::IncomingCallVibration, {}, [this] {
                 show_result(phone_set_incoming_vibration(!phone_incoming_vibration_enabled())); draw(false);
             }, false, phone_incoming_vibration_enabled());
-            add(TextId::ChooseRingtone, tone.empty() ? text(TextId::NoRingtone) : tone,
-                [this] { select_tone(false); });
-            add(TextId::NoRingtone, {}, [this] { show_result(phone_ringtone_set_path("")); draw(false); }, false);
+            add_tone_switch(false);
             break;
-        }
-        case TextId::SmsTone: {
-            const auto tone = tone_name(true);
-            add(TextId::ChooseSmsTone, tone.empty() ? text(TextId::Off) : tone,
-                [this] { select_tone(true); });
-            add(TextId::DisableSmsTone, {}, [this] { show_result(sms_notification_set_path("")); draw(false); }, false);
+        case TextId::Messages:
+            add(TextId::SmsVibration, {}, [this] {
+                show_result(sms_set_vibration(!sms_vibration_enabled())); draw(false);
+            }, false, sms_vibration_enabled());
+            add_tone_switch(true);
             break;
-        }
 #endif
         case TextId::AudioOutput:
             add_output(AUDIO_OUTPUT_AUTO);
@@ -3137,7 +3195,11 @@ private:
         _focus = std::clamp(_focus, 0, std::max(0, int(_rows.size()) - 1));
         if (_focus >= _first + rows) _first = _focus - rows + 1;
         auto &display = M5.Display;
-        const int width = display.width(), left = PAD + list_focus::text_inset();
+        constexpr int icon_edge = 32, icon_gap = 14;
+        const bool has_icons = _page == TextId::Settings;
+        const int width = display.width();
+        const int icon_left = PAD + list_focus::text_inset();
+        const int left = icon_left + (has_icons ? icon_edge + icon_gap : 0);
         const int row_h = row_height(), line_h = system_font::line_height();
         display.startWrite();
         display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
@@ -3156,6 +3218,13 @@ private:
             const int title_width = trailing.empty() ? available : available - system_font::measure(trailing) - 18;
             display.drawFastHLine(PAD, top + row_h - 1, width - 2 * PAD, TFT_BLACK);
             list_focus::draw(display, PAD, top, row_h, index == _focus);
+            if (const auto *icon = has_icons ? settings_icon(row.title) : nullptr) {
+                const int longest = std::max(icon->width, icon->height);
+                draw_icon_1bpp(display, *icon, icon_left + icon_edge / 2, top + row_h / 2,
+                               TFT_BLACK, TFT_WHITE,
+                               (icon->width * icon_edge + longest / 2) / longest,
+                               (icon->height * icon_edge + longest / 2) / longest);
+            }
             const char *label = row.label.empty() ? text(row.title) : row.label.c_str();
             system_font::draw_left(display, system_font::ellipsize(label, title_width), left, main_y);
             if (row.title == TextId::Volume) {
