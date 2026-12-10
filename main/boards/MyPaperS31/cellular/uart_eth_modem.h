@@ -19,9 +19,6 @@
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-#include "iot_eth.h"
-#include "iot_eth_netif_glue.h"
-#include "iot_eth_types.h"
 
 /**
 * @brief UART Ethernet Modem driver for 4G modules (EC801E, NT26K, etc.)
@@ -31,7 +28,7 @@
 * - UART communication with frame protocol
 * - AT command processing
 * - Network state management
-* - Integration with ESP-IDF's iot_eth and esp_netif
+* - Integration with ESP-IDF esp_netif
 *
 * MRDY/SRDY Protocol:
 *   - MRDY (Master Busy): AP -> Modem, low = busy/working, high = idle/can sleep
@@ -127,15 +124,14 @@ public:
     * 1. Initialize UART and GPIO
     * 2. Create TX/RX tasks
     * 3. Run initialization sequence (AT commands)
-    * 4. Establish handshake with modem
-    * 5. Install iot_eth driver and create netif
+    * 4. Select the SIM and register the modem
     *
     * @return ESP_OK on success
     */
     esp_err_t Start();
     // Synchronous hardware-only probe. Uses framed AT + MRDY/SRDY, then
     // tears down transport; never configures SIM, registers or creates netif.
-    esp_err_t Probe();
+    esp_err_t Probe(esp_err_t *radio_off_result = nullptr);
 
     /**
     * @brief Stop the modem
@@ -178,7 +174,11 @@ public:
     bool IsInitialized() const { return initialized_.load(); }
     bool IsInitializing() const { return initializing_.load(); }
     int GetSimSlot() const { return sim_slot_.load(); }
+    bool IsRegistered() const { return registered_.load(); }
     bool HasDataLink() const;
+    bool IsDataEnabled() const { return data_enabled_.load(); }
+    // Called by the cellular worker after radio initialization.
+    esp_err_t SetDataEnabled(bool enabled);
 
     /**
      * @brief Set callback for network event changes
@@ -206,6 +206,7 @@ private:
     std::atomic<int> sim_slot_{-1};
     std::atomic<bool> registered_{false};
     esp_err_t ConfigureSimSlot();
+    esp_err_t StartDataDevice();
     // Frame type
     enum class FrameType : uint8_t {
         kEthernet = 0,
@@ -281,10 +282,10 @@ private:
     // Initialization and cleanup
     esp_err_t InitUart();
     esp_err_t InitGpio();
-    esp_err_t InitIotEth();
+    esp_err_t InitDataNetif();
     void DeinitUart();
     void DeinitGpio();
-    void DeinitIotEth();
+    void DeinitDataNetif();
 
     // Task implementation (single task with UHCI DMA)
     void MainTaskRun();
@@ -339,7 +340,7 @@ private:
     void SetNetworkEvent(UartEthModemEvent event, const std::string& detail = "");
 
     // Resource cleanup
-    void CleanupResources(bool cleanup_iot_eth = true);
+    void CleanupResources(bool cleanup_data_netif = true);
 
     void ConfigureDns(const esp_netif_ip_info_t& ip);
 
@@ -428,11 +429,8 @@ private:
     // Callback
     UartEthModemEventCallback network_event_callback_;
 
-    // iot_eth related
-    iot_eth_driver_t driver_{};
-    iot_eth_handle_t eth_handle_ = nullptr;
-    iot_eth_mediator_t* mediator_ = nullptr;
-    iot_eth_netif_glue_handle_t glue_ = nullptr;
+    // The cell worker owns the netif. RX uses it only while data is enabled.
+    std::atomic<bool> data_enabled_{false};
     esp_netif_t* eth_netif_ = nullptr;
     esp_event_handler_instance_t ip_event_handler_instance_ = nullptr;
 

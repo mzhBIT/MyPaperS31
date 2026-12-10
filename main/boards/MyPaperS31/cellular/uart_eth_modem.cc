@@ -12,6 +12,7 @@
 #include <new>
 #include <cstdlib>
 #include "time/network_time.h"
+#include "wifi/wifi_setting.h"
 
 #include <esp_check.h>
 #include <esp_log.h>
@@ -37,51 +38,6 @@ UartEthModem::UartEthModem(const Config& config) : config_(config) {
         ESP_LOGE(kTag, "Failed to create event group");
         // Start reports allocation failure; leave the device usable.
     }
-
-    // Initialize driver structure
-    driver_.name = "uart_eth";
-    driver_.init = [](iot_eth_driver_t* driver) -> esp_err_t {
-        // Already initialized
-        return ESP_OK;
-    };
-    driver_.deinit = [](iot_eth_driver_t* driver) -> esp_err_t {
-        return ESP_OK;
-    };
-    driver_.start = [](iot_eth_driver_t* driver) -> esp_err_t {
-        return ESP_OK;
-    };
-    driver_.stop = [](iot_eth_driver_t* driver) -> esp_err_t {
-        return ESP_OK;
-    };
-    driver_.transmit = [](iot_eth_driver_t* driver, uint8_t* buf, size_t len) -> esp_err_t {
-        // Get UartEthModem instance using container_of pattern
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-        auto* self = reinterpret_cast<UartEthModem*>(reinterpret_cast<char*>(driver) - offsetof(UartEthModem, driver_));
-#pragma GCC diagnostic pop
-        if (!self->handshake_done_.load()) {
-            return ESP_ERR_INVALID_STATE;
-        }
-
-        // Non-blocking: enqueue frame for TX task to send
-        return self->EnqueueTxFrame(buf, len);
-    };
-    driver_.get_addr = [](iot_eth_driver_t* driver, uint8_t* mac) -> esp_err_t {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-        auto* self = reinterpret_cast<UartEthModem*>(reinterpret_cast<char*>(driver) - offsetof(UartEthModem, driver_));
-#pragma GCC diagnostic pop
-        memcpy(mac, self->mac_addr_, 6);
-        return ESP_OK;
-    };
-    driver_.set_mediator = [](iot_eth_driver_t* driver, iot_eth_mediator_t* mediator) -> esp_err_t {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-        auto* self = reinterpret_cast<UartEthModem*>(reinterpret_cast<char*>(driver) - offsetof(UartEthModem, driver_));
-#pragma GCC diagnostic pop
-        self->mediator_ = mediator;
-        return ESP_OK;
-    };
 }
 
 UartEthModem::~UartEthModem() {
@@ -98,10 +54,14 @@ esp_err_t UartEthModem::Start() {
     return StartTransport(true);
 }
 
-esp_err_t UartEthModem::Probe() {
+esp_err_t UartEthModem::Probe(esp_err_t *radio_off_result) {
     if (event_queue_ || initialized_.load()) return ESP_ERR_INVALID_STATE;
     auto result = StartTransport(false);
     if (result == ESP_OK) result = AtDetect();
+    if (radio_off_result) {
+        std::string response;
+        *radio_off_result = result == ESP_OK ? SendAt("AT+CFUN=0", response, 8000) : result;
+    }
     const auto cleanup = Stop();
     // No transport resources remain, but keep the dedicated handshake output
     // at idle so a fitted module is not left awake by a floating MRDY pin.
@@ -281,7 +241,7 @@ esp_err_t UartEthModem::Stop() {
 
     // AT requests observe kEventStop before their queues/UHCI are released.
     std::lock_guard<std::mutex> at_lock(at_mutex_);
-    // Cleanup all resources including iot_eth
+    // Cleanup all resources including the data netif
     CleanupResources(true);
 
     initialized_ = false;
@@ -671,101 +631,32 @@ esp_err_t UartEthModem::InitGpio() {
     return ESP_OK;
 }
 
-esp_err_t UartEthModem::InitIotEth() {
-    // Install iot_eth driver
-    // Local espressif/iot_eth ^0.1 uses user_data (upstream 0.6.1 targets
-    // iot_eth ^1.1 with stack_input_info).
-    iot_eth_config_t eth_cfg = {
-        .driver = &driver_,
-        .stack_input = nullptr,
-        .user_data = this,
+esp_err_t UartEthModem::InitDataNetif() {
+    esp_netif_config_t config = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_inherent_config_t base = *config.base;
+    base.flags = static_cast<esp_netif_flags_t>(base.flags & ~ESP_NETIF_FLAG_GARP);
+    base.if_key = "S31_NT26";
+    base.if_desc = "nt26";
+    config.base = &base;
+    eth_netif_ = esp_netif_new(&config);
+    if (!eth_netif_) return ESP_ERR_NO_MEM;
+
+    esp_netif_driver_ifconfig_t driver{};
+    driver.handle = this;
+    driver.transmit = [](void *context, void *buffer, size_t size) -> esp_err_t {
+        auto *self = static_cast<UartEthModem *>(context);
+        if (!self->data_enabled_.load()) return ESP_ERR_INVALID_STATE;
+        return self->EnqueueTxFrame(static_cast<const uint8_t *>(buffer), size);
     };
-
-    esp_err_t ret = iot_eth_install(&eth_cfg, &eth_handle_);
-    ESP_RETURN_ON_ERROR(ret, kTag, "Failed to install iot_eth driver");
-
-    // Create netif with GARP disabled
-    esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
-    // Copy base config to modify flags (original is const)
-    esp_netif_inherent_config_t base_cfg = *netif_cfg.base;
-    base_cfg.flags = static_cast<esp_netif_flags_t>(base_cfg.flags & ~ESP_NETIF_FLAG_GARP);
-    base_cfg.if_key = "S31_NT26";
-    base_cfg.if_desc = "nt26";
-    netif_cfg.base = &base_cfg;
-    eth_netif_ = esp_netif_new(&netif_cfg);
-    if (!eth_netif_) {
-        ESP_LOGE(kTag, "Failed to create netif");
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
-        return ESP_ERR_NO_MEM;
+    driver.driver_free_rx_buffer = [](void *, void *buffer) { free(buffer); };
+    auto result = esp_netif_set_driver_config(eth_netif_, &driver);
+    if (result == ESP_OK) result = esp_netif_set_mac(eth_netif_, mac_addr_);
+    if (result == ESP_OK) {
+        result = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
+                                                      &IpEventHandler, this, &ip_event_handler_instance_);
     }
-
-    // Create glue and attach
-    glue_ = iot_eth_new_netif_glue(eth_handle_);
-    if (!glue_) {
-        ESP_LOGE(kTag, "Failed to create netif glue");
-        esp_netif_destroy(eth_netif_);
-        eth_netif_ = nullptr;
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
-        return ESP_ERR_NO_MEM;
-    }
-
-    ret = esp_netif_attach(eth_netif_, glue_);
-    if (ret != ESP_OK) {
-        iot_eth_del_netif_glue(glue_);
-        glue_ = nullptr;
-        esp_netif_destroy(eth_netif_);
-        eth_netif_ = nullptr;
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
-        return ret;
-    }
-
-    // Start iot_eth
-    ret = iot_eth_start(eth_handle_);
-    if (ret != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to start iot_eth");
-        iot_eth_del_netif_glue(glue_);
-        glue_ = nullptr;
-        esp_netif_destroy(eth_netif_);
-        eth_netif_ = nullptr;
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
-        return ret;
-    }
-
-    // Register IP event handler to detect when we get an IP address
-    ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
-                                              &IpEventHandler, this,
-                                              &ip_event_handler_instance_);
-    if (ret != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to register IP event handler");
-        iot_eth_stop(eth_handle_);
-        iot_eth_del_netif_glue(glue_);
-        glue_ = nullptr;
-        esp_netif_destroy(eth_netif_);
-        eth_netif_ = nullptr;
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
-        return ret;
-    }
-
-    // Notify iot_eth of link state changes (critical for netif to work)
-    // This triggers IOT_ETH_EVENT_CONNECTED which starts DHCP
-    if (mediator_) {
-        // iot_eth 0.x needs GET_MAC to populate MAC; LL_INIT alone is a no-op.
-        mediator_->on_stage_changed(mediator_, IOT_ETH_STAGE_GET_MAC, nullptr);
-        iot_eth_link_t link_status = IOT_ETH_LINK_UP;
-        mediator_->on_stage_changed(mediator_, IOT_ETH_STAGE_LINK, &link_status);
-    }
-
-    // Clear DNS cache
-    tcpip_callback([](void* arg) -> void {
-        dns_clear_cache();
-    }, nullptr);
-
-    return ESP_OK;
+    if (result != ESP_OK) DeinitDataNetif();
+    return result;
 }
 
 void UartEthModem::DeinitUart() {
@@ -790,32 +681,15 @@ void UartEthModem::DeinitGpio() {
     gpio_reset_pin(config_.srdy_pin);
 }
 
-void UartEthModem::DeinitIotEth() {
-    // Unregister IP event handler first
+void UartEthModem::DeinitDataNetif() {
+    (void)SetDataEnabled(false);
     if (ip_event_handler_instance_) {
-        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP,
-                                              ip_event_handler_instance_);
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler_instance_);
         ip_event_handler_instance_ = nullptr;
     }
-    data_link_configured_.store(false);
-    if (eth_handle_) {
-        iot_eth_stop(eth_handle_);
-    }
-    if (glue_) {
-        iot_eth_del_netif_glue(glue_);
-        glue_ = nullptr;
-    }
     if (eth_netif_) {
-        // Stop DHCP client first to prevent use-after-free in dhcp_fine_tmr
-        // The DHCP timer runs periodically and accesses netif's DHCP data;
-        // destroying netif without stopping DHCP causes crash.
-        esp_netif_dhcpc_stop(eth_netif_);
         esp_netif_destroy(eth_netif_);
         eth_netif_ = nullptr;
-    }
-    if (eth_handle_) {
-        iot_eth_uninstall(eth_handle_);
-        eth_handle_ = nullptr;
     }
 }
 
@@ -859,6 +733,10 @@ void UartEthModem::TxTaskRun() {
             if (frame.length >= sizeof(FrameHeader)) {
                 const auto *header = reinterpret_cast<const FrameHeader *>(frame.data);
                 if (header->GetType() == FrameType::kEthernet) {
+                    if (!frame.completion && !data_enabled_.load()) {
+                        free(frame.data);
+                        continue;
+                    }
                     const size_t size = header->GetPayloadLength();
                     if (size <= frame.length - sizeof(FrameHeader)) {
                         tcp_ticket = nt26::TcpHandshakeTrace::tx_begin(frame.data + sizeof(FrameHeader), size);
@@ -1364,17 +1242,6 @@ void UartEthModem::InitTaskRun() {
             goto exit;
         }
 
-        // No SIM / registration failure intentionally retains only AT access.
-        // A DHCP interface must not be advertised until the modem handshake.
-        if (handshake_done_.load() && InitIotEth() != ESP_OK) {
-            ESP_LOGE(kTag, "Failed to initialize iot_eth");
-            SetNetworkEvent(UartEthModemEvent::ErrorInitFailed, "Failed to initialize netif");
-            stop_flag_ = true;
-            initializing_ = false;
-            xEventGroupSetBits(event_group_, kEventStop);
-            goto exit;
-        }
-
         ESP_LOGD(kTag, "Initialization complete");
         initializing_ = false;
 
@@ -1520,17 +1387,14 @@ void UartEthModem::HandleEthFrame(uint8_t* data, size_t length) {
             ESP_LOGD(kTag, "Handshake ACK received");
             handshake_done_ = true;
             xEventGroupSetBits(event_group_, kEventHandshakeDone);
-            // Mark as initialized, but wait for IP_EVENT_ETH_GOT_IP for network ready
-            initialized_ = true;
         }
         free(data);
         return;
     }
 
-    // Forward to iot_eth stack
-    if (mediator_) {
-        // Note: mediator->stack_input takes ownership of data (frees it)
-        mediator_->stack_input(mediator_, data, length);
+    // esp_netif takes ownership of the received buffer.
+    if (data_enabled_.load()) {
+        esp_netif_receive(eth_netif_, data, length, nullptr);
     } else {
         free(data);
     }
@@ -1758,7 +1622,17 @@ esp_err_t UartEthModem::RunNormalModeInitSequence() {
         return ESP_OK;
     }
 
-    int state=0;
+    ret = SendAt("AT+ECSCLKEX=1," + std::to_string(kModemSleepTimeoutS) + ",30", resp, 1000);
+    if (ret != ESP_OK) ESP_LOGW(kTag, "Failed to configure modem sleep: %s", esp_err_to_name(ret));
+    initialized_.store(true);
+    ESP_LOGI(kTag, "NT26 registered for phone and SMS");
+    return ESP_OK;
+}
+
+esp_err_t UartEthModem::StartDataDevice() {
+    std::string resp;
+    esp_err_t ret;
+    int state = 0;
     if (SendAt("AT+ECNETDEVCTL?", resp, 1000) == ESP_OK) {
         sscanf(resp.c_str(), "\r\n+ECNETDEVCTL: %*d,%*d,%*d,%d", &state);
     }
@@ -1766,8 +1640,6 @@ esp_err_t UartEthModem::RunNormalModeInitSequence() {
         ESP_LOGI(kTag, "Network device already started");
         handshake_done_ = true;
         xEventGroupSetBits(event_group_, kEventHandshakeDone);
-        // Mark as initialized, but wait for IP_EVENT_ETH_GOT_IP for network ready
-        initialized_ = true;
     } else {
         ESP_LOGI(kTag, "Starting network device...");
         ret = SendAt("AT+ECNETDEVCTL=2,1,1", resp, 5000);
@@ -1799,15 +1671,40 @@ esp_err_t UartEthModem::RunNormalModeInitSequence() {
         return ESP_ERR_TIMEOUT;
     }
 
-    // Set modem sleep parameters
-    ret = SendAt("AT+ECSCLKEX=1," + std::to_string(kModemSleepTimeoutS) + ",30", resp, 1000);
-    if (ret != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to set modem sleep parameters");
-        SetNetworkEvent(UartEthModemEvent::ErrorInitFailed, "Failed to set modem sleep parameters (ECSCLKEX)");
-        return ret;
-    }
+    return ESP_OK;
+}
 
-    ESP_LOGI(kTag, "Modem initialization complete!");
+esp_err_t UartEthModem::SetDataEnabled(bool enabled) {
+    if (data_enabled_.load() == enabled) return ESP_OK;
+    if (!enabled) {
+        // Keep the netif object alive for the next handoff. Block Ethernet
+        // input/output and stop DHCP without touching UART or the AT channel.
+        data_enabled_.store(false);
+        data_link_configured_.store(false);
+        if (eth_netif_) {
+            esp_netif_action_disconnected(eth_netif_, nullptr, 0, nullptr);
+            esp_netif_action_stop(eth_netif_, nullptr, 0, nullptr);
+        }
+        ESP_LOGI(kTag, "NT26 IP disabled; phone and SMS remain registered");
+        return ESP_OK;
+    }
+    if (!registered_.load() || !initialized_.load() || stop_flag_.load()) return ESP_ERR_INVALID_STATE;
+    if (!eth_netif_) {
+        if (!handshake_done_.load()) {
+            const auto result = StartDataDevice();
+            if (result != ESP_OK) return result;
+        }
+        const auto result = InitDataNetif();
+        if (result != ESP_OK) return result;
+    }
+    data_enabled_.store(true);
+    esp_netif_action_start(eth_netif_, nullptr, 0, nullptr);
+    esp_netif_action_connected(eth_netif_, nullptr, 0, nullptr);
+    if (!esp_netif_is_netif_up(eth_netif_)) {
+        (void)SetDataEnabled(false);
+        return ESP_ERR_INVALID_STATE;
+    }
+    tcpip_callback([](void*) { dns_clear_cache(); }, nullptr);
     return ESP_OK;
 }
 
@@ -1987,7 +1884,7 @@ void UartEthModem::SetNetworkEvent(UartEthModemEvent event, const std::string& d
 
 bool UartEthModem::HasDataLink() const {
     esp_netif_ip_info_t ip{};
-    return data_link_configured_.load() && registered_.load() && eth_netif_ &&
+    return data_enabled_.load() && data_link_configured_.load() && registered_.load() && eth_netif_ &&
         esp_netif_is_netif_up(eth_netif_) && esp_netif_get_ip_info(eth_netif_, &ip) == ESP_OK && ip.ip.addr != 0;
 }
 
@@ -2025,7 +1922,9 @@ void UartEthModem::IpEventHandler(void* arg, esp_event_base_t event_base,
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
         const auto *event = static_cast<ip_event_got_ip_t *>(event_data);
-        if (self->stop_flag_.load() || !event || event->esp_netif != self->eth_netif_ ||
+        if (self->stop_flag_.load() || !self->data_enabled_.load() ||
+            wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR ||
+            !event || event->esp_netif != self->eth_netif_ ||
             !event->ip_info.ip.addr) return;
         const auto result = esp_netif_set_default_netif(self->eth_netif_);
         if (result != ESP_OK) {
@@ -2040,12 +1939,11 @@ void UartEthModem::IpEventHandler(void* arg, esp_event_base_t event_base,
     }
 }
 
-void UartEthModem::CleanupResources(bool cleanup_iot_eth) {
+void UartEthModem::CleanupResources(bool cleanup_data_netif) {
     // 先断开握手中断，事件队列须保留到所有中断生产者停止之后。
     DeinitGpio();
-    // Cleanup iot_eth if requested
-    if (cleanup_iot_eth) {
-        DeinitIotEth();
+    if (cleanup_data_netif) {
+        DeinitDataNetif();
     }
 
     // Cleanup UHCI controller

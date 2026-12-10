@@ -28,6 +28,8 @@ std::mutex command_mutex;
 TaskHandle_t worker = nullptr;
 std::atomic<bool> wanted{false}, suspended{false}, stopped{true};
 std::atomic<bool> hardware_missing{false};
+std::atomic<uint32_t> data_pause_sequence{0}, data_pause_ack{0}; // Odd sequence requests a pause.
+std::atomic<bool> registered{false};
 std::atomic<bool> park_requested{false}, parked{false};
 std::atomic<int64_t> wake_confirmation_until{0};
 std::atomic<bool> boot_modem_present{false};
@@ -88,6 +90,7 @@ void run(void *) {
     uint32_t active_request = 0;
     int persisted_slot = preferred_slot.load();
     int64_t last_signal = 0;
+    int64_t next_data_retry = 0;
     int64_t previous_wake_deadline = 0;
     int64_t next_wake_query = 0;
     for (;;) {
@@ -100,6 +103,7 @@ void run(void *) {
                 continue;
             }
             publish(CELLULAR_STOPPING);
+            registered.store(false);
             modem->Stop(); // Joins tasks before releasing GPIO, DMA and netif.
             modem.reset();
             csq.store(99);
@@ -155,11 +159,19 @@ void run(void *) {
                     publish(CELLULAR_ERROR, result);
                 }
             } else {
-                last_signal = 0;
+                last_signal = next_data_retry = 0;
                 ESP_LOGI(TAG, "NT26 UART2 2000000, TX=58 RX=59 MRDY=60 SRDY=3; internal=%u PSRAM=%u",
                     unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                     unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
             }
+        }
+        const uint32_t pause = data_pause_sequence.load();
+        const bool data_requested = !(pause & 1) && !wifi_setting_airplane_mode() &&
+                                    wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR;
+        if (!data_requested) {
+            if (modem) (void)modem->SetDataEnabled(false);
+            next_data_retry = 0;
+            data_pause_ack.store(pause);
         }
         if (modem && active_request == request.load()) sms::service_alert();
         if (park_requested.load() && modem && active_request == request.load() &&
@@ -174,8 +186,7 @@ void run(void *) {
             continue;
         }
         parked.store(false);
-        const bool enabled = wanted.load() && !suspended.load() &&
-                             wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR;
+        const bool enabled = wanted.load() && !suspended.load() && !wifi_setting_airplane_mode();
         const auto wake_deadline = wake_confirmation_until.load();
         const auto now_us = esp_timer_get_time();
         if (wake_deadline != previous_wake_deadline) {
@@ -207,12 +218,27 @@ void run(void *) {
                 if (result == ESP_OK) persisted_slot = slot;
                 else { publish(CELLULAR_ERROR, result); persisted_slot = slot; }
             }
-            if (!modem->IsInitializing()) {
-                if (modem->HasDataLink()) {
-                    if (state.load() == CELLULAR_SEARCHING) publish(CELLULAR_ONLINE);
-                } else if (state.load() == CELLULAR_ONLINE) publish(CELLULAR_SEARCHING);
-            }
             const auto now = esp_timer_get_time();
+            const bool ready = enabled && modem->IsRegistered() && modem->IsInitialized() && !modem->IsInitializing();
+            registered.store(ready);
+            if (ready && !data_requested) {
+                publish(CELLULAR_REGISTERED);
+            } else if (ready && data_requested) {
+                if (!modem->IsDataEnabled() && now >= next_data_retry &&
+                    !phone::busy() && !phone::incoming_check_pending() && !sms::has_pending_work()) {
+                    publish(CELLULAR_SEARCHING);
+                    const auto result = modem->SetDataEnabled(true);
+                    if (result != ESP_OK) {
+                        publish(CELLULAR_ERROR, result);
+                        next_data_retry = esp_timer_get_time() + 5000000;
+                    }
+                }
+                if (modem->HasDataLink()) publish(CELLULAR_ONLINE);
+                else if (state.load() == CELLULAR_ONLINE || state.load() == CELLULAR_REGISTERED)
+                    publish(CELLULAR_SEARCHING);
+            } else if (state.load() == CELLULAR_REGISTERED || state.load() == CELLULAR_ONLINE) {
+                publish(CELLULAR_SEARCHING);
+            }
             if (!phone::busy() && !modem->IsInitializing() && modem->IsInitialized() && now - last_signal >= 5000000) {
                 const int signal = modem->GetSignalStrength();
                 if (csq.exchange(signal) != signal) ++revision;
@@ -254,7 +280,11 @@ extern "C" esp_err_t cellular_network_probe_at_boot() {
     }
     if (result == ESP_OK) {
         std::unique_ptr<UartEthModem> modem(new (std::nothrow) UartEthModem(modem_config()));
-        result = modem ? modem->Probe() : ESP_ERR_NO_MEM;
+        esp_err_t radio_off_result = ESP_OK;
+        result = modem ? modem->Probe(wifi_setting_airplane_mode()
+                                         ? &radio_off_result : nullptr) : ESP_ERR_NO_MEM;
+        if (result == ESP_OK && radio_off_result != ESP_OK)
+            ESP_LOGW(TAG, "Could not disable modem radio at boot: %s", esp_err_to_name(radio_off_result));
         // Probe has joined its tasks and released UART/UHCI before destruction.
     }
     boot_modem_present.store(result == ESP_OK);
@@ -281,14 +311,11 @@ extern "C" esp_err_t cellular_network_load_config() {
 extern "C" esp_err_t cellular_network_start() {
     std::lock_guard<std::mutex> lock(command_mutex);
     if (!boot_modem_present.load()) return ESP_ERR_NOT_FOUND;
-    if (suspended.load() || wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR)
-        return ESP_ERR_INVALID_STATE;
+    if (suspended.load() || wifi_setting_airplane_mode()) return ESP_ERR_INVALID_STATE;
     if (hardware_missing.load()) return ESP_ERR_NOT_FOUND;
     const auto result = ensure_worker();
     if (result != ESP_OK) return result;
-    if (!wanted.load() || (!phone::busy() &&
-        (state.load() == CELLULAR_ERROR || state.load() == CELLULAR_NO_SIM ||
-         state.load() == CELLULAR_REGISTRATION_DENIED))) {
+    if (!wanted.load()) {
         ++request;
         stopped.store(false);
         wanted.store(true);
@@ -309,21 +336,73 @@ extern "C" esp_err_t cellular_network_stop(int timeout_ms) {
     while (!stopped.load() && esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(10));
     return stopped.load() ? ESP_OK : ESP_ERR_TIMEOUT;
 }
+extern "C" esp_err_t cellular_network_disable_radio() {
+    if (!boot_modem_present.load()) return ESP_OK;
+    const auto stopped_result = cellular_network_stop(15000);
+    if (stopped_result != ESP_OK) return stopped_result;
+    std::lock_guard<std::mutex> lock(command_mutex);
+    if (wanted.load() || !stopped.load()) return ESP_ERR_INVALID_STATE;
+    auto result = ensure_rails();
+    if (result != ESP_OK) return result;
+    std::unique_ptr<UartEthModem> modem(new (std::nothrow) UartEthModem(modem_config()));
+    if (!modem) return ESP_ERR_NO_MEM;
+    esp_err_t radio_off_result = ESP_OK;
+    result = modem->Probe(&radio_off_result);
+    return result == ESP_OK ? radio_off_result : result;
+}
+
+extern "C" esp_err_t cellular_network_pause_data(int timeout_ms) {
+    std::lock_guard<std::mutex> lock(command_mutex);
+    const uint32_t pause = data_pause_sequence.load() | 1u;
+    data_pause_sequence.store(pause);
+    if (!worker) return ESP_OK;
+    wake();
+    const auto deadline = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
+    while (data_pause_ack.load() != pause && esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(10));
+    if (data_pause_ack.load() == pause) return ESP_OK;
+    data_pause_sequence.store(pause + 1);
+    wake();
+    return ESP_ERR_TIMEOUT;
+}
+
+extern "C" void cellular_network_resume_data() {
+    std::lock_guard<std::mutex> lock(command_mutex);
+    const uint32_t pause = data_pause_sequence.load();
+    if (pause & 1) data_pause_sequence.store(pause + 1);
+    wake();
+}
+
 extern "C" esp_err_t cellular_network_retry() {
+    std::lock_guard<std::mutex> lock(command_mutex);
     if (!boot_modem_present.load()) return ESP_ERR_NOT_FOUND;
-    hardware_missing.store(false); // Explicit user action, not an app's reconnect loop.
-    return cellular_network_start();
+    if (suspended.load() || wifi_setting_airplane_mode() || phone::busy()) return ESP_ERR_INVALID_STATE;
+    hardware_missing.store(false);
+    const auto result = ensure_worker();
+    if (result != ESP_OK) return result;
+    ++request;
+    stopped.store(false);
+    wanted.store(true);
+    publish(CELLULAR_STARTING);
+    wake();
+    return ESP_OK;
 }
 extern "C" bool cellular_network_is_online() {
-    return wanted.load() && !suspended.load() && state.load() == CELLULAR_ONLINE;
+    return wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR &&
+           !(data_pause_sequence.load() & 1) && wanted.load() && !suspended.load() && state.load() == CELLULAR_ONLINE;
 }
+extern "C" bool cellular_network_is_registered() {
+    return !wifi_setting_airplane_mode() && wanted.load() && !suspended.load() && registered.load();
+}
+
 extern "C" esp_err_t cellular_network_wait_online(int timeout_ms) {
+    if (wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR) return ESP_ERR_INVALID_STATE;
     const auto result = cellular_network_start();
     if (result != ESP_OK) return result;
     const auto epoch = request.load();
     const int64_t deadline = esp_timer_get_time() + int64_t(timeout_ms > 0 ? timeout_ms : 60000) * 1000;
     while (esp_timer_get_time() < deadline) {
-        if (epoch != request.load() || suspended.load()) return ESP_ERR_INVALID_STATE;
+        if (epoch != request.load() || suspended.load() || (data_pause_sequence.load() & 1) ||
+            wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR) return ESP_ERR_INVALID_STATE;
         if (cellular_network_is_online()) return ESP_OK;
         const auto current = state.load();
         if (current == CELLULAR_NO_SIM || current == CELLULAR_REGISTRATION_DENIED || current == CELLULAR_ERROR ||
@@ -343,8 +422,7 @@ extern "C" esp_err_t cellular_network_set_sim_slot(int slot) {
     std::lock_guard<std::mutex> lock(command_mutex);
     if (phone::busy()) return ESP_ERR_INVALID_STATE;
     if (!boot_modem_present.load()) return ESP_ERR_NOT_FOUND;
-    if (suspended.load() || wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR)
-        return ESP_ERR_INVALID_STATE;
+    if (suspended.load() || wifi_setting_airplane_mode()) return ESP_ERR_INVALID_STATE;
     hardware_missing.store(false);
     const auto result = ensure_worker();
     if (result != ESP_OK) return result;
@@ -362,7 +440,7 @@ extern "C" esp_err_t cellular_network_suspend() {
 }
 extern "C" void cellular_network_resume() {
     suspended.store(false);
-    if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) (void)cellular_network_start();
+    if (cellular_network_available() && !wifi_setting_airplane_mode()) (void)cellular_network_start();
 }
 
 
@@ -372,8 +450,7 @@ void notify_modem_alert() { wake(); }
 bool requested_for_standby()
 {
 #if CONFIG_MYPAPER_S31_CELLULAR_WAKE
-    return wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR &&
-           cellular_network_is_online() && confirmed_slot.load() == 0;
+    return cellular_network_is_registered() && confirmed_slot.load() == 0;
 #else
     return false;
 #endif

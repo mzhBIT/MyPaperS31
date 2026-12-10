@@ -32,7 +32,8 @@ public:
         M5.Display.fillRect(0,0,M5.Display.width(),height,TFT_WHITE);
         _clock=shelf_status_bar::draw();
         const auto box=app_status_bar_layout::title(M5.Display.width(),
-            status_clock::left+system_font::measure(_clock,status_clock::pixels));
+            status_clock::left+system_font::measure(_clock,status_clock::pixels),
+            shelf_status_bar::has_cellular_indicator());
         const auto label=fit(title,box.w,app_status_bar_layout::pixels);
         system_font::draw_on_background(M5.Display,label,
             M5.Display.width()/2-system_font::measure(label,app_status_bar_layout::pixels)/2,

@@ -87,5 +87,7 @@ esp_err_t settings_restore_defaults()
     if (vibration_result != ESP_OK) return vibration_result;
     const esp_err_t sms_tone_result = clear_preferences("phone", "sms_tone");
     if (sms_tone_result != ESP_OK) return sms_tone_result;
+    const esp_err_t sms_vibration_result = clear_preferences("phone", "sms_vibrate");
+    if (sms_vibration_result != ESP_OK) return sms_vibration_result;
     return verify_credentials_erased();
 }

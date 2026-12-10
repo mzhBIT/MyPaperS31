@@ -480,7 +480,7 @@ void service_alert()
     const bool in_call = phone::busy();
     if (!in_call && phone::incoming_check_pending()) return;
     if (!in_call) {
-        vibration::alert_sms();
+        if (sms_vibration_enabled()) vibration::alert_sms();
         sms_notification_start();
     }
     alerted_revision.store(revision);

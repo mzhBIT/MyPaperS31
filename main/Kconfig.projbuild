@@ -43,14 +43,15 @@ menu "Audio Radio Configuration"
             headsets advertise volume control but time out on GET_MIN/MAX/RES.
 
     config MYPAPER_USB_AUDIO_MAX_VOLUME
-        int "USB headphone software volume ceiling (%)"
-        depends on MYPAPER_USB_AUDIO_SOFTWARE_VOLUME
+        int "USB headphone volume ceiling (%)"
+        depends on MYPAPER_USB_AUDIO
         range 1 100
+        default 10 if IDF_TARGET_ESP32S31
         default 5
         help
-            Limit the maximum PCM amplitude sent to USB headphones. The UI
-            continues to use a 0..100 scale; UI 100 maps to this percentage of
-            full-scale PCM. A value of 50 is approximately -6 dB.
+            Limit USB headphone gain in software or through the UAC2 Feature
+            Unit. The UI uses 0..100; UI 100 maps to this fraction of full-scale
+            amplitude. A value of 50 is approximately -6 dB.
 
     config AUDIO_RADIO_ENABLE_ON_BOOT
         bool "Start network radio on boot"

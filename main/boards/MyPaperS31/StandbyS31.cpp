@@ -10,6 +10,8 @@
 #include "ui/standby_wallpaper.h"
 #include "ui/reader_book_cover.h"
 #include "wifi/wifi_setting.h"
+#include "ui/ControlCenter.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
 #include "modem/cellular_network.h"
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "cellular/PhoneCallS31.h"
@@ -376,7 +378,8 @@ bool service() {
     }
 #endif
     if (manager.is_blocked() || M5.Display.displayBusy() || touch_input_needs_fast_poll()
-        || !manager.can_standby() || wifi_setting_background_busy() || network_time_busy()) return false;
+        || !manager.can_standby() || control_center_radio_busy()
+        || wifi_setting_background_busy() || network_time_busy()) return false;
     auto* activity = manager.current();
     if (!activity) { pending = false; return false; }
     if (!network_time_try_pause()) return false;
@@ -405,6 +408,19 @@ bool service() {
     } touch_resume;
     const bool wifi_enabled = wifi_setting_is_enabled();
     const bool wifi_connected = wifi_setting_is_connected();
+    const auto bluetooth_mode = bluetooth_audio_mode();
+    const bool bluetooth_enabled = bluetooth_mode != BLUETOOTH_AUDIO_LOCAL;
+    const auto restore_bluetooth = [bluetooth_mode] {
+        if (bluetooth_mode == BLUETOOTH_AUDIO_LOCAL || bluetooth_radio_is_enabled()) return;
+        if (xTaskCreate([](void *context) {
+                const auto mode = static_cast<bluetooth_audio_mode_t>(reinterpret_cast<uintptr_t>(context));
+                const auto result = bluetooth_audio_set_mode(mode);
+                if (result != ESP_OK) ESP_LOGW(TAG, "Bluetooth resume failed: %s", esp_err_to_name(result));
+                vTaskDelete(nullptr);
+            }, "bt_resume", 4096, reinterpret_cast<void *>(uintptr_t(bluetooth_mode)), 4, nullptr) != pdPASS) {
+            ESP_LOGW(TAG, "Bluetooth resume task unavailable");
+        }
+    };
     bool keep_cellular = false;
     uint32_t sms_before = 0;
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -414,6 +430,7 @@ bool service() {
     // The normal standby/shutdown path releases NT26 tasks and UHCI.
     esp_err_t ret = keep_cellular ? ESP_OK : cellular_network_suspend();
     if (ret == ESP_OK && wifi_enabled) ret = wifi_setting_deinit(false);
+    if (ret == ESP_OK && bluetooth_enabled) ret = bluetooth_radio_set_enabled(false);
     using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
     Buffer snapshot(nullptr, heap_caps_free);
     auto* panel = static_cast<lgfx::Panel_EPD_2D*>(M5.Display.panel());
@@ -458,6 +475,7 @@ bool service() {
         touch_input_cancel_until_release();
         keys::resume_after_sleep();
         cellular_network_resume();
+        restore_bluetooth();
         if (manager.current()) manager.current()->on_show();
         if (wifi_connected || wifi_setting_get_power_mode() == WIFI_SETTING_POWER_ALWAYS_ON)
             wifi_setting_resume_saved_async();
@@ -498,6 +516,7 @@ bool service() {
     touch_input_cancel_until_release();
     keys::resume_after_sleep(); // Swallow the wake key until its release.
     cellular_network_resume();
+    restore_bluetooth();
     activity->on_standby_resume();
     if (wifi_connected || wifi_setting_get_power_mode() == WIFI_SETTING_POWER_ALWAYS_ON)
         wifi_setting_resume_saved_async();

@@ -411,6 +411,7 @@ private:
     bool _running = false;
     httpd_handle_t _server = nullptr;
     esp_netif_t *_wifi_netif = nullptr;
+    bool _owns_wifi = false;
     bool _wifi_inited = false;
     bool _wifi_started = false;
     bool _c6_powered = false;
@@ -445,6 +446,16 @@ private:
 
     bool init_net()
     {
+        if (!wifi_setting_claim_transfer()) {
+            _error_message = ui_locale::text(ui_locale::TextId::PleaseWait);
+            return false;
+        }
+        _owns_wifi = true;
+        if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_OFF) {
+            _error_message = ui_locale::text(wifi_setting_airplane_mode() ? ui_locale::TextId::AirplaneMode
+                                                                        : ui_locale::TextId::NetworkOff);
+            return false;
+        }
         // Wi-Fi transfer owns the radio while switching between STA and AP,
         // so fully stop the shared station session and reset the C6 first.
         esp_err_t ret = wifi_setting_deinit(true);
@@ -773,6 +784,9 @@ private:
         // AP-mode transfer temporarily owns the C6. Restore the persistent
         // station connection after its server and radio have been released.
         _running = false;
+        if (!_owns_wifi) return;
+        _owns_wifi = false;
+        wifi_setting_release_transfer();
         esp_err_t restore_ret = wifi_setting_start_always_on();
         if (restore_ret != ESP_OK) {
             ESP_LOGW(TAG, "restore always-on Wi-Fi failed: %s", esp_err_to_name(restore_ret));

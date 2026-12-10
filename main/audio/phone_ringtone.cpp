@@ -26,6 +26,7 @@ constexpr char NVS_NAMESPACE[] = "phone";
 constexpr char NVS_KEY[] = "ringtone";
 constexpr char SMS_TONE_KEY[] = "sms_tone";
 constexpr char VIBRATION_KEY[] = "vibrate";
+constexpr char SMS_VIBRATION_KEY[] = "sms_vibrate";
 constexpr size_t PATH_SIZE = 384;
 
 enum class CommandType : uint8_t { Start, Stop, SmsTone };
@@ -183,6 +184,27 @@ esp_err_t get_path(const char *key, char *path, unsigned size)
     return ret;
 }
 
+bool vibration_enabled(const char *key)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return true;
+    uint8_t enabled = 1;
+    const auto result = nvs_get_u8(handle, key, &enabled);
+    nvs_close(handle);
+    return result != ESP_OK || enabled != 0;
+}
+
+esp_err_t set_vibration(const char *key, bool enabled)
+{
+    nvs_handle_t handle;
+    auto result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u8(handle, key, enabled ? 1 : 0);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    return result;
+}
+
 } // namespace
 
 extern "C" esp_err_t phone_ringtone_set_path(const char *path) { return set_path(NVS_KEY, path); }
@@ -190,26 +212,10 @@ extern "C" esp_err_t phone_ringtone_get_path(char *path, unsigned size) { return
 extern "C" esp_err_t sms_notification_set_path(const char *path) { return set_path(SMS_TONE_KEY, path); }
 extern "C" esp_err_t sms_notification_get_path(char *path, unsigned size) { return get_path(SMS_TONE_KEY, path, size); }
 
-extern "C" bool phone_incoming_vibration_enabled(void)
-{
-    nvs_handle_t handle;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return true;
-    uint8_t enabled = 1;
-    const auto result = nvs_get_u8(handle, VIBRATION_KEY, &enabled);
-    nvs_close(handle);
-    return result != ESP_OK || enabled != 0;
-}
-
-extern "C" esp_err_t phone_set_incoming_vibration(bool enabled)
-{
-    nvs_handle_t handle;
-    auto result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (result != ESP_OK) return result;
-    result = nvs_set_u8(handle, VIBRATION_KEY, enabled ? 1 : 0);
-    if (result == ESP_OK) result = nvs_commit(handle);
-    nvs_close(handle);
-    return result;
-}
+extern "C" bool phone_incoming_vibration_enabled(void) { return vibration_enabled(VIBRATION_KEY); }
+extern "C" esp_err_t phone_set_incoming_vibration(bool enabled) { return set_vibration(VIBRATION_KEY, enabled); }
+extern "C" bool sms_vibration_enabled(void) { return vibration_enabled(SMS_VIBRATION_KEY); }
+extern "C" esp_err_t sms_set_vibration(bool enabled) { return set_vibration(SMS_VIBRATION_KEY, enabled); }
 
 extern "C" void phone_ringtone_start(void)
 {

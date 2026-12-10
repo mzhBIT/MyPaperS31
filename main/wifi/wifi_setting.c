@@ -1,8 +1,10 @@
 #include "wifi_setting.h"
 #include "S31WifiPolicy.h"
 #include "time/network_time.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -54,8 +56,13 @@ static bool s_connected;
 // because an NVS flash read temporarily disables the external-memory cache.
 // Keep the frequently queried preference in internal .data instead.
 static volatile wifi_setting_network_mode_t s_network_mode = WIFI_SETTING_NETWORK_WIFI;
+// Stored network values 3..5 encode airplane mode plus the previous route.
+enum { WIFI_SETTING_AIRPLANE_BASE = 3 };
+static volatile bool s_airplane_mode;
+static wifi_setting_network_mode_t s_airplane_restore = WIFI_SETTING_NETWORK_WIFI;
 static volatile wifi_setting_power_mode_t s_power_mode = WIFI_SETTING_POWER_ON_DEMAND;
 static volatile TaskHandle_t s_always_on_task;
+static atomic_bool s_switching_network;
 static int s_retry_num;
 static char s_connected_ssid[33];
 static esp_netif_t *s_sta_netif;
@@ -72,10 +79,12 @@ static esp_err_t wifi_setting_suspend_native(void);
 static void wifi_setting_log_heap(const char *stage)
 {
     ESP_LOGI(TAG,
-             "heap %s: internal_free=%u internal_largest=%u psram_free=%u",
+             "heap %s: internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u psram_free=%u",
              stage,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 }
 
@@ -164,16 +173,20 @@ esp_err_t wifi_setting_load_network_mode(void)
 
     ESP_RETURN_ON_ERROR(ret, TAG, "Failed to load network preference");
     ESP_RETURN_ON_ERROR(cellular_network_load_config(), TAG, "Failed to load cellular preference");
+    s_airplane_mode = stored >= WIFI_SETTING_AIRPLANE_BASE &&
+                      stored <= WIFI_SETTING_AIRPLANE_BASE + WIFI_SETTING_NETWORK_OFF;
+    if (s_airplane_mode) stored -= WIFI_SETTING_AIRPLANE_BASE;
+    if (stored > WIFI_SETTING_NETWORK_OFF) stored = WIFI_SETTING_NETWORK_WIFI;
 #if CONFIG_IDF_TARGET_ESP32S31 && !CONFIG_MYPAPER_S31_CELLULAR
-    stored = WIFI_SETTING_NETWORK_WIFI; // Ignore a preference from a full-feature firmware.
+    if (stored == WIFI_SETTING_NETWORK_CELLULAR) stored = WIFI_SETTING_NETWORK_WIFI;
 #endif
-    s_network_mode = stored == WIFI_SETTING_NETWORK_CELLULAR
-                         ? WIFI_SETTING_NETWORK_CELLULAR
-                         : WIFI_SETTING_NETWORK_WIFI;
+    s_airplane_restore = (wifi_setting_network_mode_t)stored;
+    s_network_mode = s_airplane_mode ? WIFI_SETTING_NETWORK_OFF : s_airplane_restore;
     s_power_mode = stored_power == WIFI_SETTING_POWER_ALWAYS_ON
                        ? WIFI_SETTING_POWER_ALWAYS_ON
                        : WIFI_SETTING_POWER_ON_DEMAND;
     ESP_LOGI(TAG, "Network preference loaded: %s, Wi-Fi power: %s",
+             s_network_mode == WIFI_SETTING_NETWORK_OFF ? "off" :
              s_network_mode == WIFI_SETTING_NETWORK_CELLULAR ? "4G" : "Wi-Fi",
              s_power_mode == WIFI_SETTING_POWER_ALWAYS_ON ? "always on" : "on demand");
     return ESP_OK;
@@ -222,7 +235,11 @@ static void wifi_setting_always_on_worker(void *arg)
 esp_err_t wifi_setting_start_always_on(void)
 {
 #if CONFIG_IDF_TARGET_ESP32S31
-    if (s_network_mode == WIFI_SETTING_NETWORK_CELLULAR) return cellular_network_start();
+    if (!s_airplane_mode && cellular_network_available()) {
+        const esp_err_t modem = cellular_network_start();
+        if (s_network_mode == WIFI_SETTING_NETWORK_CELLULAR) return modem;
+        if (modem != ESP_OK) ESP_LOGW(TAG, "Phone/SMS startup deferred: %s", esp_err_to_name(modem));
+    }
 #endif
     if (s_network_mode != WIFI_SETTING_NETWORK_WIFI ||
         s_power_mode != WIFI_SETTING_POWER_ALWAYS_ON ||
@@ -240,7 +257,10 @@ esp_err_t wifi_setting_start_always_on(void)
     return created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-bool wifi_setting_background_busy(void) { return s_always_on_task != NULL; }
+bool wifi_setting_uplink_busy(void) { return atomic_load(&s_switching_network); }
+bool wifi_setting_background_busy(void) { return s_always_on_task != NULL || wifi_setting_uplink_busy(); }
+bool wifi_setting_claim_transfer(void) { return !atomic_exchange(&s_switching_network, true); }
+void wifi_setting_release_transfer(void) { atomic_store(&s_switching_network, false); }
 esp_err_t wifi_setting_resume_saved_async(void)
 {
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -355,8 +375,82 @@ wifi_setting_network_mode_t wifi_setting_get_network_mode(void)
     return s_network_mode;
 }
 
-esp_err_t wifi_setting_set_network_mode(wifi_setting_network_mode_t mode)
+static esp_err_t wifi_setting_save_network(uint8_t value)
 {
+    ESP_RETURN_ON_ERROR(wifi_setting_init_nvs(), TAG, "Failed to initialize NVS");
+    nvs_handle_t handle = 0;
+    ESP_RETURN_ON_ERROR(nvs_open(WIFI_SETTING_NVS_NAMESPACE, NVS_READWRITE, &handle),
+                        TAG, "Failed to open network preference NVS");
+    esp_err_t ret = nvs_set_u8(handle, WIFI_SETTING_NVS_NETWORK_KEY, value);
+    if (ret == ESP_OK) ret = nvs_commit(handle);
+    nvs_close(handle);
+    return ret;
+}
+
+#if CONFIG_IDF_TARGET_ESP32S31
+static esp_err_t wifi_setting_go_offline(bool airplane)
+{
+    const wifi_setting_network_mode_t previous = s_network_mode;
+#if CONFIG_IDF_TARGET_ESP32S31
+    const bluetooth_audio_mode_t previous_bluetooth = bluetooth_audio_mode();
+#endif
+    s_network_mode = WIFI_SETTING_NETWORK_OFF; // Suppress new data connects during teardown.
+    if (airplane) s_airplane_mode = true;
+    esp_err_t ret = airplane ? bluetooth_radio_set_enabled(false) : ESP_OK;
+    if (ret == ESP_OK) ret = wifi_setting_deinit(true);
+    if (ret == ESP_OK && airplane) ret = cellular_network_disable_radio();
+    else if (ret == ESP_OK && previous == WIFI_SETTING_NETWORK_CELLULAR)
+        ret = cellular_network_pause_data(15000);
+    if (ret == ESP_OK) {
+        const uint8_t value = airplane ? WIFI_SETTING_AIRPLANE_BASE + previous : WIFI_SETTING_NETWORK_OFF;
+        ret = wifi_setting_save_network(value);
+    }
+    if (ret != ESP_OK) {
+        s_network_mode = previous;
+        s_airplane_mode = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (airplane) (void)bluetooth_audio_set_mode(previous_bluetooth);
+#endif
+    } else if (airplane) {
+        s_airplane_restore = previous;
+    }
+    cellular_network_resume_data();
+    if (ret != ESP_OK) (void)wifi_setting_start_always_on();
+    return ret;
+}
+#endif
+
+bool wifi_setting_airplane_mode(void)
+{
+    return s_airplane_mode;
+}
+
+static esp_err_t set_airplane_mode(bool enabled)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (enabled == s_airplane_mode) return ESP_OK;
+    if (enabled) return wifi_setting_go_offline(true);
+
+    wifi_setting_network_mode_t restore = s_airplane_restore;
+    if (restore == WIFI_SETTING_NETWORK_CELLULAR && !cellular_network_available())
+        restore = WIFI_SETTING_NETWORK_WIFI;
+    ESP_RETURN_ON_ERROR(wifi_setting_save_network((uint8_t)restore), TAG, "Failed to restore network preference");
+    s_airplane_mode = false;
+    s_network_mode = restore;
+    return wifi_setting_start_always_on();
+#else
+    (void)enabled;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+static esp_err_t set_network_mode(wifi_setting_network_mode_t mode)
+{
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (s_airplane_mode) return ESP_ERR_INVALID_STATE;
+    if (mode == WIFI_SETTING_NETWORK_OFF)
+        return s_network_mode == mode ? ESP_OK : wifi_setting_go_offline(false);
+#endif
 #if CONFIG_IDF_TARGET_ESP32S31
     ESP_RETURN_ON_FALSE(mode != WIFI_SETTING_NETWORK_CELLULAR || cellular_network_available(),
                         ESP_ERR_NOT_SUPPORTED, TAG, "4G not detected at boot");
@@ -372,24 +466,19 @@ esp_err_t wifi_setting_set_network_mode(wifi_setting_network_mode_t mode)
 #if CONFIG_IDF_TARGET_ESP32S31
     if (mode == WIFI_SETTING_NETWORK_CELLULAR && s_network_mode == mode)
         return cellular_network_start();
-    // Complete the old transport's teardown before publishing a new route.
-    // A timeout leaves the old preference intact; never destroy live DMA.
-    esp_err_t handoff = mode == WIFI_SETTING_NETWORK_WIFI
-        ? cellular_network_stop(15000) : wifi_setting_deinit(true);
+    // Stop the old IP interface before publishing the new uplink. NT26
+    // registration and AT transport are shared by calls and SMS.
+    const esp_err_t handoff = mode == WIFI_SETTING_NETWORK_WIFI
+        ? cellular_network_pause_data(15000) : wifi_setting_deinit(true);
     ESP_RETURN_ON_ERROR(handoff, TAG, "Network handoff failed");
 #endif
-    ESP_RETURN_ON_ERROR(wifi_setting_init_nvs(), TAG, "Failed to initialize NVS");
-    nvs_handle_t handle = 0;
-    ESP_RETURN_ON_ERROR(nvs_open(WIFI_SETTING_NVS_NAMESPACE, NVS_READWRITE, &handle),
-                        TAG, "Failed to open network preference NVS");
-    esp_err_t ret = nvs_set_u8(handle, WIFI_SETTING_NVS_NETWORK_KEY, (uint8_t)mode);
-    if (ret == ESP_OK) ret = nvs_commit(handle);
-    nvs_close(handle);
-    if (ret != ESP_OK) return ret;
-
-    // Publish the new value only after it has been persisted successfully.
-    // This is an aligned word-sized store and readers never enter NVS.
-    s_network_mode = mode;
+    const esp_err_t saved = wifi_setting_save_network((uint8_t)mode);
+    if (saved == ESP_OK) s_network_mode = mode;
+#if CONFIG_IDF_TARGET_ESP32S31
+    cellular_network_resume_data();
+    if (saved != ESP_OK && mode == WIFI_SETTING_NETWORK_CELLULAR) (void)wifi_setting_start_always_on();
+#endif
+    ESP_RETURN_ON_ERROR(saved, TAG, "Failed to save network preference");
 
     ESP_LOGI(TAG, "Network preference saved: %s",
              mode == WIFI_SETTING_NETWORK_CELLULAR ? "4G" : "Wi-Fi");
@@ -409,6 +498,40 @@ esp_err_t wifi_setting_set_network_mode(wifi_setting_network_mode_t mode)
         }
     }
     return ESP_OK;
+}
+
+esp_err_t wifi_setting_set_airplane_mode(bool enabled)
+{
+    if (atomic_exchange(&s_switching_network, true)) return ESP_ERR_INVALID_STATE;
+    const esp_err_t result = set_airplane_mode(enabled);
+    atomic_store(&s_switching_network, false);
+    return result;
+}
+
+esp_err_t wifi_setting_set_network_mode(wifi_setting_network_mode_t mode)
+{
+    if (atomic_exchange(&s_switching_network, true)) return ESP_ERR_INVALID_STATE;
+    const esp_err_t result = set_network_mode(mode);
+    atomic_store(&s_switching_network, false);
+    return result;
+}
+
+esp_err_t wifi_setting_set_uplink_enabled(wifi_setting_network_mode_t mode, bool enabled)
+{
+    if (mode != WIFI_SETTING_NETWORK_WIFI && mode != WIFI_SETTING_NETWORK_CELLULAR) return ESP_ERR_INVALID_ARG;
+    if (atomic_exchange(&s_switching_network, true)) return ESP_ERR_INVALID_STATE;
+    esp_err_t result = ESP_OK;
+    if (enabled || s_network_mode == mode) {
+        result = set_network_mode(enabled ? mode : WIFI_SETTING_NETWORK_OFF);
+        if (result == ESP_OK && enabled && mode == WIFI_SETTING_NETWORK_WIFI) {
+            char ssid[WIFI_SETTING_SSID_MAX_LEN + 1] = {0};
+            char password[WIFI_SETTING_PASSWORD_MAX_LEN + 1] = {0};
+            if (wifi_setting_load_credentials(ssid, sizeof(ssid), password, sizeof(password)))
+                result = wifi_setting_resume_saved_async();
+        }
+    }
+    atomic_store(&s_switching_network, false);
+    return result;
 }
 
 esp_err_t wifi_setting_network_stack_init(void)
@@ -505,6 +628,7 @@ esp_err_t wifi_setting_c6_power_off(void)
 
 esp_err_t wifi_setting_init(void)
 {
+    if (s_network_mode == WIFI_SETTING_NETWORK_OFF) return ESP_ERR_INVALID_STATE;
 #if CONFIG_IDF_TARGET_ESP32S31
     // Never advertise/restart STA before its previous default stop handler
     // completed, including after an earlier release timed out.
@@ -808,6 +932,7 @@ bool wifi_setting_is_connected(void)
 
 esp_err_t wifi_setting_connect_saved(int timeout_ms)
 {
+    if (s_network_mode == WIFI_SETTING_NETWORK_OFF) return ESP_ERR_INVALID_STATE;
     if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
         ESP_LOGI(TAG, "Using selected cellular data connection");
         return cellular_network_wait_online(timeout_ms);

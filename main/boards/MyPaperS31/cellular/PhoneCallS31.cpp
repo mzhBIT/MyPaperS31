@@ -442,7 +442,7 @@ bool valid_number(std::string_view number) {
 
 Result dial(std::string_view number) {
     if (!valid_number(number)) return Result::DialFailed;
-    if (wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR) return Result::NeedCellular;
+    if (wifi_setting_airplane_mode()) return Result::NeedCellular;
     cellular_status_t status{};
     cellular_network_get_status(&status);
     if (status.requested_slot == 1 || (status.requested_slot < 0 && status.sim_slot == 1))

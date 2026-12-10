@@ -1,5 +1,6 @@
 #pragma once
 #include "ui/SystemFont.h"
+#include "ui/AppStatusBarLayout.h"
 #include "ui/StatusClock.h"
 #include "ui/BatteryStatus.h"
 #include "ui/pico_shelf_icons.h"
@@ -8,6 +9,7 @@
 #include "modem/cellular_network.h"
 #include <esp_wifi.h>
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
 
 // Shared with the original bookshelf status strip: 684px reference canvas.
@@ -21,52 +23,72 @@ inline std::string clock_text() {
 inline void draw_clock(const std::string& clock) {
     status_clock::draw(M5.Display, clock);
 }
+inline bool has_cellular_indicator() {
 #if CONFIG_IDF_TARGET_ESP32S31
-inline int cellular_signal_level(const cellular_status_t& status) {
-    // CSQ 0..31: four equal bands. 99 (unknown) must never look like full signal.
-    if (status.state != CELLULAR_ONLINE || status.csq < 0 || status.csq > 31) return 0;
-    return 1 + status.csq / 8;
-}
+    return cellular_network_available();
+#else
+    return false;
 #endif
+}
+
+constexpr uint32_t wifi_visible = 1u << 3;
+constexpr uint32_t cell_visible = 1u << 4;
+constexpr uint32_t cell_registered = 1u << 5;
+constexpr uint32_t data_visible = 1u << 6;
+constexpr uint32_t data_online = 1u << 7;
+constexpr uint32_t signal_mask = 7u;
+
 inline uint32_t network_state() {
+    uint32_t state = 0;
 #if CONFIG_IDF_TARGET_ESP32S31
-    if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
-        cellular_status_t status{};
-        cellular_network_get_status(&status);
-        // Track visible bars, so CSQ fluctuations within a band do not refresh EPD.
-        return 0x100u | (uint32_t(status.state) << 3) | uint32_t(cellular_signal_level(status));
-    }
-#endif
-    return wifi_setting_is_enabled() ? 1u : 0u;
-}
-inline void draw_wifi(bool enabled) {
-    constexpr int size = 28;
-    const int cx = M5.Display.width() - 114;
-#if CONFIG_IDF_TARGET_ESP32S31
-    if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
-        cellular_status_t status{};
-        cellular_network_get_status(&status);
-        const int level = cellular_signal_level(status);
-        const int label_cx = M5.Display.width() - 128;
-        const int bars_x = M5.Display.width() - 108;
-        M5.Display.fillRect(M5.Display.width()-144, 24, 62, 32, TFT_WHITE);
-        system_font::draw_on_background(M5.Display, "4G",
-            label_cx-system_font::measure("4G", 22)/2,
-            system_font::centered_y("4G", 40, 22), 22,
-            cellular_network_is_online() ? TFT_BLACK : gray(153), TFT_WHITE);
-        // 22px wide, ending 8px before the battery; align their lower edges.
-        for (int bar = 0; bar < 4; ++bar) {
-            const int bar_height = 6 * (bar + 1);
-            M5.Display.fillRect(bars_x + bar * 6, 51-bar_height, 4, bar_height,
-                bar < level ? TFT_BLACK : gray(153));
+    if (has_cellular_indicator()) {
+        state |= cell_visible;
+        if (cellular_network_is_registered()) {
+            state |= cell_registered;
+            cellular_status_t status{};
+            cellular_network_get_status(&status);
+            // Only changes of the visible band count trigger a refresh.
+            if (status.csq >= 0 && status.csq <= 31) state |= 1u + uint32_t(status.csq) / 8;
         }
-        return;
+        if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
+            state |= data_visible;
+            if (cellular_network_is_online()) state |= data_online;
+        }
     }
 #endif
-    if (!enabled) {
-        M5.Display.fillRect(cx-size/2, 40-size/2, size, size, TFT_WHITE);
-        return;
+    if (!(state & data_visible) && wifi_setting_is_enabled()) state |= wifi_visible;
+    return state;
+}
+
+inline void draw_cellular(uint32_t state) {
+    const int width = M5.Display.width();
+    const int label_center = width - 124;
+    const int bars_x = width - 104;
+    constexpr int px = 22;
+    system_font::draw_on_background(M5.Display, "4G", label_center - system_font::measure("4G", px) / 2,
+        system_font::centered_y("4G", status_clock::center_y, px), px,
+        (state & cell_registered) ? TFT_BLACK : gray(153), TFT_WHITE);
+    const int level = int(state & signal_mask);
+    for (int bar = 0; bar < 4; ++bar) {
+        const int bar_height = 6 * (bar + 1);
+        M5.Display.fillRect(bars_x + bar * 6, 51 - bar_height, 4, bar_height,
+                            bar < level ? TFT_BLACK : gray(153));
     }
+}
+
+inline void draw_data_half_arrow(int x, int direction, uint16_t ink) {
+    auto &display = M5.Display;
+    const int tip = status_clock::center_y - direction * 13;
+    const int shoulder = tip + direction * 9;
+    const int tail = tip + direction * 22;
+    display.fillTriangle(x, tip, x - direction * 6, shoulder, x, shoulder, ink);
+    const int y = std::min(shoulder, tail);
+    const int height = std::abs(tail - shoulder) + 1;
+    display.fillRect(std::min(x, x - direction * 2), y, 3, height, ink);
+}
+
+inline void draw_wifi(int cx) {
+    constexpr int size = 28;
     const int step = (72 << 16) / size, half = step / 2 - (1 << 15);
     // Keep the existing status-strip refresh cadence; no extra radio polling
     // task or refresh is needed for signal strength.
@@ -103,6 +125,21 @@ inline void draw_wifi(bool enabled) {
         M5.Display.pushImage(cx-size/2, 40-size/2+y, size, 1, row);
     }
 }
+inline void draw_network(uint32_t state) {
+    const int width = M5.Display.width();
+    const int left = app_status_bar_layout::network_left(width, state & cell_visible);
+    M5.Display.fillRect(left, 24, width - 78 - left, 32, TFT_WHITE);
+    if (state & cell_visible) draw_cellular(state);
+    const int transport_x = width - ((state & cell_visible) ? 158 : 114);
+    if (state & data_visible) {
+        const uint16_t ink = (state & data_online) ? TFT_BLACK : gray(153);
+        draw_data_half_arrow(transport_x - 3, 1, ink);
+        draw_data_half_arrow(transport_x + 3, -1, ink);
+    } else if (state & wifi_visible) {
+        draw_wifi(transport_x);
+    }
+}
+
 inline void draw_battery() {
     const int x = M5.Display.width() - 78;
     M5.Display.drawRect(x, 29, 40, 22, TFT_BLACK);
@@ -115,7 +152,7 @@ inline void draw_battery() {
 inline std::string draw() {
     const auto clock = clock_text();
     draw_clock(clock);
-    draw_wifi(wifi_setting_is_enabled());
+    draw_network(network_state());
     draw_battery();
     return clock;
 }

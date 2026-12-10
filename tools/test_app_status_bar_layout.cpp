@@ -8,6 +8,12 @@ int main() {
         const auto r=l::title(width,clock_right);
         assert(r.w>=0 && r.x+r.w/2==width/2 && r.y==0 && r.h==72);
         if(r.w) {assert(r.x>=clock_right+16);assert(r.x+r.w<=width-144);}
+        const auto cellular = l::title(width, clock_right, true);
+        assert(cellular.w <= r.w && cellular.x + cellular.w / 2 == width / 2);
+        if (cellular.w) {
+            assert(cellular.x >= clock_right + 16);
+            assert(cellular.x + cellular.w <= l::network_left(width, true));
+        }
         const auto output=l::audio_output(width);
         assert(output.y>=l::height && output.x>=0 && output.x+output.w<=width);
         assert(output.contains(output.x,output.y));

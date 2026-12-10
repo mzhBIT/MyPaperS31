@@ -21,6 +21,9 @@
 #include "audio/usb_audio_output.h"
 #include "audio/S31UsbPcm.h"
 #include "boards/MyPaperS31/Pins.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
+#include <array>
+#include <string_view>
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "boards/MyPaperS31/cellular/PhoneCallS31.h"
 #endif
@@ -83,7 +86,7 @@ constexpr uint32_t DEFAULT_OUTPUT_RATE = 16000;
 #ifdef CONFIG_MYPAPER_USB_AUDIO_MAX_VOLUME
 constexpr int USB_VOLUME_CEILING = CONFIG_MYPAPER_USB_AUDIO_MAX_VOLUME;
 #else
-constexpr int USB_VOLUME_CEILING = 5;
+constexpr int USB_VOLUME_CEILING = 10;
 #endif
 constexpr size_t INPUT_CHUNK_BYTES = 8192;
 constexpr size_t OUTPUT_CHUNK_INITIAL = 16384;
@@ -199,6 +202,18 @@ SemaphoreHandle_t s_lock = nullptr;
 SemaphoreHandle_t s_exited = nullptr;
 SemaphoreHandle_t s_bt_done = nullptr;
 bool s_uart_installed = false;
+std::atomic<bluetooth_audio_mode_t> s_bt_mode{BLUETOOTH_AUDIO_LOCAL};
+std::atomic<bool> s_bt_connected{false};
+std::atomic<bool> s_bt_switching{false};
+std::atomic<bool> s_call_audio_requested{false};
+std::atomic<bluetooth_audio_mode_t> s_bt_alert_restore{BLUETOOTH_AUDIO_LOCAL};
+std::mutex s_bt_devices_mutex;
+std::array<bluetooth_audio_device_t, 32> s_bt_devices{};
+size_t s_bt_device_count = 0;
+char s_bt_name[64]{};
+char s_bt_line[160]{};
+size_t s_bt_line_size = 0;
+bool s_bt_line_overflow = false;
 bool s_decoders_registered = false;
 
 void ensure_sync()
@@ -243,6 +258,8 @@ void pa_set(bool on)
     std::lock_guard<std::mutex> route(s_pa_mutex);
     if (s_call_audio.load() || s_speaker_restore_pending.load() ||
         (on && s_ringtone_playback.load() && !s_ringtone_requested.load())) return;
+    const auto mode = s_bt_mode.load();
+    on = mode == BLUETOOTH_AUDIO_RECEIVE || (on && mode == BLUETOOTH_AUDIO_LOCAL);
     const bool ok = on ? m5::In_I2C.bitOn(pins::io_address, PCA_PORT0_OUTPUT,
                                           PCA_PA_MASK, 100000)
                        : m5::In_I2C.bitOff(pins::io_address, PCA_PORT0_OUTPUT,
@@ -287,7 +304,9 @@ void finish_usb_host()
 esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
 {
     const bool want_usb = !manual_speaker_fallback && !force_speaker_output() &&
-        s_output_mode.load() != AUDIO_OUTPUT_SPEAKER && usb_audio_output_is_connected();
+        s_output_mode.load() != AUDIO_OUTPUT_SPEAKER &&
+        (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || s_output_mode.load() == AUDIO_OUTPUT_USB) &&
+        usb_audio_output_is_connected();
     if (want_usb) {
         const uint8_t preferred=s31_usb_pcm::valid_bits(s_source_pcm_bits) ? s_source_pcm_bits : 16;
         if (s_active_usb.load() && s_usb_streaming && s_usb_preferred_bits==preferred) return ESP_OK;
@@ -322,7 +341,10 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
     s_usb_streaming=false;
     s_active_usb.store(false);
     s_active_rate.store(s_output_rate.load());
-    if (!s_bt_ready.load() || !s_tx) return ESP_ERR_INVALID_STATE;
+    if (!s_bt_ready.load() || !s_tx || s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE ||
+        (s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && !s_bt_connected.load())) {
+        return ESP_ERR_INVALID_STATE;
+    }
     pa_set(s_state.load()==AUDIO_PLAYBACK_PLAYING && !s_pause.load());
     return ESP_OK;
 }
@@ -769,12 +791,13 @@ bool start_uart()
     return true;
 }
 
-void uart_send(const char *command)
+bool uart_send(const char *command)
 {
-    if (!s_uart_installed) return;
+    if (!s_uart_installed) return false;
     ESP_LOGI(TAG, "BT TX: %s", command);
-    uart_write_bytes(UART_NUM_1, command, strlen(command));
-    uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(100));
+    const size_t size = strlen(command);
+    return uart_write_bytes(UART_NUM_1, command, size) == int(size) &&
+           uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(100)) == ESP_OK;
 }
 
 bool uart_log_reply(uint32_t timeout_ms)
@@ -908,25 +931,27 @@ bool configure_sink_clock()
 
 void bt_init_task(void *)
 {
-    // sink_init() just switched the rail on: wait for the module to boot
-    // before the first AT, otherwise the command is silently dropped.
-    vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
-    uart_send("AT+RX=2\r\n");
-    vTaskDelay(pdMS_TO_TICKS(700));
-    if (!uart_log_reply(150)) {
-        // This command selects the local I2S audio path.  If it was lost the
-        // module still answers AT+MODE=1 but stays silent, so resend it once.
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
+        // sink_init() just switched the rail on: wait for the module to boot
+        // before the first AT, otherwise the command is silently dropped.
+        vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
         uart_send("AT+RX=2\r\n");
         vTaskDelay(pdMS_TO_TICKS(700));
+        if (!uart_log_reply(150)) {
+            // This command selects the local I2S audio path.  If it was lost the
+            // module still answers AT+MODE=1 but stays silent, so resend it once.
+            uart_send("AT+RX=2\r\n");
+            vTaskDelay(pdMS_TO_TICKS(700));
+            (void)uart_log_reply(150);
+        }
+        uart_send("AT+MODE=1\r\n");
+        vTaskDelay(pdMS_TO_TICKS(500));
         (void)uart_log_reply(150);
     }
-    uart_send("AT+MODE=1\r\n");
-    vTaskDelay(pdMS_TO_TICKS(500));
-    (void)uart_log_reply(150);
 
-    // I2S is created only now: the module is awake and in mode 1, so the pin
-    // probe sees its final clock direction instead of a powered-down board.
-    if (!configure_sink_clock()) {
+    if (s_bt_mode.load() != BLUETOOTH_AUDIO_RECEIVE &&
+        (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || s_bt_connected.load()) &&
+        !configure_sink_clock()) {
         ESP_LOGE(TAG, "I2S setup failed; speaker playback unavailable");
     }
     s_bt_ready.store(true);
@@ -947,14 +972,13 @@ bool sink_init()
     ESP_LOGI(TAG, "BT/PA rail on (PCA P1.4)");
     // I2S is created by bt_init_task once the module has entered mode 1 and
     // its clock direction is known.
-    if (!start_uart()) return false;
-    return true;
+    return s_uart_installed || start_uart();
 }
 
 void sink_deinit()
 {
     destroy_i2s();
-    if (s_uart_installed) {
+    if (s_uart_installed && s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
         uart_driver_delete(UART_NUM_1);
         s_uart_installed = false;
     }
@@ -1835,7 +1859,16 @@ static esp_err_t initialize_audio(bool use_usb)
         std::lock_guard<std::mutex> route(s_pa_mutex);
         if (!restore_speaker_locked()) return ESP_FAIL;
     }
-    if (s_initialized.load()) return ESP_OK;
+    if (s_initialized.load()) {
+        if (s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && s_bt_connected.load() &&
+            !s_bt_running.load() && !s_tx) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            const bool ready = configure_sink_clock();
+            xSemaphoreGive(s_lock);
+            if (!ready) return ESP_ERR_INVALID_STATE;
+        }
+        return ESP_OK;
+    }
     ensure_sync();
     load_settings();
 
@@ -1876,12 +1909,13 @@ esp_err_t audio_radio_init(void)
 esp_err_t audio_radio_play(const char *url)
 {
     if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))) return ESP_ERR_INVALID_ARG;
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE) return ESP_ERR_INVALID_STATE;
     const esp_err_t init = audio_radio_init();
     if (init != ESP_OK) return init;
     if (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output())
         usb_audio_output_wait_connected(1500);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_call_audio.load()) {
+    if (s_call_audio.load() || s_bt_switching.load()) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -1927,6 +1961,7 @@ esp_err_t audio_radio_play(const char *url)
 static esp_err_t play_file(const char *path, bool ringtone)
 {
     if (path == nullptr) return ESP_ERR_INVALID_ARG;
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE) return ESP_ERR_INVALID_STATE;
     if (ringtone && !s_ringtone_requested.load()) return ESP_ERR_INVALID_STATE;
     const esp_audio_simple_dec_type_t type = type_from_path(path);
     if (type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) return ESP_ERR_NOT_SUPPORTED;
@@ -1959,7 +1994,8 @@ static esp_err_t play_file(const char *path, bool ringtone)
     job->size = (uint32_t)size;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool cancelled = s_call_audio.load() || (ringtone && !s_ringtone_requested.load());
+    const bool cancelled = s_call_audio.load() || s_bt_switching.load() ||
+        (ringtone && !s_ringtone_requested.load());
     if (cancelled || !join_worker_locked()) {
         xSemaphoreGive(s_lock);
         fclose(file);
@@ -2242,6 +2278,8 @@ static void deinitialize_audio(bool use_usb)
     if (s_bt_running.load()) {
         if (xSemaphoreTake(s_bt_done, pdMS_TO_TICKS(5000)) != pdTRUE) {
             ESP_LOGW(TAG, "BT init task still running during deinit");
+            s_initialized.store(true);
+            return;
         }
     }
     s_bt_ready.store(false);
@@ -2267,6 +2305,227 @@ void *audio_radio_get_player(void)
 
 }  // extern "C"
 
+namespace {
+bool valid_bt_address(std::string_view address)
+{
+    return address.size() == 12 && std::all_of(address.begin(), address.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void observe_bt_line(std::string_view line)
+{
+    if (line == "CONNECT SUCCESS" || line.starts_with("RECONNECT DEVICE NAME")) {
+        s_bt_connected.store(true);
+    } else if (line == "CONNECT TIMEOUT" || line == "DISCONNECT" ||
+               line.starts_with("DISCONNECTED") || line == "CONNECT FAIL") {
+        s_bt_connected.store(false);
+    }
+    constexpr std::string_view local_name = "AT+LOCAL_NAME=";
+    if (line.starts_with(local_name)) {
+        const auto name = line.substr(local_name.size());
+        if (!name.empty() && !name.starts_with("AT+SLBN=")) {
+            std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+            snprintf(s_bt_name, sizeof(s_bt_name), "%.*s", int(name.size()), name.data());
+        }
+        return;
+    }
+    if (!line.starts_with("AT+BT:") || line.size() < 18) return;
+    const auto address = line.substr(6, 12);
+    if (!valid_bt_address(address)) return;
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    const auto end = s_bt_devices.begin() + s_bt_device_count;
+    const auto item = std::find_if(s_bt_devices.begin(), end, [&](const auto &device) {
+        return address == device.address;
+    });
+    if (item == end) {
+        if (end == s_bt_devices.end()) return;
+        ++s_bt_device_count;
+    }
+    const auto name = line.substr(18);
+    snprintf(item->address, sizeof(item->address), "%.*s", int(address.size()), address.data());
+    snprintf(item->name, sizeof(item->name), "%.*s", int(name.size()), name.data());
+}
+
+// The audio backend lock gives the UART a single reader during mode changes,
+// discovery, pairing and asynchronous connection notifications.
+esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false)
+{
+    const auto deadline = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
+    do {
+        if (interrupt_for_call && s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+        uint8_t bytes[128];
+        const int size = uart_read_bytes(UART_NUM_1, bytes, sizeof(bytes),
+                                         timeout_ms ? pdMS_TO_TICKS(20) : 0);
+        esp_err_t result = ESP_ERR_NOT_FINISHED;
+        for (int i = 0; i < size; ++i) {
+            const char c = char(bytes[i]);
+            if (c != '\r' && c != '\n') {
+                if (s_bt_line_size < sizeof(s_bt_line) - 1) s_bt_line[s_bt_line_size++] = c;
+                else s_bt_line_overflow = true;
+                continue;
+            }
+            if (!s_bt_line_overflow && s_bt_line_size) {
+                std::string_view line(s_bt_line, s_bt_line_size);
+                const auto tail = line.find_last_not_of(" \t");
+                line = line.substr(0, tail == std::string_view::npos ? 0 : tail + 1);
+                observe_bt_line(line);
+                if (expected && (line == expected ||
+                    (std::string_view(expected) == "AT+LOCAL_NAME=" && line.starts_with(expected)))) result = ESP_OK;
+                else if (expected && (line == "ERROR" || line == "CONNECT FAIL")) result = ESP_FAIL;
+                else if (expected && line == "CONNECT TIMEOUT") result = ESP_ERR_TIMEOUT;
+            }
+            s_bt_line_size = 0;
+            s_bt_line_overflow = false;
+        }
+        if (result != ESP_ERR_NOT_FINISHED) return result;
+    } while (timeout_ms && esp_timer_get_time() < deadline);
+    return expected ? ESP_ERR_TIMEOUT : ESP_OK;
+}
+
+esp_err_t request_bt_mode(bluetooth_audio_mode_t mode)
+{
+    const char *prepare[] = {"AT+RX=2\r\n", "AT+TX=1\r\n", "AT+RX=1\r\n"};
+    const char *commands[] = {"AT+MODE=1\r\n", "AT+MODE=2\r\n", "AT+MODE=3\r\n"};
+    const char *replies[] = {"SET MODE 1", "SET MODE 2", "SET MODE 3"};
+    const int index = int(mode) - 1;
+    if (!uart_send(prepare[index])) return ESP_FAIL;
+    vTaskDelay(pdMS_TO_TICKS(700));
+    if (!uart_send(commands[index])) return ESP_FAIL;
+    return read_bt_events(replies[index], 1600);
+}
+
+esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
+{
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    const auto previous = s_bt_mode.load();
+    if (mode == previous) return ESP_OK;
+    if (s_call_audio.load() || s_call_audio_requested.load() ||
+        (!alert && s_bt_alert_restore.load() != BLUETOOTH_AUDIO_LOCAL) ||
+        (mode != BLUETOOTH_AUDIO_LOCAL && wifi_setting_airplane_mode())) return ESP_ERR_INVALID_STATE;
+
+    s_bt_switching.store(true);
+    deinitialize_audio(false);
+    if (s_initialized.load()) {
+        s_bt_switching.store(false);
+        return ESP_ERR_INVALID_STATE;
+    }
+    const bool had_uart = s_uart_installed;
+    if (!sink_init()) {
+        pa_set(false);
+        s_bt_switching.store(false);
+        return ESP_FAIL;
+    }
+    if (!had_uart) vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
+    uart_flush_input(UART_NUM_1);
+    s_bt_line_size = 0;
+    s_bt_line_overflow = false;
+    s_bt_connected.store(false);
+
+    const auto result = request_bt_mode(mode);
+    if (result == ESP_OK) {
+        s_bt_mode.store(mode);
+    } else if (request_bt_mode(previous) != ESP_OK) {
+        ESP_LOGW(TAG, "BH1098G audio mode rollback unconfirmed");
+    }
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
+        sink_deinit();
+    } else {
+        pa_set(false);
+        if (result == ESP_OK && mode == BLUETOOTH_AUDIO_RECEIVE && !s_call_audio_requested.load()) {
+            uart_send("AT+GLBN=1\r\n");
+            (void)read_bt_events("AT+LOCAL_NAME=", 400, true);
+        }
+    }
+    s_bt_switching.store(false);
+    ESP_LOGI(TAG, "Bluetooth audio mode=%d requested=%d result=%s",
+             int(s_bt_mode.load()), int(mode), esp_err_to_name(result));
+    return result;
+}
+
+void restore_bt_after_alert()
+{
+    if (s_call_audio.load()) return;
+    const auto mode = s_bt_alert_restore.exchange(BLUETOOTH_AUDIO_LOCAL);
+    if (mode != BLUETOOTH_AUDIO_LOCAL && !wifi_setting_airplane_mode()) {
+        (void)change_bt_mode(mode, true);
+    }
+}
+}  // namespace
+
+extern "C" bool bluetooth_radio_available() { return true; }
+extern "C" bool bluetooth_radio_is_enabled() { return s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL; }
+extern "C" bluetooth_audio_mode_t bluetooth_audio_mode() { return s_bt_mode.load(); }
+extern "C" bool bluetooth_audio_connected() { return s_bt_connected.load(); }
+
+extern "C" esp_err_t bluetooth_audio_set_mode(bluetooth_audio_mode_t mode)
+{
+    if (mode < BLUETOOTH_AUDIO_LOCAL || mode > BLUETOOTH_AUDIO_RECEIVE) return ESP_ERR_INVALID_ARG;
+    return change_bt_mode(mode);
+}
+
+extern "C" esp_err_t bluetooth_radio_set_enabled(bool enabled)
+{
+    if (enabled == bluetooth_radio_is_enabled()) return ESP_OK;
+    return bluetooth_audio_set_mode(enabled ? BLUETOOTH_AUDIO_TRANSMIT : BLUETOOTH_AUDIO_LOCAL);
+}
+
+extern "C" esp_err_t bluetooth_audio_scan()
+{
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    if (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || !s_uart_installed ||
+        wifi_setting_airplane_mode() || s_call_audio.load() || s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
+    {
+        std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+        s_bt_device_count = 0;
+    }
+    if (!uart_send("AT+INQUIRING\r\n")) return ESP_FAIL;
+    const auto result = read_bt_events("INQ COMPLETE", 20000, true);
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    return s_bt_device_count && result == ESP_ERR_TIMEOUT ? ESP_OK : result;
+}
+
+extern "C" esp_err_t bluetooth_audio_connect(const char *address)
+{
+    if (!address || !valid_bt_address(address)) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> backend(s_backend_mutex);
+    if (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || !s_uart_installed ||
+        wifi_setting_airplane_mode() || s_call_audio.load() || s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
+    // Reopen I2S after the headphone link has established its clock.
+    deinitialize_audio(false);
+    if (s_initialized.load()) return ESP_ERR_INVALID_STATE;
+    char command[32];
+    snprintf(command, sizeof(command), "AT+CONNECT=%s\r\n", address);
+    if (!uart_send(command)) return ESP_FAIL;
+    return read_bt_events("CONNECT SUCCESS", 15000, true);
+}
+
+extern "C" size_t bluetooth_audio_devices(bluetooth_audio_device_t *devices, size_t capacity)
+{
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    const auto count = std::min(capacity, s_bt_device_count);
+    std::copy_n(s_bt_devices.begin(), count, devices);
+    return count;
+}
+
+extern "C" void bluetooth_audio_get_name(char *name, size_t capacity)
+{
+    std::lock_guard<std::mutex> lock(s_bt_devices_mutex);
+    snprintf(name, capacity, "%s", s_bt_name);
+}
+
+extern "C" void bluetooth_audio_service()
+{
+    static int64_t next_poll = 0;
+    const auto now = esp_timer_get_time();
+    if (!bluetooth_radio_is_enabled() || now < next_poll) return;
+    next_poll = now + 100000;
+    std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
+    if (backend.owns_lock() && !s_bt_running.load() && s_uart_installed) {
+        (void)read_bt_events(nullptr, 0);
+    }
+}
+
 namespace s31_call_audio {
 void request_ringtone(bool enabled)
 {
@@ -2275,29 +2534,43 @@ void request_ringtone(bool enabled)
 
 esp_err_t play_ringtone(const char *path)
 {
+    if (!s_ringtone_requested.load()) return ESP_ERR_INVALID_STATE;
+    const auto mode = s_bt_mode.load();
+    if (mode != BLUETOOTH_AUDIO_LOCAL) {
+        const auto result = change_bt_mode(BLUETOOTH_AUDIO_LOCAL, true);
+        if (result != ESP_OK) return result;
+        s_bt_alert_restore.store(mode);
+    }
     return play_file(path, true);
 }
 
 void stop_ringtone()
 {
-    if (!s_ringtone_playback.load()) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_ringtone_playback.load()) {
-        pa_set(false);
-        const bool stopped = join_worker_locked();
-        s_state.store(stopped ? AUDIO_PLAYBACK_STOPPED : AUDIO_PLAYBACK_ERROR);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_ringtone_playback.load()) {
+            pa_set(false);
+            const bool stopped = join_worker_locked();
+            s_state.store(stopped ? AUDIO_PLAYBACK_STOPPED : AUDIO_PLAYBACK_ERROR);
+        }
+        xSemaphoreGive(s_lock);
     }
-    xSemaphoreGive(s_lock);
+    restore_bt_after_alert();
 }
 
 esp_err_t start()
 {
+    if (s_call_audio_requested.exchange(true)) return ESP_ERR_INVALID_STATE;
     std::unique_lock<std::mutex> backend(s_backend_mutex, std::defer_lock);
-    const auto deadline = esp_timer_get_time() + 500000;
+    const auto deadline = esp_timer_get_time() + (s_bt_switching.load() ? 7000000 : 500000);
     while (!backend.try_lock()) {
-        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+        if (esp_timer_get_time() >= deadline) {
+            s_call_audio_requested.store(false);
+            return ESP_ERR_TIMEOUT;
+        }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    s_call_audio_requested.store(false);
     if (s_call_audio.load()) return ESP_ERR_INVALID_STATE;
     // Playback starts that already passed audio_radio_init() can still be
     // waiting on s_lock. Set the route before releasing that semaphore.
@@ -2325,13 +2598,18 @@ esp_err_t start()
 
 esp_err_t stop()
 {
-    std::lock_guard<std::mutex> route(s_pa_mutex);
     bool restored = false;
-    for (int attempt = 0; attempt < 3 && !restored; ++attempt) restored = restore_speaker_locked();
-    s_call_audio.store(false);
+    {
+        std::lock_guard<std::mutex> route(s_pa_mutex);
+        for (int attempt = 0; attempt < 3 && !restored; ++attempt) restored = restore_speaker_locked();
+        s_call_audio.store(false);
+    }
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE) pa_set(false);
+    restore_bt_after_alert();
     ESP_LOGI(TAG, "NT26 call audio restore: %s", restored ? "speaker path" : "failed");
     return restored ? ESP_OK : ESP_FAIL;
 }
+
 } // namespace s31_call_audio
 
 namespace s31_microphone {
@@ -2347,6 +2625,7 @@ esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t
     }
     *samples = 0;
     std::lock_guard<std::mutex> backend(s_backend_mutex);
+    if (s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL) return ESP_ERR_INVALID_STATE;
     const bool owns_backend = !s_initialized.load();
     const auto init = initialize_audio(false);
     if (init != ESP_OK) return init;

@@ -24,6 +24,7 @@ typedef struct {
 typedef enum {
     WIFI_SETTING_NETWORK_WIFI = 0,
     WIFI_SETTING_NETWORK_CELLULAR = 1,
+    WIFI_SETTING_NETWORK_OFF = 2,
 } wifi_setting_network_mode_t;
 
 typedef enum {
@@ -62,6 +63,9 @@ bool wifi_setting_is_connected(void);
 bool wifi_setting_is_enabled(void);
 wifi_setting_network_mode_t wifi_setting_get_network_mode(void);
 esp_err_t wifi_setting_set_network_mode(wifi_setting_network_mode_t mode);
+esp_err_t wifi_setting_set_uplink_enabled(wifi_setting_network_mode_t mode, bool enabled);
+bool wifi_setting_airplane_mode(void);
+esp_err_t wifi_setting_set_airplane_mode(bool enabled);
 bool wifi_setting_load_credentials(char *ssid,
                                    size_t ssid_size,
                                    char *password,
@@ -73,6 +77,10 @@ esp_err_t wifi_setting_clear_credentials(void);
 esp_err_t wifi_setting_reset_driver_config(void);
 esp_err_t wifi_setting_deinit(bool power_down_c6);
 bool wifi_setting_background_busy(void);
+// File transfer owns the Wi-Fi interface until its HTTP server and radio stop.
+bool wifi_setting_claim_transfer(void);
+void wifi_setting_release_transfer(void);
+bool wifi_setting_uplink_busy(void);
 esp_err_t wifi_setting_resume_saved_async(void);
 
 #ifdef __cplusplus

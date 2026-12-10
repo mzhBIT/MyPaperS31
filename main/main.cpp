@@ -29,6 +29,7 @@
 #include "boards/Board.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "boards/MyPaperS31/KeysS31.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/StandbyS31.h"
 #endif
 
@@ -59,6 +60,7 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "S31 full application: shared P4 home/activities/refresh policies");
 #endif
     init_nvs();
+    control_center_load_preferences();
     mypaper::board::log_profile();
 
     esp_err_t locale_ret = ui_locale::init();
@@ -236,6 +238,9 @@ extern "C" void app_main(void)
                 }
 
                 control_center_service();
+#if CONFIG_IDF_TARGET_ESP32S31
+                bluetooth_audio_service();
+#endif
                 act = ActivityManager::instance().current();
                 if (!act) {
                     vTaskDelay(pdMS_TO_TICKS(10));

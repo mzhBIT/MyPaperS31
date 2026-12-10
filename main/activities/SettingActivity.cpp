@@ -21,6 +21,12 @@
 #include "deepseek/ReaderTranslation.h"
 #include "frontlight/frontlight.h"
 #include "ui/FrontlightControls.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "ui/ControlCenter.h"
+#include "boards/MyPaperS31/BluetoothRadio.h"
+#include "audio/audio_radio.h"
+#include <esp_app_desc.h>
+#endif
 #include "map/AmapConfig.h"
 #include "map/MapCache.h"
 #include "activities/OfflineMapPickerActivity.h"
@@ -67,8 +73,9 @@ namespace {
 
 constexpr int HEADER_H = app_status_bar::height;
 constexpr int PAD = 20;
-constexpr int SETTINGS_ROW_Y = HEADER_H;
 constexpr int SETTINGS_ROW_H = 110;
+#if !CONFIG_IDF_TARGET_ESP32S31
+constexpr int SETTINGS_ROW_Y = HEADER_H;
 constexpr int SETTINGS_ROW_GAP = 0;
 enum SettingItemIndex {
     SETTINGS_LANGUAGE,
@@ -91,6 +98,7 @@ enum SettingItemIndex {
     SETTINGS_ITEM_COUNT,
 };
 constexpr int SETTINGS_VISIBLE_ROWS = 9;
+#endif
 
 constexpr int SCAN_TOP = HEADER_H;
 constexpr int SCAN_ROW_H = 92;
@@ -700,11 +708,6 @@ private:
                         ? TextId::ApiKeyNotConfigured : TextId::ApiKeyConfigured),
                     [this, provider] { push(Page::Provider, provider); });
             }
-#if CONFIG_IDF_TARGET_ESP32S31
-            const auto *speech_model = ai_selected_speech_model(_config);
-            add(text(TextId::AiSpeechModel), speech_model ? speech_model->id.c_str() : text(TextId::Off),
-                [this] { push(Page::SpeechModel, AiProvider::Alibaba); });
-#endif
         } else if (_page == Page::Provider) {
             const auto &settings = ai_provider_config(_config, _provider);
             add(text(TextId::AiApiKey), text(settings.api_key.empty()
@@ -1308,8 +1311,7 @@ private:
 class CellularSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override {
-        if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR)
-            (void)cellular_network_start();
+        if (!wifi_setting_airplane_mode()) (void)cellular_network_start();
         draw(true);
     }
     void on_show() override { draw(false); }
@@ -1347,10 +1349,7 @@ private:
     uint32_t _last_check = 0, _revision = 0;
     esp_err_t _error = ESP_OK;
     void select() {
-        _error = wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR ? ESP_OK :
-            wifi_setting_set_network_mode(WIFI_SETTING_NETWORK_CELLULAR);
-        if (_error == ESP_OK) _error = _focus < 2
-            ? cellular_network_set_sim_slot(_focus) : cellular_network_retry();
+        _error = _focus < 2 ? cellular_network_set_sim_slot(_focus) : cellular_network_retry();
         draw(false);
     }
     void draw(bool quality) {
@@ -1378,6 +1377,7 @@ private:
             case CELLULAR_STARTING: message = TextId::CellularStarting; break;
             case CELLULAR_SEARCHING: message = TextId::CellularSearching; break;
             case CELLULAR_ONLINE: message = TextId::Connected; break;
+            case CELLULAR_REGISTERED: message = TextId::CellularRegistered; break;
             case CELLULAR_NO_SIM: message = TextId::CellularNoSim; break;
             case CELLULAR_REGISTRATION_DENIED: message = TextId::CellularDenied; break;
             case CELLULAR_ERROR: message = TextId::ConnectionFailed; break;
@@ -1403,6 +1403,7 @@ private:
 };
 #endif
 
+#if !CONFIG_IDF_TARGET_ESP32S31
 class NetworkSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override
@@ -1599,6 +1600,8 @@ private:
         M5.Display.endWrite();
     }
 };
+
+#endif
 
 class FrontlightSettingsActivity final : public StatusBarActivity {
     using Kind = frontlight_controls::Kind;
@@ -2235,112 +2238,7 @@ private:
     }
 };
 
-#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
-class PhoneAlertSettingsActivity final : public StatusBarActivity {
-public:
-    void on_create() override {}
-    void on_show() override { draw(); }
-
-    bool on_touch(const TouchEvent &event) override
-    {
-        if (status_bar_touch(event)) return true;
-        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
-        if (event.type != TouchEventType::Tap || event.y < HEADER_H ||
-            event.y >= HEADER_H + ROW_H * ROW_COUNT) return false;
-        _focus = (event.y - HEADER_H) / ROW_H;
-        activate();
-        return true;
-    }
-
-    bool on_key(int key) override
-    {
-        if (key == APP_KEY_BACK) ActivityManager::instance().pop();
-        else if (key == APP_KEY_OK) activate();
-        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + ROW_COUNT + (key == APP_KEY_DOWN ? 1 : -1)) % ROW_COUNT;
-            draw();
-        } else return false;
-        return true;
-    }
-
-private:
-    static constexpr int ROW_H = 112, ROW_COUNT = 5;
-    int _focus = 0;
-    std::string _notice;
-
-    void save_ringtone(const char *path, bool sms = false)
-    {
-        const auto result = sms ? sms_notification_set_path(path) : phone_ringtone_set_path(path);
-        _notice = result == ESP_OK ? (path[0] ? ui_locale::text(ui_locale::TextId::RingtoneSaved)
-                                             : ui_locale::text(ui_locale::TextId::NoRingtone))
-            : std::string(ui_locale::text(ui_locale::TextId::NvsSaveFailed)) + esp_err_to_name(result);
-    }
-
-    void activate()
-    {
-        if (_focus == 0) {
-            const auto result = phone_set_incoming_vibration(!phone_incoming_vibration_enabled());
-            _notice.clear();
-            if (result != ESP_OK)
-                _notice = std::string(ui_locale::text(ui_locale::TextId::NvsSaveFailed)) + esp_err_to_name(result);
-            draw();
-        } else if (_focus == 1 || _focus == 3) {
-            const bool sms = _focus == 3;
-            launch_phone_ringtone_picker([this, sms](const std::string &path) { save_ringtone(path.c_str(), sms); });
-        } else {
-            save_ringtone("", _focus == 4);
-            draw();
-        }
-    }
-
-    void draw()
-    {
-        using ui_locale::TextId;
-        using ui_locale::text;
-        char path[384]{};
-        phone_ringtone_get_path(path, sizeof(path));
-        const std::string ringtone = file_basename(path);
-        sms_notification_get_path(path, sizeof(path));
-        const std::string sms_tone = file_basename(path);
-        const char *titles[] = {text(TextId::IncomingCallVibration), text(TextId::ChooseRingtone),
-                                text(TextId::NoRingtone), text(TextId::SmsTone), text(TextId::DisableSmsTone)};
-        const std::string values[] = {text(phone_incoming_vibration_enabled() ? TextId::On : TextId::Off),
-                                      ringtone.empty() ? text(TextId::NoRingtone) : ringtone, "",
-                                      sms_tone.empty() ? text(TextId::Off) : sms_tone, ""};
-        auto &display = M5.Display;
-        const int w = display.width(), left = PAD + list_focus::text_inset();
-        display.startWrite();
-        display.setEpdMode(epd_mode_t::epd_text);
-        display.fillScreen(TFT_WHITE);
-        draw_header(text(TextId::Phone));
-        for (int i = 0; i < ROW_COUNT; ++i) {
-            const int y = HEADER_H + i * ROW_H;
-            display.drawFastHLine(PAD, y + ROW_H - 1, w - 2 * PAD, TFT_BLACK);
-            list_focus::draw(display, PAD, y, ROW_H, i == _focus);
-            system_font::draw_left(display, titles[i], left, y + (values[i].empty() ? 24 : 8));
-            if (!values[i].empty()) {
-                constexpr int px = 24;
-                system_font::draw_left_sized(display, app_status_bar::fit(values[i], w - left - PAD - 25, px),
-                                             left, y + 64, px, TFT_DARKGRAY);
-            }
-            if (i == 1 || i == 3) system_font::draw_right(display, ">", w - PAD - 12, y + 28);
-        }
-        if (!_notice.empty())
-            system_font::draw_left(display, system_font::ellipsize(_notice, w - 2 * PAD),
-                                   PAD, HEADER_H + ROW_COUNT * ROW_H + 14);
-        display.display();
-        display.endWrite();
-    }
-
-    static std::string file_basename(const char *path)
-    {
-        const std::string value = path;
-        const auto slash = value.find_last_of('/');
-        return slash == std::string::npos ? value : value.substr(slash + 1);
-    }
-};
-#endif
-
+#if !CONFIG_IDF_TARGET_ESP32S31
 class AppSettingsActivity final : public StatusBarActivity {
 public:
     void on_create() override { draw(true); }
@@ -2407,9 +2305,6 @@ private:
         else if (_focus == 3) launch_weather_settings();
 #if CONFIG_IDF_TARGET_ESP32S31
         else if (_focus == 4) launch_xhs_settings();
-#if CONFIG_MYPAPER_S31_CELLULAR
-        else if (cellular_network_available()) ActivityManager::instance().push(new PhoneAlertSettingsActivity());
-#endif
 #endif
     }
 
@@ -2468,50 +2363,6 @@ private:
     }
 };
 
-#if CONFIG_IDF_TARGET_ESP32S31
-class LaboratorySettingsActivity final : public StatusBarActivity {
-public:
-    void on_create() override {}
-
-    void on_show() override
-    {
-        using ui_locale::TextId;
-        using ui_locale::text;
-        auto &gfx = M5.Display;
-        const int width = gfx.width();
-        const int text_y = HEADER_H + (SETTINGS_ROW_H - system_font::line_height()) / 2;
-        gfx.startWrite();
-        gfx.setEpdMode(epd_mode_t::epd_text);
-        gfx.fillScreen(TFT_WHITE);
-        draw_header(text(TextId::Laboratory));
-        gfx.drawFastHLine(PAD, HEADER_H + SETTINGS_ROW_H - 1, width - 2 * PAD, TFT_BLACK);
-        list_focus::draw(gfx, PAD, HEADER_H, SETTINGS_ROW_H, true);
-        system_font::draw_left(gfx, text(TextId::Emulator), PAD + list_focus::text_inset(),
-                               text_y, TFT_BLACK);
-        system_font::draw_right(gfx, ">", width - PAD - 20, text_y, TFT_BLACK);
-        gfx.display();
-        gfx.endWrite();
-    }
-
-    bool on_touch(const TouchEvent &event) override
-    {
-        if (status_bar_touch(event)) return true;
-        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
-        if (event.type == TouchEventType::Tap &&
-            event.y >= HEADER_H && event.y < HEADER_H + SETTINGS_ROW_H) {
-            return on_key(APP_KEY_OK);
-        }
-        return false;
-    }
-
-    bool on_key(int key) override
-    {
-        if (key == APP_KEY_BACK) ActivityManager::instance().pop();
-        else if (key == APP_KEY_OK) launch_emulator();
-        else return false;
-        return true;
-    }
-};
 #endif
 
 class RestoreDefaultsActivity final : public StatusBarActivity {
@@ -2648,6 +2499,7 @@ private:
 };
 #endif
 
+#if !CONFIG_IDF_TARGET_ESP32S31
 class SettingActivity final : public StatusBarActivity {
 public:
     void on_create() override
@@ -2849,6 +2701,494 @@ private:
     }
 };
 
+#else
+class SettingActivity final : public StatusBarActivity {
+    using TextId = ui_locale::TextId;
+    using Action = std::function<void()>;
+
+public:
+    explicit SettingActivity(TextId page = TextId::Settings) : _page(page) {}
+
+    void on_create() override {
+        _locale_generation = ui_locale::generation();
+        _font_generation = system_font::generation();
+        draw(true);
+    }
+    void on_show() override {
+        if (_shown) {
+            const auto locale = ui_locale::generation(), font = system_font::generation();
+            draw(locale != _locale_generation || font != _font_generation);
+            _locale_generation = locale;
+            _font_generation = font;
+        }
+        _shown = true;
+    }
+    bool can_standby() const override { return !_network_job; }
+    bool allow_system_home() const override { return !_network_job; }
+    bool allow_system_back() const override { return !_network_job; }
+
+    bool on_volume_key(int delta) override {
+        if (_page != TextId::SoundAndVibration) return false;
+        show_result(audio_radio_set_volume(std::clamp(audio_radio_get_volume() + delta, 0, 100)));
+        draw(false);
+        return true;
+    }
+
+    void loop() override {
+        StatusBarActivity::loop();
+        if (_network_job && _network_job->done.load(std::memory_order_acquire) && !M5.Display.displayBusy()) {
+            const auto result = _network_job->result;
+            _network_job.reset();
+            show_result(result);
+            draw(false);
+        }
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_page == TextId::Bluetooth && !_network_job && !M5.Display.displayBusy() &&
+            (_shown_bt_mode != bluetooth_audio_mode() || _shown_bt_connected != bluetooth_audio_connected())) {
+            draw(false);
+        }
+#endif
+    }
+
+    bool on_touch(const TouchEvent &event) override {
+        if (_network_job) return true;
+        if (status_bar_touch(event)) return true;
+        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
+        if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
+            const int next = std::clamp(_first + (event.type == TouchEventType::SwipeUp ? 1 : -1),
+                                        0, std::max(0, int(_rows.size()) - visible_rows()));
+            if (next == _first) return false;
+            _first = next;
+            _focus = std::clamp(_focus, _first, _first + visible_rows() - 1);
+            draw(false);
+            return true;
+        }
+        if (event.type != TouchEventType::Tap || event.y < HEADER_H) return false;
+        const int index = (event.y - HEADER_H) / row_height();
+        if (index >= visible_rows() || _first + index >= int(_rows.size())) return false;
+        _focus = _first + index;
+        if (_rows[_focus].title == TextId::Volume) {
+            const int volume = frontlight_controls::from_x(event.x, slider_left(), slider_right());
+            show_result(audio_radio_set_volume((volume + 5) / 10));
+            draw(false);
+        } else {
+            open_focused();
+        }
+        return true;
+    }
+
+    bool on_key(int key) override {
+        if (_network_job) return true;
+        if (key == APP_KEY_BACK) { ActivityManager::instance().pop(); return true; }
+        if (key == APP_KEY_OK) { open_focused(); return true; }
+        if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            const int count = int(_rows.size());
+            if (!count) return false;
+            _focus = (_focus + count + (key == APP_KEY_DOWN ? 1 : -1)) % count;
+            if (_focus < _first) _first = _focus;
+            if (_focus >= _first + visible_rows()) _first = _focus - visible_rows() + 1;
+            draw(false);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    struct Row {
+        TextId title;
+        std::string detail;
+        Action action;
+        bool arrow;
+        int toggle;
+        bool inline_detail;
+        std::string label;
+    };
+    struct NetworkJob {
+        std::function<esp_err_t()> run;
+        esp_err_t result = ESP_OK;
+        std::atomic_bool done{false};
+    };
+
+    TextId _page;
+    std::vector<Row> _rows;
+    std::shared_ptr<NetworkJob> _network_job;
+    std::string _notice;
+    int _first = 0, _focus = 0;
+    uint32_t _locale_generation = 0, _font_generation = 0;
+    bool _shown = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+    bluetooth_audio_mode_t _shown_bt_mode = BLUETOOTH_AUDIO_LOCAL;
+    bool _shown_bt_connected = false;
+#endif
+
+    static const char *text(TextId id) { return ui_locale::text(id); }
+    static const char *state(bool enabled) { return text(enabled ? TextId::On : TextId::Off); }
+    static int slider_left() { return PAD + 30; }
+    static int slider_right() { return M5.Display.width() - PAD - 30; }
+    static int row_height() { return std::max(94, 2 * system_font::line_height() + 12); }
+    int visible_rows() const {
+        return std::max(1, (int(M5.Display.height()) - HEADER_H - (_notice.empty() ? 0 : 42)) / row_height());
+    }
+
+    template<class Page>
+    static void push() { ActivityManager::instance().push(new Page()); }
+
+    void add(TextId id, std::string detail = {}, Action action = {}, bool arrow = true, int toggle = -1) {
+        _rows.push_back({id, std::move(detail), std::move(action), arrow, toggle, false, {}});
+    }
+    void group(TextId id, std::string detail = {}, bool inline_detail = false) {
+        add(id, std::move(detail), [id] { ActivityManager::instance().push(new SettingActivity(id)); });
+        _rows.back().inline_detail = inline_detail;
+    }
+
+    void show_result(esp_err_t result) {
+        _notice = result == ESP_OK ? "" : esp_err_to_name(result);
+    }
+
+    void open_focused() {
+        if (_rows.empty()) return;
+        const auto action = _rows[_focus].action;
+        if (action) action();
+    }
+
+    void change_network(std::function<esp_err_t()> operation, TextId progress = TextId::NetworkChanging) {
+        auto job = std::make_shared<NetworkJob>();
+        job->run = std::move(operation);
+        auto *context = new (std::nothrow) std::shared_ptr<NetworkJob>(job);
+        if (context && xTaskCreate([](void *arg) {
+                std::unique_ptr<std::shared_ptr<NetworkJob>> holder(static_cast<std::shared_ptr<NetworkJob> *>(arg));
+                auto pending = std::move(*holder);
+                holder.reset();
+                pending->result = pending->run();
+                pending->done.store(true, std::memory_order_release);
+                pending.reset();
+                vTaskDelete(nullptr);
+            }, "network_settings", 6144, context, 4, nullptr) == pdPASS) {
+            _network_job = std::move(job);
+            _notice = text(progress);
+        } else {
+            delete context;
+            _notice = text(TextId::NetworkTaskStartFailed);
+        }
+        draw(false);
+    }
+
+    static std::string saved_wlan() {
+        char ssid[WIFI_SETTING_SSID_MAX_LEN + 1] = {};
+        char password[WIFI_SETTING_PASSWORD_MAX_LEN + 1] = {};
+        return wifi_setting_load_credentials(ssid, sizeof(ssid), password, sizeof(password)) ? ssid : "";
+    }
+
+    void add_network_switch(TextId title, wifi_setting_network_mode_t mode) {
+        const bool enabled = wifi_setting_get_network_mode() == mode;
+        const bool airplane = wifi_setting_airplane_mode();
+        add(title, text(airplane ? TextId::AirplaneMode : enabled ? TextId::On : TextId::Off),
+            airplane ? Action{} : Action([this, mode, enabled] {
+                change_network([mode, enabled] {
+                    return wifi_setting_set_uplink_enabled(mode, !enabled);
+                });
+            }), false, enabled);
+    }
+
+    void add_wifi_power(TextId title, wifi_setting_power_mode_t mode) {
+        add(title, wifi_setting_get_power_mode() == mode ? text(TextId::Selected) : "",
+            [this, mode] { change_network([mode] { return wifi_setting_set_power_mode(mode); }); }, false);
+    }
+
+    static TextId output_label(audio_output_mode_t mode) {
+        switch (mode) {
+        case AUDIO_OUTPUT_USB: return TextId::AudioOutputUsb;
+        case AUDIO_OUTPUT_AUTO: return TextId::AudioOutputAuto;
+        default: return TextId::AudioOutputSpeaker;
+        }
+    }
+
+    void add_output(audio_output_mode_t mode) {
+        add(output_label(mode), mode == audio_radio_get_output_mode() ? text(TextId::Selected) : "",
+            [this, mode] { show_result(audio_radio_set_output_mode(mode)); draw(false); }, false);
+    }
+
+#if CONFIG_MYPAPER_S31_CELLULAR
+    static std::string tone_name(bool sms) {
+        char path[384]{};
+        if (sms) sms_notification_get_path(path, sizeof(path));
+        else phone_ringtone_get_path(path, sizeof(path));
+        const std::string name = path;
+        const auto slash = name.find_last_of('/');
+        return slash == std::string::npos ? name : name.substr(slash + 1);
+    }
+
+    void select_tone(bool sms) {
+        launch_phone_ringtone_picker([this, sms](const std::string &path) {
+            show_result(sms ? sms_notification_set_path(path.c_str()) : phone_ringtone_set_path(path.c_str()));
+        }, sms);
+    }
+#endif
+
+    void translation_model() {
+        DeepSeekConfig config;
+        deepseek_config_load(&config);
+        const auto preferences = reader_translation::load_preferences();
+        const auto *current = reader_translation::selected_model(preferences, config);
+        launch_ai_model_picker(current ? current->ref : preferences.model, [this](DeepSeekModel ref) {
+            DeepSeekConfig latest;
+            deepseek_config_load(&latest);
+            const auto *model = ai_find_model(latest, ref);
+            if (!model || !reader_translation::save_model(*model)) _notice = text(TextId::ModelSaveFailed);
+        });
+    }
+
+    void rebuild() {
+        _rows.clear();
+        const auto network = wifi_setting_get_network_mode();
+        const bool wlan = network == WIFI_SETTING_NETWORK_WIFI;
+        const bool mobile = network == WIFI_SETTING_NETWORK_CELLULAR;
+        switch (_page) {
+        case TextId::Settings: {
+            const auto ssid = saved_wlan();
+            add(TextId::AirplaneMode, {}, [this] {
+                const bool enabled = !wifi_setting_airplane_mode();
+                change_network([enabled] { return wifi_setting_set_airplane_mode(enabled); });
+            }, false, wifi_setting_airplane_mode());
+            group(TextId::Wlan, wlan ? (ssid.empty() ? text(TextId::On) : ssid) : text(TextId::Off), true);
+            group(TextId::Bluetooth);
+            if (cellular_network_available()) group(TextId::MobileNetwork, state(mobile), true);
+            group(TextId::DisplayAndBrightness);
+            group(TextId::SoundAndVibration);
+            group(TextId::NotificationsAndControlCenter);
+            group(TextId::SettingsApps);
+            group(TextId::SettingsAi);
+            group(TextId::SystemAndUpdates);
+            group(TextId::Laboratory);
+            break;
+        }
+        case TextId::Wlan: {
+            const auto ssid = saved_wlan();
+            add_network_switch(TextId::Wlan, WIFI_SETTING_NETWORK_WIFI);
+            add(TextId::WifiSettings, ssid.empty() ? text(TextId::NotConfigured) : ssid,
+                wlan ? Action(push<WifiSettingsActivity>) : Action{});
+            add_wifi_power(TextId::WifiAlwaysOn, WIFI_SETTING_POWER_ALWAYS_ON);
+            add_wifi_power(TextId::WifiOnDemand, WIFI_SETTING_POWER_ON_DEMAND);
+            break;
+        }
+        case TextId::Bluetooth: {
+#if CONFIG_IDF_TARGET_ESP32S31
+            const auto mode = bluetooth_audio_mode();
+            const bool connected = bluetooth_audio_connected();
+            const bool airplane = wifi_setting_airplane_mode();
+            _shown_bt_mode = mode;
+            _shown_bt_connected = connected;
+            add(TextId::Bluetooth, airplane ? text(TextId::AirplaneMode) : "",
+                airplane ? Action{} : Action([this, mode] {
+                    change_network([mode] { return bluetooth_radio_set_enabled(mode == BLUETOOTH_AUDIO_LOCAL); },
+                                   TextId::PleaseWait);
+                }), false, mode != BLUETOOTH_AUDIO_LOCAL);
+            if (mode == BLUETOOTH_AUDIO_LOCAL || airplane) break;
+            const auto select_mode = [this](bluetooth_audio_mode_t selected) {
+                change_network([selected] { return bluetooth_audio_set_mode(selected); }, TextId::PleaseWait);
+            };
+            add(TextId::BluetoothTransmit,
+                connected && mode == BLUETOOTH_AUDIO_TRANSMIT ? text(TextId::Connected) : "",
+                mode == BLUETOOTH_AUDIO_TRANSMIT ? Action{} :
+                    Action([select_mode] { select_mode(BLUETOOTH_AUDIO_TRANSMIT); }),
+                false, mode == BLUETOOTH_AUDIO_TRANSMIT);
+            char bluetooth_name[64]{};
+            if (mode == BLUETOOTH_AUDIO_RECEIVE) bluetooth_audio_get_name(bluetooth_name, sizeof(bluetooth_name));
+            add(TextId::BluetoothReceive, bluetooth_name,
+                mode == BLUETOOTH_AUDIO_RECEIVE ? Action{} :
+                    Action([select_mode] { select_mode(BLUETOOTH_AUDIO_RECEIVE); }),
+                false, mode == BLUETOOTH_AUDIO_RECEIVE);
+            if (mode == BLUETOOTH_AUDIO_TRANSMIT && !connected) {
+                add(TextId::BluetoothScanDevices, {}, [this] {
+                    change_network(bluetooth_audio_scan, TextId::PleaseWait);
+                });
+                bluetooth_audio_device_t devices[32];
+                const auto count = bluetooth_audio_devices(devices, 32);
+                for (size_t i = 0; i < count; ++i) {
+                    const std::string address = devices[i].address;
+                    add(TextId::Bluetooth, devices[i].name[0] ? address : std::string{}, [this, address] {
+                        change_network([address] { return bluetooth_audio_connect(address.c_str()); }, TextId::PleaseWait);
+                    });
+                    _rows.back().label = devices[i].name[0] ? devices[i].name : address;
+                }
+            }
+#else
+            add(TextId::BluetoothNotAvailable);
+#endif
+            break;
+        }
+        case TextId::MobileNetwork:
+            add_network_switch(TextId::CellularData, WIFI_SETTING_NETWORK_CELLULAR);
+#if CONFIG_MYPAPER_S31_CELLULAR
+            if (!wifi_setting_airplane_mode()) add(TextId::CellularSettings, {}, push<CellularSettingsActivity>);
+#endif
+            break;
+        case TextId::DisplayAndBrightness: {
+            add(TextId::Frontlight, std::to_string(frontlight_get_percent()) + "%", push<FrontlightSettingsActivity>);
+            add(TextId::SystemFont, std::to_string(system_font::pixel_size()) + " px", launch_system_font_settings);
+            add(TextId::HomeIconFrames, state(home_icon_frames_enabled()), [this] {
+                show_result(home_set_icon_frames_enabled(!home_icon_frames_enabled())); draw(false);
+            }, false);
+            std::string wallpaper = standby_wallpaper_path();
+            const auto slash = wallpaper.find_last_of('/');
+            if (slash != std::string::npos) wallpaper.erase(0, slash + 1);
+            add(TextId::StandbyWallpaper, wallpaper.empty() ? text(TextId::StandbyKeepScreen) : wallpaper,
+                launch_standby_wallpaper_picker);
+            add(TextId::AutoStandby, auto_standby_label(standby::auto_standby_minutes()), push<AutoStandbySettingsActivity>);
+            break;
+        }
+        case TextId::SoundAndVibration:
+            add(TextId::Volume);
+            group(TextId::AudioOutput, text(output_label(audio_radio_get_output_mode())));
+#if CONFIG_MYPAPER_S31_CELLULAR
+            if (cellular_network_available()) {
+                group(TextId::Phone);
+                const auto tone = tone_name(true);
+                group(TextId::SmsTone, tone.empty() ? text(TextId::Off) : tone);
+                add(TextId::SmsVibration, {}, [this] {
+                    show_result(sms_set_vibration(!sms_vibration_enabled())); draw(false);
+                }, false, sms_vibration_enabled());
+            }
+#endif
+            break;
+#if CONFIG_MYPAPER_S31_CELLULAR
+        case TextId::Phone: {
+            const auto tone = tone_name(false);
+            add(TextId::IncomingCallVibration, {}, [this] {
+                show_result(phone_set_incoming_vibration(!phone_incoming_vibration_enabled())); draw(false);
+            }, false, phone_incoming_vibration_enabled());
+            add(TextId::ChooseRingtone, tone.empty() ? text(TextId::NoRingtone) : tone,
+                [this] { select_tone(false); });
+            add(TextId::NoRingtone, {}, [this] { show_result(phone_ringtone_set_path("")); draw(false); }, false);
+            break;
+        }
+        case TextId::SmsTone: {
+            const auto tone = tone_name(true);
+            add(TextId::ChooseSmsTone, tone.empty() ? text(TextId::Off) : tone,
+                [this] { select_tone(true); });
+            add(TextId::DisableSmsTone, {}, [this] { show_result(sms_notification_set_path("")); draw(false); }, false);
+            break;
+        }
+#endif
+        case TextId::AudioOutput:
+            add_output(AUDIO_OUTPUT_AUTO);
+            add_output(AUDIO_OUTPUT_SPEAKER);
+            add_output(AUDIO_OUTPUT_USB);
+            break;
+        case TextId::NotificationsAndControlCenter:
+            add(TextId::SwipeControlCenter, state(control_center_swipe_enabled()), [this] {
+                show_result(control_center_set_swipe_enabled(!control_center_swipe_enabled())); draw(false);
+            }, false, control_center_swipe_enabled());
+            add(TextId::ShowFreeMemory, state(control_center_memory_visible()), [this] {
+                show_result(control_center_set_memory_visible(!control_center_memory_visible())); draw(false);
+            }, false, control_center_memory_visible());
+            break;
+        case TextId::SettingsApps:
+            add(TextId::Map, {}, push<MapSettingsActivity>);
+            group(TextId::RssNews);
+            add(TextId::Weather, {}, launch_weather_settings);
+            add(TextId::Xiaohongshu, {}, launch_xhs_settings);
+            break;
+        case TextId::RssNews:
+            add(TextId::RssOnline, {}, launch_rss_online_settings);
+            add(TextId::ClearRssCache, {}, push<RssCacheSettingsActivity>);
+            break;
+        case TextId::SettingsAi: {
+            DeepSeekConfig config;
+            deepseek_config_load(&config);
+            const auto *model = ai_selected_speech_model(config);
+            add(TextId::AiModels, {}, launch_ai_model_settings);
+            group(TextId::AiTranslate);
+            add(TextId::AiSpeechModel, model ? model->id : text(TextId::Off), [] {
+                ActivityManager::instance().push(new AiSettingsActivity(AiSettingsActivity::Page::SpeechModel, AiProvider::Alibaba));
+            });
+            break;
+        }
+        case TextId::AiTranslate: {
+            const auto preferences = reader_translation::load_preferences();
+            DeepSeekConfig config;
+            deepseek_config_load(&config);
+            const auto *model = reader_translation::selected_model(preferences, config);
+            add(TextId::AiTranslationModel, model ? model->id : "", [this] { translation_model(); });
+            add(TextId::AiTranslationLanguage, text(reader_translation::language_label(preferences.language)),
+                launch_reader_translation_language_picker);
+            add(TextId::AiTranslationDisplay, text(reader_translation::display_mode_label(preferences.display_mode)),
+                launch_reader_translation_display_picker);
+            break;
+        }
+        case TextId::SystemAndUpdates:
+            add(TextId::FirmwareVersion, esp_app_get_description()->version);
+            add(TextId::Language, ui_locale::native_name(ui_locale::get()), push<LanguageSettingsActivity>);
+            add(TextId::DateAndTime, time_basis_label(), push<DateTimeSettingsActivity>);
+            add(TextId::RestoreDefaults, {}, push<RestoreDefaultsActivity>);
+            break;
+        case TextId::Laboratory:
+            add(TextId::Emulator, {}, launch_emulator);
+            add(TextId::EpdDiagnostics, {}, launch_epd_diagnostics);
+            break;
+        default: break;
+        }
+    }
+
+    void draw(bool quality) {
+        rebuild();
+        const int rows = visible_rows();
+        _first = std::clamp(_first, 0, std::max(0, int(_rows.size()) - rows));
+        _focus = std::clamp(_focus, 0, std::max(0, int(_rows.size()) - 1));
+        if (_focus >= _first + rows) _first = _focus - rows + 1;
+        auto &display = M5.Display;
+        const int width = display.width(), left = PAD + list_focus::text_inset();
+        const int row_h = row_height(), line_h = system_font::line_height();
+        display.startWrite();
+        display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
+        display.fillScreen(TFT_WHITE);
+        draw_header(text(_page));
+        for (int index = _first; index < int(_rows.size()) && index < _first + rows; ++index) {
+            const auto &row = _rows[index];
+            const int top = HEADER_H + (index - _first) * row_h;
+            const bool arrow = row.arrow && bool(row.action);
+            const int available = width - left - PAD - (row.toggle >= 0 ? 72 : arrow ? 34 : 0);
+            const bool has_detail = !row.detail.empty();
+            const bool subtitle = has_detail && !row.inline_detail;
+            const int main_y = top + (row.title == TextId::Volume || subtitle
+                                   ? (row_h - 2 * line_h) / 2 : (row_h - line_h) / 2);
+            const auto trailing = row.inline_detail ? system_font::ellipsize(row.detail, available / 2) : std::string{};
+            const int title_width = trailing.empty() ? available : available - system_font::measure(trailing) - 18;
+            display.drawFastHLine(PAD, top + row_h - 1, width - 2 * PAD, TFT_BLACK);
+            list_focus::draw(display, PAD, top, row_h, index == _focus);
+            const char *label = row.label.empty() ? text(row.title) : row.label.c_str();
+            system_font::draw_left(display, system_font::ellipsize(label, title_width), left, main_y);
+            if (row.title == TextId::Volume) {
+                const int volume = std::clamp(audio_radio_get_volume(), 0, 100);
+                system_font::draw_right(display, std::to_string(volume) + "%", width - PAD, main_y);
+                frontlight_controls::draw_slider(display, volume * 10, slider_left(), slider_right(), top + row_h - 23);
+            } else if (subtitle) {
+                system_font::draw_left(display, system_font::ellipsize(row.detail, available), left, main_y + line_h,
+                                       TFT_DARKGRAY);
+            } else if (!trailing.empty()) {
+                system_font::draw_right(display, trailing, left + available, main_y, TFT_DARKGRAY);
+            }
+            if (row.toggle >= 0) {
+                const int x = width - PAD - 56, y = top + (row_h - 30) / 2;
+                if (row.toggle) display.fillRoundRect(x, y, 56, 30, 15, TFT_BLACK);
+                else display.drawRoundRect(x, y, 56, 30, 15, TFT_BLACK);
+                display.fillCircle(x + (row.toggle ? 40 : 16), y + 15, 10,
+                                   row.toggle ? TFT_WHITE : TFT_BLACK);
+            } else if (arrow) {
+                system_font::draw_right(display, ">", width - PAD, top + (row_h - line_h) / 2);
+            }
+        }
+        if (!_notice.empty()) {
+            constexpr int px = 24;
+            system_font::draw_left_sized(display, app_status_bar::fit(_notice, width - 2 * PAD, px),
+                                         PAD, display.height() - 37, px);
+        }
+        display.display();
+        display.endWrite();
+    }
+};
+#endif
+
 class WifiSetupGuideActivity final : public StatusBarActivity {
 public:
     void on_create() override
@@ -2857,8 +3197,11 @@ public:
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_fast);
         M5.Display.fillScreen(TFT_WHITE);
-        draw_header(ui_locale::text(ui_locale::TextId::WifiRequired));
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::WifiNotConfigured),
+        draw_header(ui_locale::text(wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_OFF
+            ? (wifi_setting_airplane_mode() ? ui_locale::TextId::AirplaneMode : ui_locale::TextId::NetworkOff)
+            : ui_locale::TextId::WifiRequired));
+        system_font::draw_center(M5.Display, ui_locale::text(wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_OFF
+                ? ui_locale::TextId::NetworkOff : ui_locale::TextId::WifiNotConfigured),
                                  M5.Display.width() / 2, 350, TFT_BLACK);
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::OpenWifiSettingsHint),
                                  M5.Display.width() / 2, 440, TFT_BLACK);
@@ -2940,6 +3283,10 @@ void switch_to_reading_settings()
 
 bool ensure_wifi_configured_or_show_guide()
 {
+    if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_OFF) {
+        ActivityManager::instance().push(new WifiSetupGuideActivity());
+        return false;
+    }
     if (wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
         return true;
     }

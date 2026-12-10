@@ -10,7 +10,7 @@ extern "C" {
 typedef enum {
     CELLULAR_OFF, CELLULAR_STARTING, CELLULAR_SEARCHING, CELLULAR_ONLINE,
     CELLULAR_NO_SIM, CELLULAR_REGISTRATION_DENIED, CELLULAR_ERROR, CELLULAR_STOPPING,
-    CELLULAR_NOT_PRESENT
+    CELLULAR_NOT_PRESENT, CELLULAR_REGISTERED
 } cellular_state_t;
 typedef struct {
     cellular_state_t state;
@@ -29,8 +29,13 @@ esp_err_t cellular_network_load_config(void);
 esp_err_t cellular_network_start(void);
 esp_err_t cellular_network_retry(void);
 esp_err_t cellular_network_stop(int timeout_ms);
+esp_err_t cellular_network_disable_radio(void);
+// Quiesce only the IP interface while changing the selected uplink.
+esp_err_t cellular_network_pause_data(int timeout_ms);
+void cellular_network_resume_data(void);
 esp_err_t cellular_network_wait_online(int timeout_ms);
 bool cellular_network_is_online(void);
+bool cellular_network_is_registered(void);
 void cellular_network_get_status(cellular_status_t *status);
 esp_err_t cellular_network_set_sim_slot(int slot);
 // Block new starts while standby/shutdown owns the hardware.
@@ -43,8 +48,12 @@ static inline esp_err_t cellular_network_load_config(void) { return ESP_OK; }
 static inline esp_err_t cellular_network_start(void) { return ESP_ERR_NOT_SUPPORTED; }
 static inline esp_err_t cellular_network_retry(void) { return ESP_ERR_NOT_SUPPORTED; }
 static inline esp_err_t cellular_network_stop(int timeout_ms) { (void)timeout_ms; return ESP_OK; }
+static inline esp_err_t cellular_network_disable_radio(void) { return ESP_OK; }
+static inline esp_err_t cellular_network_pause_data(int timeout_ms) { (void)timeout_ms; return ESP_OK; }
+static inline void cellular_network_resume_data(void) {}
 static inline esp_err_t cellular_network_wait_online(int timeout_ms) { (void)timeout_ms; return ESP_ERR_NOT_SUPPORTED; }
 static inline bool cellular_network_is_online(void) { return false; }
+static inline bool cellular_network_is_registered(void) { return false; }
 static inline void cellular_network_get_status(cellular_status_t *s) {
     if (s) { s->state=CELLULAR_NOT_PRESENT; s->sim_slot=-1; s->requested_slot=-1;
              s->csq=99; s->error=ESP_ERR_NOT_SUPPORTED; s->revision=0; }

@@ -27,8 +27,8 @@ struct Entry { std::string name; bool directory; };
 
 class PhoneRingtonePickerActivity final : public Activity {
 public:
-    explicit PhoneRingtonePickerActivity(PhoneRingtonePickCallback callback)
-        : _callback(std::move(callback)) {}
+    PhoneRingtonePickerActivity(PhoneRingtonePickCallback callback, bool sms)
+        : _callback(std::move(callback)), _sms(sms) {}
 
     void on_create() override { load(ROOT); }
     void on_show() override { draw(); }
@@ -58,6 +58,7 @@ public:
 
 private:
     PhoneRingtonePickCallback _callback;
+    bool _sms;
     std::string _path = ROOT;
     std::vector<Entry> _entries;
     int _focus = 0;
@@ -128,7 +129,8 @@ private:
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
         system_font::draw_left(M5.Display, "<", PAD, header_layout::text_y(), TFT_BLACK);
-        system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::ChooseRingtone), width / 2, header_layout::text_y(), TFT_BLACK);
+        const auto title = _sms ? ui_locale::TextId::ChooseSmsTone : ui_locale::TextId::ChooseRingtone;
+        system_font::draw_center(M5.Display, ui_locale::text(title), width / 2, header_layout::text_y(), TFT_BLACK);
         header_layout::draw_separator(M5.Display);
         for (int row = 0; row < rows(); ++row) {
             const int index = _scroll + row;
@@ -151,7 +153,7 @@ private:
 
 } // namespace
 
-void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback)
+void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, bool sms)
 {
-    ActivityManager::instance().push(new PhoneRingtonePickerActivity(std::move(callback)));
+    ActivityManager::instance().push(new PhoneRingtonePickerActivity(std::move(callback), sms));
 }

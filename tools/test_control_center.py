@@ -21,6 +21,7 @@ program = r'''
 bool pending = false;
 unsigned pending_generation = 0, cancelled = 0;
 void touch_input_cancel_until_release() { ++cancelled; }
+bool control_center_swipe_enabled() { return true; }
 struct Counts { int create=0,show=0,hide=0,destroy=0,restore=0,discard=0; };
 struct Page : Activity {
     Counts& c;
