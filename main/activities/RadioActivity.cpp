@@ -57,7 +57,6 @@ static constexpr int MAIN_CONTROL_Y = 996;
 static constexpr int BOTTOM_CONTROL_Y = 1135;
 static constexpr int LIST_ROW_H = 62;
 static constexpr int LIST_INSET = 8;
-static constexpr int LIST_FOOTER_H = 42;
 static constexpr int64_t SWITCH_STATUS_COOLDOWN_US = 1000000;
 
 static int design_x(int value)
@@ -418,7 +417,7 @@ private:
 
     int visible_rows() const
     {
-        int usable = design_y(PANEL_H - LIST_INSET * 2 - LIST_FOOTER_H);
+        int usable = design_y(PANEL_H - LIST_INSET * 2);
         return std::max(1, usable / list_row_height());
     }
 
@@ -760,12 +759,6 @@ private:
                                                           width - list_focus::text_inset() - design_x(28)),
                                    left + list_focus::text_inset(), y + design_y(10), foreground);
         }
-
-        char position[32] = {};
-        snprintf(position, sizeof(position), "%d / %d", _focus + 1, STATION_COUNT);
-        system_font::draw_center(M5.Display, position,
-                                 design_x(PANEL_X + PANEL_W / 2),
-                                 design_y(PANEL_Y + PANEL_H - 38), TFT_BLACK);
     }
 
     void draw_now_playing_panel()

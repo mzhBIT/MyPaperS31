@@ -6,9 +6,11 @@
 #include "PhoneCallS31.h"
 #include "SmsS31.h"
 #include "TcpHandshakeTrace.h"
+#include "modem/SmsPdu.h"
 
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <new>
 #include <cstdlib>
 #include "time/network_time.h"
@@ -265,8 +267,129 @@ esp_err_t UartEthModem::SendAtCollectUntil(const std::string& cmd, std::string& 
     return ret;
 }
 
-esp_err_t UartEthModem::SendSmsPdu(const std::string& pdu, size_t tpdu_bytes) {
+esp_err_t UartEthModem::SendSms(const char* address, const char* text, bool& pdu_ready) {
+    if (!address || !text || !*text) return ESP_ERR_INVALID_ARG;
+    std::string number;
+    if (*address == '+') number = '+';
+    for (const char* ch = address; *ch; ++ch) {
+        if (*ch >= '0' && *ch <= '9') number += *ch;
+        else if (*ch != '+' && *ch != ' ' && *ch != '-') return ESP_ERR_INVALID_ARG;
+    }
+    const auto digits = number.size() - size_t(number.starts_with('+'));
+    if (digits == 0 || digits > 20) return ESP_ERR_INVALID_ARG;
+
+    const std::string_view message(text);
+    const bool plain = std::all_of(message.begin(), message.end(), [](unsigned char byte) {
+        // Keep framing characters and non-ASCII bytes out of the AT string.
+        return byte >= 0x20 && byte <= 0x7e && byte != '"' && byte != '\\' && byte != ',' && byte != char(0x60);
+    });
+    size_t units = message.size();
+    const auto body = plain ? std::string(message) : sms_pdu::utf8_to_ucs2_hex(text, &units);
+    if (units == 0 || units > 70) return ESP_ERR_INVALID_ARG;
+
     std::lock_guard<std::mutex> lock(at_mutex_);
+    std::string response;
+    if (sms_send_support_ == SmsSendSupport::Unknown) {
+        const auto queried = SendAtPayloadLocked("AT+ECSMSSEND=?\r", response, 1500, "OK");
+        const auto reply = mypaper::board::s31::sms::parse_send_reply(response);
+        if (queried == ESP_OK && reply.ok) {
+            sms_send_support_ = SmsSendSupport::Supported;
+        } else if (queried == ESP_FAIL && reply.error) {
+            sms_send_support_ = SmsSendSupport::Unsupported;
+        } else {
+            return queried == ESP_OK ? ESP_ERR_INVALID_RESPONSE : queried;
+        }
+    }
+    // Choose the legacy path only before any submission has been attempted.
+    if (sms_send_support_ == SmsSendSupport::Unsupported) {
+        std::string pdu;
+        size_t tpdu_bytes = 0;
+        if (!sms_pdu::make_ucs2_submit_pdu(number.c_str(), text, &pdu, &tpdu_bytes, nullptr))
+            return ESP_ERR_INVALID_ARG;
+        return SendSmsPduLocked(pdu, tpdu_bytes);
+    }
+
+    auto set_format = [&](int format) {
+        auto result = SendAtPayloadLocked("AT+CMGF=" + std::to_string(format) + '\r',
+                                          response, 1500, "OK");
+        if (result != ESP_OK) return result;
+        result = SendAtPayloadLocked("AT+CMGF?\r", response, 1500, "OK");
+        if (result != ESP_OK) return result;
+        const auto label = response.find("+CMGF:");
+        int current = -1;
+        if (label == std::string::npos ||
+            std::sscanf(response.c_str() + label, "+CMGF: %d", &current) != 1 || current != format)
+            return ESP_ERR_INVALID_RESPONSE;
+        return ESP_OK;
+    };
+    auto restore_text_parameters = [&]() {
+        if (sms_text_parameters_to_restore_.empty()) return ESP_OK;
+        const auto result = SendAtPayloadLocked(sms_text_parameters_to_restore_, response, 1500, "OK");
+        if (result == ESP_OK) sms_text_parameters_to_restore_.clear();
+        return result;
+    };
+
+    struct TextParameters {
+        unsigned fo = 0, vp = 0, pid = 0, dcs = 0;
+    };
+    auto read_text_parameters = [&](TextParameters& params) {
+        const auto result = SendAtPayloadLocked("AT+CSMP?\r", response, 1500, "OK");
+        if (result != ESP_OK) return result;
+        const auto label = response.find("+CSMP:");
+        if (label == std::string::npos ||
+            std::sscanf(response.c_str() + label, "+CSMP: %u , %u , %u , %u",
+                        &params.fo, &params.vp, &params.pid, &params.dcs) != 4 ||
+            params.fo > 255 || params.vp > 255 || params.pid > 255 || params.dcs > 255)
+            return ESP_ERR_INVALID_RESPONSE;
+        return ESP_OK;
+    };
+
+    auto result = set_format(1);
+    if (result == ESP_OK) result = restore_text_parameters();
+    if (result == ESP_OK) {
+        TextParameters previous;
+        result = read_text_parameters(previous);
+        const unsigned out_dcs = plain ? 0 : 8;
+        if (result == ESP_OK && (previous.dcs != out_dcs || (previous.fo & 0x40))) {
+            sms_text_parameters_to_restore_ =
+                "AT+CSMP=" + std::to_string(previous.fo) + ',' + std::to_string(previous.vp) +
+                ',' + std::to_string(previous.pid) + ',' + std::to_string(previous.dcs) + '\r';
+            // Select the alphabet for a standalone SMS, then verify the change.
+            result = SendAtPayloadLocked("AT+CSMP=17,167,0," + std::to_string(out_dcs) + '\r',
+                                         response, 1500, "OK");
+            if (result == ESP_OK) {
+                TextParameters current;
+                result = read_text_parameters(current);
+                if (result == ESP_OK && (current.dcs != out_dcs || (current.fo & 0x40)))
+                    result = ESP_ERR_INVALID_RESPONSE;
+            }
+        } else if (plain && response.find("+CSMP:") == std::string::npos) {
+            const auto reply = mypaper::board::s31::sms::parse_send_reply(response);
+            if ((result == ESP_FAIL && reply.error) ||
+                (result == ESP_ERR_INVALID_RESPONSE && reply.ok)) {
+                // Retain the modem's text defaults if it has no CSMP read command.
+                result = ESP_OK;
+            }
+        }
+    }
+    if (result == ESP_OK) {
+        const auto address_type = number.starts_with('+') ? 145 : 129;
+        const auto payload = "AT+ECSMSSEND=1,\"" + number + "\"," + std::to_string(address_type) +
+                             ",\"" + body + "\"\r";
+        result = SendAtPayloadLocked(payload, response, 60000, "+CMGS:", AtReply::SmsSubmit);
+    }
+
+    const auto parameters_restored = restore_text_parameters();
+    const auto pdu_restored = set_format(0);
+    pdu_ready = pdu_restored == ESP_OK;
+    ESP_LOG_LEVEL(pdu_ready && parameters_restored == ESP_OK && result == ESP_OK ? ESP_LOG_INFO : ESP_LOG_WARN,
+                  "S31_SMS", "ECSMSSEND encoding=%s result=%s restore_pdu=%s restore_csmp=%s",
+                  plain ? "text" : "ucs2", esp_err_to_name(result),
+                  esp_err_to_name(pdu_restored), esp_err_to_name(parameters_restored));
+    return result;
+}
+
+esp_err_t UartEthModem::SendSmsPduLocked(const std::string& pdu, size_t tpdu_bytes) {
     if (sms_editors_unavailable_) return ESP_ERR_NOT_SUPPORTED;
     std::string response;
     const std::string cancel(1, '\x1b');
@@ -405,6 +528,7 @@ esp_err_t UartEthModem::SendAtPayloadLocked(const std::string& payload, std::str
         }
         const char* stage = "submit";
         if (reply == AtReply::SmsPrompt) stage = payload.starts_with("AT+CMGW=") ? "draft-prompt" : "prompt";
+        else if (payload.starts_with("AT+ECSMSSEND=")) stage = "ecsmssend";
         else if (draft) stage = "draft-store";
         else if (std::string_view(marker) == "+CMSS:") stage = "submit-stored";
         ESP_LOG_LEVEL(result == ESP_OK ? ESP_LOG_INFO : ESP_LOG_WARN, "S31_SMS",

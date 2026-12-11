@@ -14,21 +14,24 @@ namespace weather {
 inline constexpr size_t hour_count = 24, day_count = 7, city_limit = 8;
 inline constexpr size_t host_limit = 120, id_limit = 64, private_key_input_limit = 192;
 inline constexpr float missing = NAN;
+enum class Source { QWeather, Amap };
 struct Config {
     std::string host, key_id, developer_id, project_id, private_key;
+    Source source = Source::QWeather;
+    std::string amap_key;
     bool operator==(const Config &other) const;
     bool ready() const;
 };
 struct Place {
-    std::string name, latitude, longitude;
-    bool valid() const;
+    std::string name, latitude, longitude, adcode;
+    bool valid(Source source = Source::QWeather) const;
 };
 struct City {
     Place place;
     std::string area;
 };
 struct Conditions {
-    std::string time, text;
+    std::string time, text, wind_level;
     int icon = 999;
     float temperature = missing, feels_like = missing;
     float humidity = missing, wind = missing, rain = missing;
@@ -74,9 +77,14 @@ bool parse_days(std::string_view body, Forecast &result);
 std::string parse_air_quality(std::string_view body);
 bool parse_cities(std::string_view body, std::vector<City> &result);
 Config load_config();
-Place load_place();
+Error amap_response_error(std::string_view body);
+bool parse_amap_now(std::string_view body, Forecast &result);
+bool parse_amap_days(std::string_view body, Forecast &result);
+bool parse_amap_cities(std::string_view body, std::vector<City> &result);
+Place load_place(Source source);
 bool save_config(const Config &config);
-bool save_place(const Place &place);
+bool save_source(Source source);
+bool save_place(const Place &place, Source source);
 bool start(const std::shared_ptr<Job> &job, const Config &config, const char *language);
 
 } // namespace weather

@@ -275,6 +275,13 @@ AmapSearchResult AmapClient::fetch_place_json(const AmapConfig &config, const st
     return result;
 }
 
+bool AmapClient::fetch_api_json(std::string_view path, size_t capacity,
+                                const std::atomic<bool> *cancel,
+                                const std::function<void(std::string_view)> &parse, std::string &error)
+{
+    return fetch_json(std::string(AMAP_ORIGIN) + std::string(path), capacity, cancel, parse, error);
+}
+
 bool AmapClient::fetch_json(const std::string &url, size_t capacity, const std::atomic<bool> *cancel,
                            const std::function<void(std::string_view)> &parse, std::string &error)
 {

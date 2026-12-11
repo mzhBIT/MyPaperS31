@@ -44,6 +44,7 @@ ICONS = (
     ("send", "send", 32, 32),
     ("sun", "sun", 32, 32),
     ("volume", "volume-2", 32, 26),
+    ("player_speaker", "volume-2", 44, 32),
     ("headphones", "headphones", 36, 36),
     ("bell", "bell", 28, 32),
     ("grid", "grid", 32, 32),

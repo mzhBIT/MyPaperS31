@@ -314,7 +314,7 @@ void reclaim_inbox_space(UartEthModem &modem, MailboxStatus &status)
     }
 }
 
-esp_err_t execute(UartEthModem &modem, Request &job)
+esp_err_t execute(UartEthModem &modem, Request &job, bool &pdu_ready)
 {
     std::string response;
     switch (job.op) {
@@ -338,14 +338,10 @@ esp_err_t execute(UartEthModem &modem, Request &job)
             return decode_read(response, job.index, *job.messages) ? ESP_OK : ESP_ERR_NOT_FOUND;
         }
         case Operation::Send: {
-            std::string pdu;
-            size_t tpdu_bytes = 0;
-            if (!sms_pdu::make_ucs2_submit_pdu(job.address, job.text, &pdu, &tpdu_bytes, nullptr))
-                return ESP_ERR_INVALID_ARG;
-            const auto result = modem.SendSmsPdu(pdu, tpdu_bytes);
+            const auto result = modem.SendSms(job.address, job.text, pdu_ready);
             if (result == ESP_ERR_NOT_SUPPORTED) {
                 const auto revision = modem.GetModuleRevision();
-                ESP_LOGW("S31_SMS", "interactive send unavailable: firmware=%.80s",
+                ESP_LOGW("S31_SMS", "SMS send unavailable: firmware=%.80s",
                          revision.empty() ? "unknown" : revision.c_str());
             }
             return result;
@@ -561,7 +557,7 @@ void service(UartEthModem *modem, bool allow_commands)
         }
         return;
     }
-    const auto result = init == ESP_OK ? execute(*modem, *job) : init;
+    const auto result = init == ESP_OK ? execute(*modem, *job, pdu_ready) : init;
     {
         std::lock_guard<std::mutex> lock(request_mutex);
         pending = nullptr;

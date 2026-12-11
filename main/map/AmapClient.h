@@ -62,6 +62,9 @@ public:
     AmapSearchResult search_places(const AmapConfig &config, const std::string &keyword,
                                    const std::atomic<bool> *cancel = nullptr);
 
+    bool fetch_api_json(std::string_view path, size_t capacity, const std::atomic<bool> *cancel,
+                        const std::function<void(std::string_view)> &parse, std::string &error);
+
 private:
     bool fetch_json(const std::string &url, size_t capacity, const std::atomic<bool> *cancel,
                     const std::function<void(std::string_view)> &parse, std::string &error);

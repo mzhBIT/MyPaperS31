@@ -163,7 +163,7 @@ public:
     esp_err_t SendAtCollectUntil(const std::string& cmd, std::string& response,
                                  uint32_t timeout_ms,
                                  const char* done_marker);
-    esp_err_t SendSmsPdu(const std::string& pdu, size_t tpdu_bytes);
+    esp_err_t SendSms(const char* address, const char* text, bool& pdu_ready);
     bool IsReadyForLightSleep();
 
     /**
@@ -367,6 +367,10 @@ private:
     bool sms_editors_unavailable_ = false; // Protected by at_mutex_ for this modem session.
     std::mutex at_response_mutex_;
     enum class AtReply { Command, SmsPrompt, SmsSubmit };
+    enum class SmsSendSupport { Unknown, Supported, Unsupported };
+    SmsSendSupport sms_send_support_ = SmsSendSupport::Unknown;
+    std::string sms_text_parameters_to_restore_;
+    esp_err_t SendSmsPduLocked(const std::string& pdu, size_t tpdu_bytes);
     esp_err_t SendStoredSmsLocked(const std::string& body, size_t tpdu_bytes);
     esp_err_t SendAtPayloadLocked(const std::string& payload, std::string& response,
                                   uint32_t timeout_ms, const char* marker,

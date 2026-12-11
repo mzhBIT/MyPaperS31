@@ -3,6 +3,7 @@
 #include "activities/ActivityManager.h"
 #include "activities/StatusBarActivity.h"
 #include "activities/TextInputActivity.h"
+#include "map/AmapConfig.h"
 #include "ui/ListFocus.h"
 #include "ui/UiLocale.h"
 #include "ui/icon_bitmap_1bpp.h"
@@ -22,6 +23,7 @@ struct Cache {
     weather::Forecast forecast;
     weather::Place place;
     std::string host;
+    weather::Source source = weather::Source::QWeather;
     ui_locale::Language language = ui_locale::Language::English;
     uint32_t fetched_at = 0;
 };
@@ -38,7 +40,7 @@ const char *language()
 
 bool same_place(const weather::Place &a, const weather::Place &b)
 {
-    return a.latitude == b.latitude && a.longitude == b.longitude;
+    return a.adcode == b.adcode && a.latitude == b.latitude && a.longitude == b.longitude;
 }
 
 std::string number(float value, const char *suffix = "")
@@ -104,7 +106,7 @@ public:
     bool on_touch(const TouchEvent &event) override
     {
         if (event.type == TouchEventType::Back) { ActivityManager::instance().pop(); return true; }
-        if (event.type != TouchEventType::Tap || event.y < header || event.y >= header + row_count * row_h)
+        if (event.type != TouchEventType::Tap || event.y < header || event.y >= header + row_count() * row_h)
             return status_bar_touch(event);
         _focus = (event.y - header) / row_h;
         activate();
@@ -116,7 +118,8 @@ public:
         if (key == APP_KEY_BACK) ActivityManager::instance().pop();
         else if (key == APP_KEY_OK) activate();
         else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + (key == APP_KEY_UP ? row_count - 1 : 1)) % row_count;
+            const int count = row_count();
+            _focus = (_focus + (key == APP_KEY_UP ? count - 1 : 1)) % count;
             draw();
         } else return false;
         return true;
@@ -133,14 +136,42 @@ private:
         {TextId::WeatherPrivateKey, &weather::Config::private_key},
         {TextId::Save, nullptr},
     };
-    static constexpr int row_count = std::size(rows);
     weather::Config _draft = weather::load_config();
     int _focus = 0;
     bool _failed = false;
 
+    bool uses_amap() const { return _draft.source == weather::Source::Amap; }
+    int row_count() const { return uses_amap() ? 2 : 1 + int(std::size(rows)); }
+
     void activate()
     {
-        const auto &row = rows[_focus];
+        if (_focus == 0) {
+            const auto next = uses_amap() ? weather::Source::QWeather : weather::Source::Amap;
+            _failed = !weather::save_source(next);
+            if (!_failed) {
+                _draft.source = next;
+                _draft.amap_key = weather::load_config().amap_key;
+            }
+            draw();
+            return;
+        }
+        if (uses_amap()) {
+            TextInputOptions options;
+            options.title = text(TextId::AmapWebServiceKey);
+            options.submit_label = text(TextId::Save);
+            options.initial_text = _draft.amap_key;
+            options.max_bytes = 255;
+            options.start_in_chinese = false;
+            options.secret = true;
+            options.text_refresh = true;
+            options.unified_status_bar = true;
+            launch_text_input(options, [this](const std::string &value) {
+                _failed = !amap_config_save_api_key(value);
+                if (!_failed) _draft.amap_key = value;
+            });
+            return;
+        }
+        const auto &row = rows[_focus - 1];
         if (!row.field) {
             if (weather::save_config(_draft)) {
                 ActivityManager::instance().pop();
@@ -182,20 +213,30 @@ private:
         const int w = M5.Display.width();
         begin_page();
         draw_header(text(TextId::WeatherSetup));
-        for (int i = 0; i < row_count; ++i) {
-            const auto &row = rows[i];
-            const int y = header + i * row_h, x = pad + list_focus::text_inset();
-            list_focus::draw(M5.Display, pad, y, row_h, i == _focus);
-            left(text(row.title), x, y + (row.field ? 33 : 55), label_px(), w - 3 * pad);
-            if (row.field) {
-                const auto &value = _draft.*row.field;
-                const std::string hint = value.empty() ? text(TextId::NotConfigured)
-                    : row.field == &weather::Config::private_key ? "********" : value;
-                left(hint, x, y + 76, 24, w - 3 * pad);
-            }
+        auto draw_row = [&](int index, TextId title, const std::string &detail) {
+            const int y = header + index * row_h, x = pad + list_focus::text_inset();
+            list_focus::draw(M5.Display, pad, y, row_h, index == _focus);
+            left(text(title), x, y + (detail.empty() ? 55 : 33), label_px(), w - 3 * pad);
+            if (!detail.empty()) left(detail, x, y + 76, 24, w - 3 * pad);
             M5.Display.drawFastHLine(pad, y + row_h - 1, w - 2 * pad, TFT_BLACK);
+        };
+        draw_row(0, TextId::WeatherSource, text(uses_amap() ? TextId::WeatherAmap : TextId::WeatherQWeather));
+        if (uses_amap()) {
+            draw_row(1, TextId::AmapWebServiceKey,
+                     text(_draft.amap_key.empty() ? TextId::NotConfigured : TextId::ApiKeyConfigured));
+        } else {
+            for (size_t i = 0; i < std::size(rows); ++i) {
+                const auto &row = rows[i];
+                std::string hint;
+                if (row.field) {
+                    const auto &value = _draft.*row.field;
+                    hint = value.empty() ? text(TextId::NotConfigured)
+                        : row.field == &weather::Config::private_key ? "********" : value;
+                }
+                draw_row(int(i) + 1, row.title, hint);
+            }
         }
-        if (_failed) centered(text(TextId::NvsSaveFailed), w / 2, header + row_count * row_h + 50,
+        if (_failed) centered(text(TextId::NvsSaveFailed), w / 2, header + row_count() * row_h + 50,
                               label_px(), w - 2 * pad);
         end_page();
     }
@@ -223,10 +264,12 @@ public:
         _config = std::move(config);
         if (!_shown || changed) {
             _shown = true;
-            _place = weather::load_place();
+            _place = weather::load_place(_config.source);
+            _results.clear();
+            _hour_start = 0;
             _notice = TextId::Count;
             show_cached();
-            if (_config.ready() && _place.valid() &&
+            if (_config.ready() && _place.valid(_config.source) &&
                 (!cache_matches() || uint32_t(lgfx::millis() - cache.fetched_at) >= cache_ms))
                 request(weather::Job::Kind::Forecast);
         }
@@ -316,7 +359,8 @@ private:
     bool cache_matches() const
     {
         return _config.ready() && cache.forecast.available() && same_place(cache.place, _place) &&
-               cache.host == _config.host && cache.language == ui_locale::get();
+               cache.source == _config.source && cache.host == _config.host &&
+               cache.language == ui_locale::get();
     }
 
     void show_cached() { _forecast = cache_matches() ? cache.forecast : weather::Forecast{}; }
@@ -370,7 +414,7 @@ private:
                 _forecast.days_used = fresh.days_used;
             }
             // Keep partial/stale weather visible, but permit a retry on reentry.
-            cache = {_forecast, _place, _config.host, ui_locale::get(),
+            cache = {_forecast, _place, _config.host, _config.source, ui_locale::get(),
                      job->error == weather::Error::None ? lgfx::millis() : lgfx::millis() - cache_ms};
         }
         _dirty = true;
@@ -399,14 +443,14 @@ private:
     {
         if (!_results.empty()) { search(); return; }
         if (!_config.ready()) { launch_weather_settings(); return; }
-        if (!_place.valid()) { search(); return; }
+        if (!_place.valid(_config.source)) { search(); return; }
         request(weather::Job::Kind::Forecast);
     }
 
     void pick(int index)
     {
         auto place = _results[index].place;
-        if (!weather::save_place(place)) {
+        if (!weather::save_place(place, _config.source)) {
             _notice = TextId::NvsSaveFailed;
             _dirty = true;
             return;
@@ -470,6 +514,8 @@ private:
         left(text(TextId::WeatherHourly), pad, hero_end + 27, px, w - 2 * pad);
         const int column_width = (w - 2 * pad) / hours_per_page;
         const int hour_center = (hero_end + daily_y()) / 2 + 17;
+        const bool amap = _config.source == weather::Source::Amap;
+        if (amap) centered("--", w / 2, hour_center, px, w - 2 * pad);
         for (size_t i = 0; i < hours_per_page && _hour_start + i < _forecast.hours_used; ++i) {
             const auto &hour = _forecast.hours[_hour_start + i];
             const int x = pad + int(i) * column_width + column_width / 2;
@@ -484,7 +530,8 @@ private:
         }
 
         M5.Display.drawFastHLine(pad, daily_y(), w - 2 * pad, TFT_BLACK);
-        left(text(TextId::WeatherDaily), pad, daily_y() + 27, px, w - 2 * pad);
+        left(text(amap ? TextId::WeatherDailyShort : TextId::WeatherDaily),
+             pad, daily_y() + 27, px, w - 2 * pad);
         const int row_start = daily_y() + 53;
         const int row_height = (footer_y() - 34 - row_start) / int(weather::day_count);
         float low = 100, high = -100;
@@ -517,7 +564,9 @@ private:
             TextId::WeatherRain, TextId::WeatherVisibility, TextId::WeatherPressure,
             TextId::WeatherSunrise, TextId::WeatherSunset};
         const std::string values[] = {number(now.feels_like, "°"), number(now.humidity * 100, "%"),
-            number(now.wind * 3.6f, " km/h"), number(day.rain * 100, "%"),
+            now.wind_level.empty() ? number(now.wind * 3.6f, " km/h")
+                                   : now.wind_level + " " + text(TextId::WeatherWindLevel),
+            number(day.rain * 100, "%"),
             number(now.visibility / 1000, " km"), number(now.pressure, " hPa"),
             day.sunrise.empty() ? "--" : day.sunrise, day.sunset.empty() ? "--" : day.sunset};
         const int card_w = (w - 3 * pad) / 2;
@@ -555,7 +604,7 @@ private:
         } else {
             icon(101, w / 2, header + 170, 96);
             const auto label = !_config.ready() ? TextId::WeatherConfigure
-                : !_place.valid() && !_job && _notice == TextId::Count ? TextId::WeatherCityRequired
+                : !_place.valid(_config.source) && !_job && _notice == TextId::Count ? TextId::WeatherCityRequired
                 : _closing ? TextId::Cancelling : _job ? TextId::Loading : _notice;
             if (label != TextId::Count) centered(text(label), w / 2, header + 266, label_px(), w - 2 * pad);
         }
@@ -564,7 +613,9 @@ private:
             M5.Display.fillRect(pad, footer_y() - 33, w - 2 * pad, 33, TFT_WHITE);
             centered(text(status), w / 2, footer_y() - 17, 22, w - 2 * pad);
         }
-        left("QWeather · www.qweather.com", pad, footer_y() + 13, 18, w * 3 / 5);
+        const auto attribution = _config.source == weather::Source::Amap
+            ? std::string(text(TextId::WeatherAmap)) + " · lbs.amap.com" : "QWeather · www.qweather.com";
+        left(attribution, pad, footer_y() + 13, 18, w * 3 / 5);
         if (_forecast.available() && !_forecast.now.time.empty() && _results.empty()) {
             system_font::draw_right_sized(M5.Display, _forecast.now.time, w - pad,
                                          footer_y() + 2, 22);

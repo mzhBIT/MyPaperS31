@@ -2334,7 +2334,7 @@ private:
                 : text(TextId::ApiKeyNotConfigured),
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
             load_rss_online_config().ready() ? text(TextId::ApiKeyConfigured) : text(TextId::ApiKeyNotConfigured),
-            weather::load_config().ready() ? "JWT" : text(TextId::NotConfigured),
+            text(weather::load_config().source == weather::Source::Amap ? TextId::WeatherAmap : TextId::WeatherQWeather),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -3144,7 +3144,10 @@ private:
         case TextId::SettingsApps:
             add(TextId::Map, {}, push<MapSettingsActivity>);
             group(TextId::RssNews);
-            add(TextId::Weather, {}, launch_weather_settings);
+            add(TextId::Weather,
+                text(weather::load_config().source == weather::Source::Amap
+                         ? TextId::WeatherAmap : TextId::WeatherQWeather),
+                launch_weather_settings);
             add(TextId::Xiaohongshu, {}, launch_xhs_settings);
             break;
         case TextId::RssNews:

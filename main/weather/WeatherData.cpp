@@ -81,7 +81,7 @@ std::string date(std::string_view object, const char *key)
 std::string clock(std::string_view object, const char *key)
 {
     auto s = field(object, key, 35);
-    if (s.size() < 16 || s[10] != 'T' || s[13] != ':' ||
+    if (s.size() < 16 || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' ||
         !digit(s[11]) || !digit(s[12]) || !digit(s[14]) || !digit(s[15])) return {};
     return s.substr(11, 5);
 }
@@ -139,20 +139,25 @@ bool valid_id(std::string_view key)
 
 bool Config::ready() const
 {
+    if (source == Source::Amap) return !amap_key.empty();
     return valid_host(host) && valid_id(key_id) && valid_id(developer_id) &&
         valid_id(project_id) && valid_private_key(private_key);
 }
 
 bool Config::operator==(const Config &other) const
 {
-    return host == other.host && key_id == other.key_id && developer_id == other.developer_id &&
+    return source == other.source && amap_key == other.amap_key &&
+        host == other.host && key_id == other.key_id && developer_id == other.developer_id &&
         project_id == other.project_id && private_key == other.private_key;
 }
-bool Place::valid() const
+bool Place::valid(Source source) const
 {
-    return !name.empty() && name.size() <= 80 && ui::utf8::valid(name) &&
-        std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 0x20; }) &&
-        coordinate(latitude, 90) && coordinate(longitude, 180);
+    if (name.empty() || name.size() > 80 || !ui::utf8::valid(name) ||
+        std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 0x20; })) return false;
+    if (source == Source::Amap)
+        return adcode.size() == 6 && adcode != "000000" &&
+            std::all_of(adcode.begin(), adcode.end(), digit);
+    return coordinate(latitude, 90) && coordinate(longitude, 180);
 }
 
 std::string encode_query(std::string_view input)
@@ -241,7 +246,7 @@ bool parse_cities(std::string_view body, std::vector<City> &result)
     json::ObjectIterator list(member(body, "location"));
     std::string_view item;
     while (result.size() < city_limit && list.next(&item)) {
-        City city{{field(item, "name"), field(item, "lat", 16), field(item, "lon", 16)}, {}};
+        City city{{field(item, "name"), field(item, "lat", 16), field(item, "lon", 16), {}}, {}};
         if (!city.place.valid()) continue;
         for (const char *key : {"adm2", "adm1", "country"}) {
             const auto part = field(item, key, 48);
@@ -250,6 +255,123 @@ bool parse_cities(std::string_view body, std::vector<City> &result)
             city.area += part;
         }
         result.push_back(std::move(city));
+    }
+    return true;
+}
+
+namespace {
+float amap_number(std::string_view object, const char *key, float low, float high)
+{
+    const auto value = member(object, key);
+    if (value.starts_with('"')) return number(field(object, key, 24), low, high);
+    return number(value, low, high);
+}
+
+int amap_icon(std::string_view text)
+{
+    const auto has = [text](std::string_view part) { return text.find(part) != std::string_view::npos; };
+    if (text == "晴") return 100;
+    if (text == "阴") return 104;
+    if (text == "少云") return 102;
+    if (has("云")) return 101;
+    if (has("雨夹雪")) return 404;
+    if (has("雷")) return has("冰雹") ? 304 : 302;
+    if (has("雪")) {
+        if (has("暴")) return 403;
+        if (has("大")) return 402;
+        if (has("中")) return 401;
+        return 400;
+    }
+    if (has("雨")) {
+        if (has("暴")) return 310;
+        if (has("大")) return 307;
+        if (has("中")) return 306;
+        return has("阵") ? 300 : 305;
+    }
+    if (has("沙尘暴")) return 507;
+    if (has("沙") || has("尘")) return 503;
+    if (has("霾")) return 502;
+    if (has("雾")) return 501;
+    return 999;
+}
+
+void add_amap_city(std::string_view item, const std::string &parent, std::vector<City> &result)
+{
+    if (result.size() >= city_limit) return;
+    const auto level = field(item, "level", 12);
+    if (level != "province" && level != "city" && level != "district") return;
+    City city{{field(item, "name"), {}, {}, field(item, "adcode", 16)}, parent};
+    if (!city.place.valid(Source::Amap) ||
+        std::any_of(result.begin(), result.end(), [&](const City &entry) {
+            return entry.place.adcode == city.place.adcode;
+        })) return;
+    if (!city.area.empty()) city.area += " / ";
+    city.area += city.place.adcode;
+    result.push_back(std::move(city));
+}
+}
+
+Error amap_response_error(std::string_view body)
+{
+    if (field(body, "status", 3) == "1") return Error::None;
+    const auto code = field(body, "infocode", 5);
+    if (code == "10001" || code == "10002" || code == "10005" || code == "10007" ||
+        code == "10008" || code == "10009" || code == "10013") return Error::Credentials;
+    if (code == "10003" || code == "10004" || code == "10010" || code == "10014" ||
+        code == "10019" || code == "10020" || code == "10021") return Error::Quota;
+    return Error::Service;
+}
+
+bool parse_amap_now(std::string_view body, Forecast &result)
+{
+    json::ObjectIterator list(member(body, "lives"));
+    std::string_view live;
+    if (!list.next(&live)) return false;
+    Conditions now;
+    now.temperature = amap_number(live, "temperature", -110, 70);
+    if (!std::isfinite(now.temperature)) return false;
+    now.time = clock(live, "reporttime");
+    now.text = field(live, "weather");
+    now.icon = amap_icon(now.text);
+    now.humidity = amap_number(live, "humidity", 0, 100) / 100;
+    now.wind_level = field(live, "windpower", 16);
+    result.now = std::move(now);
+    return true;
+}
+
+bool parse_amap_days(std::string_view body, Forecast &result)
+{
+    json::ObjectIterator forecasts(member(body, "forecasts"));
+    std::string_view forecast, item;
+    if (!forecasts.next(&forecast)) return false;
+    json::ObjectIterator casts(member(forecast, "casts"));
+    constexpr size_t amap_days = 3;
+    for (size_t index = 0; index < amap_days && result.days_used < amap_days && casts.next(&item); ++index) {
+        Day day;
+        day.date = date(item, "date");
+        const auto daytime = amap_number(item, "daytemp", -110, 70);
+        const auto night = amap_number(item, "nighttemp", -110, 70);
+        if (day.date.empty() || !std::isfinite(daytime) || !std::isfinite(night)) continue;
+        day.low = std::min(daytime, night);
+        day.high = std::max(daytime, night);
+        day.icon = amap_icon(field(item, "dayweather"));
+        result.days[result.days_used++] = std::move(day);
+    }
+    return result.days_used != 0;
+}
+
+bool parse_amap_cities(std::string_view body, std::vector<City> &result)
+{
+    const auto districts = member(body, "districts");
+    if (!districts.starts_with('[')) return false;
+    json::ObjectIterator matches(districts);
+    std::string_view item, child;
+    while (result.size() < city_limit && matches.next(&item)) {
+        add_amap_city(item, {}, result);
+        json::ObjectIterator children(member(item, "districts"));
+        const auto parent = field(item, "name");
+        while (result.size() < city_limit && children.next(&child))
+            add_amap_city(child, parent, result);
     }
     return true;
 }

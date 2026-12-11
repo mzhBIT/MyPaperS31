@@ -1,5 +1,7 @@
 #include "weather/Weather.h"
 
+#include "map/AmapClient.h"
+
 #include "wifi/WifiRequestPowerGuard.h"
 #include "time/network_time.h"
 #include "time/time_basis.h"
@@ -26,7 +28,24 @@ constexpr char tag[] = "WEATHER";
 constexpr char settings[] = "qweather";
 constexpr size_t response_limit = 64 * 1024;
 constexpr uint32_t psram = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+constexpr int64_t qweather_request_interval_us = 1'500'000;
+constexpr int64_t qweather_min_backoff_us = 60'000'000;
+constexpr int64_t qweather_max_backoff_us = 900'000'000;
 std::mutex request_mutex;
+int64_t next_qweather_request_us = 0;
+int64_t qweather_retry_after_us = 0, qweather_backoff_us = 0;
+
+struct RequestTimes {
+    struct ForecastTime {
+        std::string location;
+        int64_t after = 0;
+    };
+    int64_t search_interval, forecast_interval;
+    int64_t search_after = 0;
+    std::array<ForecastTime, city_limit> forecasts{};
+};
+RequestTimes qweather_requests{5'000'000, 120'000'000};
+RequestTimes amap_requests{2'000'000, 30'000'000};
 
 std::string read_setting(const char *key, size_t limit)
 {
@@ -134,6 +153,12 @@ Response get(const Config &config, const std::string &authorization, const std::
     if (esp_http_client_set_header(client.get(), "Authorization", authorization.c_str()) != ESP_OK ||
         esp_http_client_set_header(client.get(), "Accept-Encoding", "gzip") != ESP_OK ||
         esp_http_client_set_header(client.get(), "Connection", "close") != ESP_OK) return response;
+    while (esp_timer_get_time() < next_qweather_request_us) {
+        if (job.cancelled.load()) return response;
+        vTaskDelay(pdMS_TO_TICKS(25) + 1);
+    }
+    if (job.cancelled.load()) return response;
+    next_qweather_request_us = esp_timer_get_time() + qweather_request_interval_us;
     if (esp_http_client_open(client.get(), 0) != ESP_OK) {
         response.error = Error::Network;
         return response;
@@ -143,6 +168,14 @@ Response get(const Config &config, const std::string &authorization, const std::
     ESP_LOGI(tag, "request status=%d", status);
     if (status == 401 || status == 403) response.error = Error::Credentials;
     else if (status == 402 || status == 429) response.error = Error::Quota;
+    if (status == 429) {
+        qweather_backoff_us = std::clamp(qweather_backoff_us * 2,
+                                         qweather_min_backoff_us, qweather_max_backoff_us);
+        qweather_retry_after_us = esp_timer_get_time() + qweather_backoff_us;
+    } else if (status == 200) {
+        qweather_backoff_us = 0;
+        qweather_retry_after_us = 0;
+    }
     if (status == 404 && job.kind == Job::Kind::Search) {
         response.error = Error::None; // City lookup reports no matches as 404.
         return response;
@@ -175,6 +208,31 @@ struct Work {
     Config config;
     std::string language;
 };
+
+bool take_request_slot(const Work &work)
+{
+    auto &times = work.config.source == Source::Amap ? amap_requests : qweather_requests;
+    const auto &job = *work.job;
+    const auto now = esp_timer_get_time();
+    if (job.kind == Job::Kind::Search) {
+        if (now < times.search_after) return false;
+        times.search_after = now + times.search_interval;
+        return true;
+    }
+    const auto location = job.place.adcode.empty()
+        ? job.place.longitude + ',' + job.place.latitude : job.place.adcode;
+    auto &recent = times.forecasts;
+    auto slot = std::find_if(recent.begin(), recent.end(), [&](const auto &entry) {
+        return entry.location == location;
+    });
+    if (slot == recent.end()) {
+        slot = std::min_element(recent.begin(), recent.end(), [](const auto &a, const auto &b) {
+            return a.after < b.after;
+        });
+    } else if (now < slot->after) return false;
+    *slot = {location, now + times.forecast_interval};
+    return true;
+}
 
 void fetch(Work &work, const std::string &authorization)
 {
@@ -219,6 +277,41 @@ void fetch(Work &work, const std::string &authorization)
     }
 }
 
+void fetch_amap(Work &work)
+{
+    auto &job = *work.job;
+    AmapClient client;
+    const auto key = "&key=" + encode_query(work.config.amap_key);
+    auto request = [&](const std::string &path, const auto &parse) {
+        Error error = Error::Service;
+        std::string transport_error;
+        const bool received = client.fetch_api_json(path + key, 32 * 1024, &job.cancelled,
+            [&](std::string_view body) {
+                error = amap_response_error(body);
+                if (error == Error::None && !parse(body)) error = Error::Service;
+            }, transport_error);
+        return received ? error : Error::Network;
+    };
+
+    if (job.kind == Job::Kind::Search) {
+        job.error = request("/v3/config/district?extensions=base&subdistrict=1&keywords=" +
+                            encode_query(job.query), [&](std::string_view body) {
+            return parse_amap_cities(body, job.cities);
+        });
+        return;
+    }
+
+    const auto location = "/v3/weather/weatherInfo?city=" + job.place.adcode + "&extensions=";
+    job.error = request(location + "base", [&](std::string_view body) {
+        return parse_amap_now(body, job.forecast);
+    });
+    if (job.cancelled.load() || (job.error != Error::None && job.error != Error::Service)) return;
+    const auto forecast_error = request(location + "all", [&](std::string_view body) {
+        return parse_amap_days(body, job.forecast);
+    });
+    if (forecast_error != Error::None) job.error = forecast_error;
+}
+
 void worker(void *argument)
 {
     {
@@ -226,17 +319,23 @@ void worker(void *argument)
         auto &job = *work->job;
         std::unique_lock<std::mutex> lock(request_mutex, std::try_to_lock);
         if (!lock.owns_lock()) job.error = Error::Busy;
+        else if (!job.cancelled.load() && work->config.source == Source::QWeather &&
+                 esp_timer_get_time() < qweather_retry_after_us) job.error = Error::Quota;
         else if (!job.cancelled.load()) {
             const bool connected = wifi_setting_is_connected();
             if (!connected && wifi_setting_connect_saved(8000) != ESP_OK) job.error = Error::Network;
-            else if (!job.cancelled.load()) {
+            else if (!job.cancelled.load() && work->config.source == Source::Amap) {
+                if (take_request_slot(*work)) fetch_amap(*work);
+                else job.error = Error::Busy;
+            } else if (!job.cancelled.load()) {
                 wifi::RequestPowerGuard awake(tag, wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_WIFI);
                 if (!time_basis_system_clock_valid()) network_time_sync(5000);
                 if (!time_basis_system_clock_valid()) job.error = Error::Clock;
                 else if (!job.cancelled.load()) {
                     const auto token = make_jwt(work->config, std::time(nullptr));
                     if (token.empty()) job.error = Error::Credentials;
-                    else fetch(*work, "Bearer " + token);
+                    else if (take_request_slot(*work)) fetch(*work, "Bearer " + token);
+                    else job.error = Error::Busy;
                 }
             }
             const char *release = "kept";
@@ -255,11 +354,16 @@ Config load_config()
 {
     const auto record = read_setting("credentials", host_limit + 3 * id_limit + 68);
     Config result;
+    if (read_setting("source", 4) == "amap") {
+        result.source = Source::Amap;
+        AmapConfig config;
+        if (amap_config_load(&config)) result.amap_key = std::move(config.api_key);
+    }
     std::string *fields[] = {&result.host, &result.key_id, &result.developer_id, &result.project_id, &result.private_key};
     size_t begin = 0;
     for (size_t i = 0; i < 4; ++i) {
         const auto end = record.find('\n', begin);
-        if (end == std::string::npos) return {};
+        if (end == std::string::npos) return result;
         *fields[i] = record.substr(begin, end - begin);
         begin = end + 1;
     }
@@ -267,15 +371,19 @@ Config load_config()
     return result;
 }
 
-Place load_place()
+Place load_place(Source source)
 {
-    const auto entry = read_setting("place", 114);
+    const auto entry = read_setting(source == Source::Amap ? "amap_place" : "place", 114);
     const auto first = entry.find('\n');
     if (first == std::string::npos) return {};
+    if (source == Source::Amap) {
+        Place place{entry.substr(first + 1), {}, {}, entry.substr(0, first)};
+        return place.valid(source) ? place : Place{};
+    }
     const auto second = entry.find('\n', first + 1);
     if (second == std::string::npos) return {};
-    Place place{entry.substr(second + 1), entry.substr(0, first), entry.substr(first + 1, second - first - 1)};
-    return place.valid() ? place : Place{};
+    Place place{entry.substr(second + 1), entry.substr(0, first), entry.substr(first + 1, second - first - 1), {}};
+    return place.valid(source) ? place : Place{};
 }
 
 bool save_config(const Config &config)
@@ -289,14 +397,22 @@ bool save_config(const Config &config)
         '\n' + config.project_id + '\n' + config.private_key);
 }
 
-bool save_place(const Place &place)
+bool save_source(Source source)
 {
-    return place.valid() && write_setting("place", place.latitude + '\n' + place.longitude + '\n' + place.name);
+    return write_setting("source", source == Source::Amap ? "amap" : "q");
+}
+
+bool save_place(const Place &place, Source source)
+{
+    if (!place.valid(source)) return false;
+    if (source == Source::Amap)
+        return write_setting("amap_place", place.adcode + '\n' + place.name);
+    return write_setting("place", place.latitude + '\n' + place.longitude + '\n' + place.name);
 }
 
 bool start(const std::shared_ptr<Job> &job, const Config &config, const char *language)
 {
-    if (!config.ready() || (job->kind == Job::Kind::Forecast && !job->place.valid())) return false;
+    if (!config.ready() || (job->kind == Job::Kind::Forecast && !job->place.valid(config.source))) return false;
     auto *work = new (std::nothrow) Work{job, config, language};
     if (!work) return false;
     // The network startup/release path can touch NVS and needs an internal stack.

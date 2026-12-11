@@ -55,7 +55,7 @@ private:
         const char *active = audio_radio_get_active_output_name();
         if (std::strcmp(active, "USB") == 0) return ui_icons::headphones;
         if (std::strcmp(active, "BT") == 0) return ui_icons::bluetooth;
-        return ui_icons::volume;
+        return ui_icons::player_speaker;
     }
 
     static app_status_bar_layout::Rect icon_rect()
