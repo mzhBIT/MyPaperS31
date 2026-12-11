@@ -18,6 +18,7 @@
 #include "renderer/Gray4Image.h"
 #include "renderer/TurboJpegDecoder.h"
 #include "storage/app_paths.h"
+#include "ui/BottomTabBar.h"
 #include "ui/SystemFont.h"
 #include "ui/UiIconData.h"
 #include "ui/HeaderLayout.h"
@@ -1578,8 +1579,9 @@ public:
         }
 
         if (_view == View::Feeds) {
-            if (event.type == TouchEventType::Tap && event.y >= M5.Display.height() - FEED_TAB_H) {
-                show_feed_tab(event.x >= M5.Display.width() / 2);
+            const int tab = bottom_tab_bar::layout(feed_tabs).tab_at(event.x, event.y);
+            if (event.type == TouchEventType::Tap && tab >= 0) {
+                show_feed_tab(tab == 1);
                 return true;
             }
             if (event.type == TouchEventType::Tap && feed_add_rect().contains(event.x, event.y)) {
@@ -1684,8 +1686,11 @@ private:
     enum class View { Feeds, Items, Article };
     enum class FeedEdit {AddName,AddUrl,Name,Url};
     enum class NewsLoadKind {Open, Refresh, More, Detail, Catalog, AddSource};
-    static constexpr int FEED_TAB_H = 64;
-    static constexpr int FEED_FOOTER_H = 76 + FEED_TAB_H;
+    static constexpr int FEED_ACTION_H = 76;
+    static constexpr bottom_tab_bar::Tab<IconBitmap1bpp> feed_tabs[] = {
+        {ui_locale::TextId::RssLocal, &ui_icons::tab_local},
+        {ui_locale::TextId::RssOnline, &ui_icons::tab_online},
+    };
     static constexpr int SOURCE_FILTER_RADIUS = 24;
     static constexpr int SOURCE_FILTER_MIN_FOOTER = 2 * SOURCE_FILTER_RADIUS + 12;
 
@@ -1750,7 +1755,7 @@ private:
 
     int list_bottom() const {
         const int height = M5.Display.height();
-        if (_view == View::Feeds) return height - FEED_FOOTER_H;
+        if (_view == View::Feeds) return bottom_tab_bar::layout(feed_tabs).top() - FEED_ACTION_H;
         if (!show_source_filter()) return height;
         // Use the existing space below the last full row when it fits the button.
         const int row = row_height();
@@ -2895,8 +2900,9 @@ private:
     void redraw_list()
     {
         const bool news_items = _view == View::Items && !bing_wallpaper_mode();
+        const bool feed_list = _view == View::Feeds;
         M5.Display.startWrite();
-        M5.Display.setEpdMode(news_items ? epd_mode_t::epd_text : epd_mode_t::epd_fast);
+        M5.Display.setEpdMode(news_items || feed_list ? epd_mode_t::epd_text : epd_mode_t::epd_fast);
         M5.Display.fillScreen(TFT_WHITE);
         draw_topbar(status_title());
         int w = M5.Display.width();
@@ -2939,26 +2945,16 @@ private:
             }
             system_font::draw_center(M5.Display, system_font::ellipsize(message,w-48), w / 2, 180);
         }
-        if (_view==View::Feeds) {
-            const auto add=feed_add_rect();
-            draw_icon_1bpp(M5.Display, ui_icons::plus, add.x+add.w/2, add.y+add.h/2);
-            if (!g_status.empty() && item_count())
-                system_font::draw_left(M5.Display, system_font::ellipsize(g_status, w - 132),
-                    PAD + 12, list_bottom() + 20);
-            const int tabs_top = M5.Display.height() - FEED_TAB_H;
-            const int half = w / 2;
-            const int px = std::min(42, system_font::pixel_size());
-            M5.Display.drawFastHLine(0, tabs_top, w, TFT_BLACK);
-            for (int tab = 0; tab < 2; ++tab) {
-                const std::string title = ui_locale::text(tab == 0 ? ui_locale::TextId::RssLocal :
-                                                                  ui_locale::TextId::RssOnline);
-                const int center = tab * half + half / 2;
-                const int label_width = system_font::measure(title, px);
-                system_font::draw_left_sized(M5.Display, title, center - label_width / 2,
-                    system_font::centered_y(title, tabs_top + 29, px), px);
-                if (_online == (tab == 1))
-                    M5.Display.fillRect(center - 32, tabs_top + 52, 64, 4, TFT_BLACK);
+        if (feed_list) {
+            const auto add = feed_add_rect();
+            const int action_center = add.y + add.h / 2;
+            draw_icon_1bpp(M5.Display, ui_icons::plus, add.x + add.w / 2, action_center);
+            if (!g_status.empty() && item_count()) {
+                const auto label = system_font::ellipsize(g_status, add.x - PAD - 24);
+                system_font::draw_left(M5.Display, label, PAD + 12,
+                    system_font::centered_y(label, action_center, system_font::pixel_size()));
             }
+            bottom_tab_bar::draw(feed_tabs, int(_online));
             draw_feed_menu();
         } else if (show_source_filter()) {
             draw_source_filter();

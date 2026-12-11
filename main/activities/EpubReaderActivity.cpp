@@ -415,7 +415,7 @@ public:
             }
         }
         run_page_prefetch();
-        if (header_visible() && !_overlay.visible() && !_footnote_popup_visible &&
+        if (!_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending)
             reader_header::update_clock(_header_clock);
     }
@@ -1005,7 +1005,7 @@ private:
 
     bool header_visible() const
     {
-        return reader_style_get().hide_header == 0;
+        return reader_header_style_get().has_visible_parts();
     }
 
     int header_height() const
@@ -2822,17 +2822,20 @@ private:
 
     void draw_topbar(lgfx::LGFXBase &gfx, int w, int target_spine = -1)
     {
-        if (!header_visible()) return;
-        std::string title = _ok ? short_title(g_epub.title) : ui_locale::text(ui_locale::TextId::DocumentOpenFailed);
+        const auto style = reader_header_style_get();
+        if (!style.has_visible_parts()) return;
+        std::string title;
+        if (style.shows(ReaderHeaderPart::Title))
+            title = _ok ? short_title(g_epub.title) : ui_locale::text(ui_locale::TextId::DocumentOpenFailed);
         std::string progress;
-        if (_ok) {
+        if (_ok && style.shows(ReaderHeaderPart::Progress)) {
             char pg[32];
             snprintf(pg, sizeof(pg), "%d/%d",
                      (target_spine >= 0 ? target_spine : _spine_index) + 1,
                      g_epub.spine_count());
             progress = pg;
         }
-        reader_header::draw(gfx, w, title, progress);
+        reader_header::draw(gfx, w, title, progress, style);
     }
 
     void draw_topbar(int w)

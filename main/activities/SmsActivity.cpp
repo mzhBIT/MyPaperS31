@@ -12,6 +12,7 @@
 #include "ui/SystemFont.h"
 #include "ui/HeaderLayout.h"
 #include "ui/TextInputOverlay.h"
+#include "ui/UiIconData.h"
 #include "ui/UiLocale.h"
 
 #include <M5Unified.h>
@@ -955,15 +956,19 @@ private:
                 system_font::draw_right(M5.Display, count,
                     M5.Display.width() - SIDE_PAD, y + 60, TFT_DARKGRAY);
             }
-            M5.Display.drawFastHLine(SIDE_PAD, y + row_h - 1,
-                                     M5.Display.width() - SIDE_PAD * 2, TFT_BLACK);
+            if (slot + 1 < ROW_COUNT)
+                M5.Display.drawFastHLine(SIDE_PAD, y + row_h - 1,
+                                         M5.Display.width() - SIDE_PAD * 2, TFT_BLACK);
         }
         const int pages = std::max(1, static_cast<int>(
             (_conversations.size() + ROW_COUNT - 1) / ROW_COUNT));
         char title[64];
         std::snprintf(title, sizeof(title), "%s  %d/%d", text(TextId::Messages), _page + 1, pages);
         draw_header(title);
-        draw_footer(text(TextId::RefreshAction), text(TextId::Compose));
+        const int action_y = height - FOOTER_H / 2;
+        const int width = M5.Display.width();
+        draw_icon_1bpp(M5.Display, ui_icons::sms_refresh, width / 4, action_y);
+        draw_icon_1bpp(M5.Display, ui_icons::plus, width * 3 / 4, action_y);
     }
 
     void draw_detail()

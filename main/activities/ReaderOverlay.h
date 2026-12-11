@@ -85,7 +85,7 @@ private:
     void activate_ai_setting();
     int ai_setting_count() const { return m_profile == ReaderProfile::Rss ? 3 : 2; }
     void adjust_setting(int delta);
-    int beauty_base_index(int index) const;
+    bool is_navigation_setting(int index) const;
     void move_setting_focus(int delta);
     int active_setting_count() const;
     void move_chapter_focus(int delta);
@@ -102,6 +102,11 @@ private:
     void draw_chapters(const Geometry &g);
     void draw_tabs(const Geometry &g);
     void draw_ai(const Geometry &g);
+    int header_style_row_height(const Geometry &g) const;
+    void open_header_style();
+    void return_from_header_style();
+    void toggle_header_part();
+    void draw_header_style(const Geometry &g);
     void open_fonts();
     void return_from_fonts();
     void choose_font();
@@ -130,6 +135,9 @@ private:
     int m_chapter_focus = 0;
     int m_chapter_scroll = 0;
     int m_pending_progress = -1;
+    bool m_header_style_visible = false;
+    bool m_header_save_failed = false;
+    int m_header_focus = 0;
     bool m_fonts_visible = false;
     bool m_font_save_failed = false;
     std::vector<std::string> m_fonts;

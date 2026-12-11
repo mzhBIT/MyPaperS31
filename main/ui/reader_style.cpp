@@ -2,6 +2,7 @@
 #include "storage/app_paths.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <esp_log.h>
@@ -10,6 +11,7 @@
 static const char *TAG = "READER_STYLE";
 static const char *NVS_NS = "reader_style";
 static const char *NVS_KEY = "style_v7";
+static const char *HEADER_STYLE_KEY = "header_parts";
 static const char *NVS_KEY_V6 = "style_v6";
 static const char *NVS_KEY_V5 = "style_v5";
 static const char *NVS_KEY_V4 = "style_v4";
@@ -87,6 +89,7 @@ struct ReaderStyleV1 {
 };
 
 static ReaderStyle s_style;
+static std::atomic<uint8_t> s_header_parts{ReaderHeaderStyle::all_parts};
 static ReaderStyle s_rss_style;
 static bool s_rss_initialized = false;
 static int s_auto_page_seconds[2] = {};
@@ -470,16 +473,45 @@ void reader_style_init()
             ESP_LOGI(TAG, "migrating reader style to v7");
             reader_style_save();
         }
-        return;
-    }
-
-    if (load_style_from_sd(&s_style)) {
+    } else if (load_style_from_sd(&s_style)) {
         ESP_LOGI(TAG, "loaded style from SD, migrating to NVS");
         reader_style_save();
-        return;
+    } else {
+        ESP_LOGI(TAG, "using default reader style");
     }
 
-    ESP_LOGI(TAG, "using default reader style");
+    // The old hide_header switch maps to either none or all of the parts.
+    uint8_t parts = s_style.hide_header ? 0 : ReaderHeaderStyle::all_parts;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t saved = 0;
+        if (nvs_get_u8(h, HEADER_STYLE_KEY, &saved) == ESP_OK && saved <= ReaderHeaderStyle::all_parts)
+            parts = saved;
+        nvs_close(h);
+    }
+    s_header_parts.store(parts, std::memory_order_relaxed);
+}
+
+ReaderHeaderStyle reader_header_style_get()
+{
+    return {s_header_parts.load(std::memory_order_relaxed)};
+}
+
+bool reader_header_style_save(ReaderHeaderStyle style)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, HEADER_STYLE_KEY, style.mask);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "cannot save reader header style: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_header_parts.store(style.mask, std::memory_order_relaxed);
+    return true;
 }
 
 ReaderStyle reader_style_get(ReaderProfile profile)

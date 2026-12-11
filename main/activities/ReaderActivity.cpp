@@ -55,7 +55,7 @@ static epd_mode_t reader_epd_mode() {
 
 static bool reader_header_visible()
 {
-    return reader_style_get().hide_header == 0;
+    return reader_header_style_get().has_visible_parts();
 }
 
 static int reader_header_height()
@@ -63,18 +63,16 @@ static int reader_header_height()
     return reader_header_visible() ? TOP_H : 0;
 }
 
-static void draw_page_number(lgfx::LGFXBase &gfx, int w, uint32_t offset) {
-    if (!reader_header_visible()) return;
-    uint32_t size = g_book.file_size();
-    double pct = size ? ((double)offset * 100.0 / (double)size) : 0.0;
-    if (pct > 100.0) pct = 100.0;
-    char pg[32]; snprintf(pg, sizeof(pg), "%.2f%%", pct);
-    reader_header::draw(gfx, w, g_book.title, pg);
-}
-
 static void draw_topbar(lgfx::LGFXBase &gfx, int w, uint32_t offset) {
-    if (!reader_header_visible()) return;
-    draw_page_number(gfx, w, offset);
+    const auto style = reader_header_style_get();
+    if (!style.has_visible_parts()) return;
+    char progress[32] = {};
+    if (style.shows(ReaderHeaderPart::Progress)) {
+        const uint32_t size = g_book.file_size();
+        const double pct = size ? std::min(100.0, offset * 100.0 / size) : 0.0;
+        snprintf(progress, sizeof(progress), "%.2f%%", pct);
+    }
+    reader_header::draw(gfx, w, g_book.title, progress, style);
 }
 static void draw_topbar(int w) { draw_topbar(M5.Display, w, g_page.start_offset); }
 
@@ -286,7 +284,7 @@ public:
     void loop() override {
         if (m_selection.active()) { m_selection.poll(); return; }
         run_prefetch();
-        if (reader_header_visible() && !m_overlay.visible() && !M5.Display.displayBusy())
+        if (!m_overlay.visible() && !M5.Display.displayBusy())
             reader_header::update_clock(m_header_clock);
         const bool allowed = !m_overlay.visible() && !M5.Display.displayBusy() && !g_page.eof &&
             (!m_frame.buffer || m_frame.ready || !cache_enabled());

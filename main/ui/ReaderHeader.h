@@ -1,29 +1,42 @@
 #pragma once
 #include "ui/StatusClock.h"
 #include "ui/HeaderLayout.h"
+#include "ui/reader_style.h"
 #include "input/touch_input.h"
 #include <algorithm>
 
 namespace reader_header {
 constexpr int height = status_clock::header_height;
 inline void draw(lgfx::LGFXBase& gfx, int width, const std::string& title,
-                 const std::string& progress) {
+                 const std::string& progress, ReaderHeaderStyle style) {
+    if (!style.has_visible_parts()) return;
     gfx.fillRect(0, 0, width, height, TFT_WHITE);
-    const auto clock = status_clock::text();
-    status_clock::draw(gfx, clock);
-    const int reserve = std::max({180,
-        status_clock::left + system_font::measure(clock, status_clock::pixels) + 16,
-        system_font::measure(progress) + 16});
-    const auto label = system_font::ellipsize(title, std::max(0, width - 2 * reserve));
+    int reserve = 16;
+    if (style.shows(ReaderHeaderPart::Time)) {
+        const auto clock = status_clock::text();
+        status_clock::draw(gfx, clock);
+        reserve = std::max(180, status_clock::left + system_font::measure(clock, status_clock::pixels) + 16);
+    }
     const int size = system_font::pixel_size();
-    system_font::draw_center(gfx, label, width / 2,
-        system_font::centered_y(label, status_clock::center_y, size), TFT_BLACK);
-    system_font::draw_right(gfx, progress, width - 5,
-        system_font::centered_y(progress, status_clock::center_y, size), TFT_BLACK);
-    header_layout::draw_separator(gfx, height);
+    if (style.shows(ReaderHeaderPart::Progress) && !progress.empty()) {
+        reserve = std::max({reserve, 180, system_font::measure(progress) + 16});
+        system_font::draw_right(gfx, progress, width - 5,
+            system_font::centered_y(progress, status_clock::center_y, size), TFT_BLACK);
+    }
+    if (style.shows(ReaderHeaderPart::Title)) {
+        const auto label = system_font::ellipsize(title, std::max(0, width - 2 * reserve));
+        system_font::draw_center(gfx, label, width / 2,
+            system_font::centered_y(label, status_clock::center_y, size), TFT_BLACK);
+    }
+    if (style.shows(ReaderHeaderPart::Divider))
+        header_layout::draw_separator(gfx, height);
 }
 // UI thread only, after prefetch and with no overlay/refresh active.
 inline void update_clock(std::string& previous) {
+    if (!reader_header_style_get().shows(ReaderHeaderPart::Time)) {
+        previous.clear();
+        return;
+    }
     if (M5.Display.displayBusy() || touch_input_needs_fast_poll()) return;
     const auto value = status_clock::text();
     if (previous.empty() || previous == value) { previous = value; return; }

@@ -995,6 +995,11 @@ enum class TextId : uint16_t {
     SmsVibration,
     ChooseSmsTone,
     CellularRegistered,
+    ReaderHeaderStyle,
+    ReaderHeaderTime,
+    ReaderHeaderTitle,
+    ReaderHeaderDivider,
+    ReaderHeaderSaveFailed,
     Count,
 };
 

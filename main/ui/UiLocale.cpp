@@ -1000,6 +1000,11 @@ constexpr Translation kText[] = {
     {"SMS vibration", "短信振动", "簡訊震動"},
     {"Choose SMS alert tone", "选择短信提示音", "選擇簡訊提示音"},
     {"Registered for calls and SMS", "电话与短信已注册", "電話與簡訊已註冊"},
+    {"Header style", "页眉样式", "頁眉樣式"},
+    {"Time", "时间", "時間"},
+    {"Book title", "书籍名称", "書籍名稱"},
+    {"Divider", "分隔线", "分隔線"},
+    {"Could not save header style", "页眉样式保存失败", "頁眉樣式儲存失敗"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

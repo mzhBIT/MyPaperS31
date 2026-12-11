@@ -4,6 +4,8 @@
 #include "activities/StatusBarActivity.h"
 #include "clock/PomodoroTimer.h"
 #include "clock/CountdownTimer.h"
+#include "ui/BottomTabBar.h"
+#include "ui/UiIconData.h"
 #include "ui/UiLocale.h"
 
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -27,7 +29,10 @@ constexpr int inset = 48;
 constexpr int digit_width = 32;
 constexpr int colon_width = 12;
 constexpr int digit_height = 48;
-constexpr int tab_height = 76;
+constexpr bottom_tab_bar::Tab<IconBitmap1bpp> clock_tabs[] = {
+    {TextId::ClockPomodoroTab, &ui_icons::tab_clock},
+    {TextId::ClockTimerTab, &ui_icons::tab_timer},
+};
 
 pomodoro::Timer timer;
 
@@ -38,7 +43,7 @@ struct Rect {
 
 struct Layout {
     explicit Layout(bool countdown)
-        : width(M5.Display.width()), content(M5.Display.height() - header - tab_height),
+        : width(M5.Display.width()), content(bottom_tab_bar::layout(clock_tabs).top() - header),
           dial_cells(countdown ? 8 : 5),
           dial_width(2 * digit_width * (countdown ? 3 : 2) + colon_width * (countdown ? 2 : 1)),
           scale(std::max(1, std::min((width - 2 * inset) / dial_width, content / 260))),
@@ -47,11 +52,6 @@ struct Layout {
     int width, content, dial_cells, dial_width, scale, dial_x, dial_y;
 
     int at(int percent) const { return header + content * percent / 100; }
-
-    Rect tab(int index) const {
-        const int half = width / 2;
-        return {index * half, header + content, index ? width - half : half, tab_height};
-    }
 
     int field_center(int index) const {
         return dial_x + (digit_width + index * (2 * digit_width + colon_width)) * scale;
@@ -150,8 +150,11 @@ public:
         const bool tap = event.type == TouchEventType::Tap;
         if (!tap && event.type != TouchEventType::LongPress) return false;
         const Layout layout(_countdown);
-        if (tap && layout.tab(0).contains(event.x, event.y)) { select_tab(false); return true; }
-        if (tap && layout.tab(1).contains(event.x, event.y)) { select_tab(true); return true; }
+        const int tab = bottom_tab_bar::layout(clock_tabs).tab_at(event.x, event.y);
+        if (tap && tab >= 0) {
+            select_tab(tab == 1);
+            return true;
+        }
         if (_countdown && countdown::snapshot().state == countdown::State::Ready) {
             for (int field = 0; field < 3; ++field) {
                 for (const bool increase : {true, false}) {
@@ -356,19 +359,6 @@ private:
         }
     }
 
-    void draw_tabs(const Layout &layout, int px)
-    {
-        auto &display = M5.Display;
-        constexpr TextId labels[] = {TextId::ClockPomodoroTab, TextId::ClockTimerTab};
-        display.drawFastHLine(0, layout.tab(0).y, layout.width, TFT_BLACK);
-        for (int index = 0; index < 2; ++index) {
-            const auto box = layout.tab(index);
-            const int mid = box.x + box.w / 2;
-            centered(labels[index], mid, box.y + box.h / 2, box.w - 24, std::min(px, 42));
-            if (index == int(_countdown)) display.fillRect(mid - 26, box.y + box.h - 9, 52, 4, TFT_BLACK);
-        }
-    }
-
     void draw_page(int64_t now)
     {
         const Layout layout(_countdown);
@@ -393,7 +383,7 @@ private:
             else if (timer.state() == State::Paused) primary = TextId::PomodoroResume;
         }
         draw_buttons(layout, primary, px);
-        draw_tabs(layout, px);
+        bottom_tab_bar::draw(clock_tabs, int(_countdown));
         display.display();
         display.endWrite();
         _dirty = false;

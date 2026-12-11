@@ -141,33 +141,43 @@ void setting_text(int index, script_conversion::Mode script_mode, bool script_fa
     }
 }
 
+constexpr int beauty_base_index(int index)
+{
+    constexpr int order[] = {4, 6, 5, 0, 1, 2, 3, 7, 8};
+    return index >= 0 && index < 9 ? order[index] : -1;
+}
+
+struct HeaderOption {
+    ReaderHeaderPart part;
+    ui_locale::TextId label;
+};
+
+constexpr HeaderOption header_options[] = {
+    {ReaderHeaderPart::Time, ui_locale::TextId::ReaderHeaderTime},
+    {ReaderHeaderPart::Title, ui_locale::TextId::ReaderHeaderTitle},
+    {ReaderHeaderPart::Progress, ui_locale::TextId::Progress},
+    {ReaderHeaderPart::Divider, ui_locale::TextId::ReaderHeaderDivider},
+};
+constexpr int HEADER_OPTION_COUNT = sizeof(header_options) / sizeof(header_options[0]);
+
 void beauty_text(int index, ReaderProfile profile, std::string *name, std::string *value)
 {
     ReaderStyle style = reader_style_get(profile);
     char buf[64] = {};
-    static constexpr int kBeautyOrder[] = {
-        4, // Refresh
-        6, // Full refresh
-        5, // Show images
-        0, // Underline
-        1, // Hide header
-        2, // Background
-        3, // Book cover
-        7, // Auto page
-        8, // Page animation
-    };
-    const int base_index = index >= 0 && index < 9
-        ? kBeautyOrder[index]
-        : -1;
-    switch (base_index) {
+    switch (beauty_base_index(index)) {
     case 0:
         *name = ui_locale::text(ui_locale::TextId::Underline);
         *value = ui_locale::text(style.underline_type == 1 ? ui_locale::TextId::Solid
                   : style.underline_type == 2 ? ui_locale::TextId::Dashed : ui_locale::TextId::None);
         break;
     case 1:
-        *name = ui_locale::text(ui_locale::TextId::HideHeader);
-        *value = ui_locale::text(style.hide_header ? ui_locale::TextId::On : ui_locale::TextId::Off);
+        if (profile == ReaderProfile::Rss) {
+            *name = ui_locale::text(ui_locale::TextId::HideHeader);
+            *value = ui_locale::text(style.hide_header ? ui_locale::TextId::On : ui_locale::TextId::Off);
+        } else {
+            *name = ui_locale::text(ui_locale::TextId::ReaderHeaderStyle);
+            value->clear();
+        }
         break;
     case 2:
         *name = ui_locale::text(ui_locale::TextId::Background);
@@ -239,12 +249,12 @@ void ReaderOverlay::set_book_path(const char *path)
     if (m_script_load_failed) m_script_mode = script_conversion::Mode::Original;
 }
 
-int ReaderOverlay::beauty_base_index(int index) const
+bool ReaderOverlay::is_navigation_setting(int index) const
 {
-    static constexpr int kBeautyOrder[] = {4, 6, 5, 0, 1, 2, 3, 7, 8};
-    return index >= 0 && index < 9
-        ? kBeautyOrder[index]
-        : -1;
+    if (m_tab == Tab::Settings) return index == 0;
+    if (m_tab != Tab::Beauty) return false;
+    const int base = beauty_base_index(index);
+    return base == 2 || base == 3 || (base == 1 && m_profile != ReaderProfile::Rss);
 }
 
 ReaderOverlay::Geometry ReaderOverlay::geometry() const
@@ -345,6 +355,7 @@ void ReaderOverlay::select_tab(Tab tab)
 
 void ReaderOverlay::open(Tab tab)
 {
+    m_header_style_visible = false;
     m_fonts_visible = false;
     if (!m_visible) m_pending_progress = -1;
     m_visible = true;
@@ -353,6 +364,7 @@ void ReaderOverlay::open(Tab tab)
 
 void ReaderOverlay::close()
 {
+    m_header_style_visible = false;
     reset_font_preview();
     m_fonts_visible = false;
     m_fonts.clear();
@@ -425,6 +437,7 @@ void ReaderOverlay::adjust_setting(int delta)
             style.underline_type = reader_style_next_underline_type(style.underline_type, delta);
             break;
         case 1:
+            if (m_profile != ReaderProfile::Rss) return;
             style.hide_header = style.hide_header ? 0 : 1;
             break;
         case 2:
@@ -512,10 +525,7 @@ int ReaderOverlay::hit_setting(int x, int y, int *direction, bool *right_margin)
         return index;
     }
     const int beauty_index = m_tab == Tab::Beauty ? beauty_base_index(index) : -1;
-    bool navigation_row = (m_tab == Tab::Settings && index == 0) ||
-                          (m_tab == Tab::Beauty && (beauty_index == 2 || beauty_index == 3));
-    bool has_controls = !navigation_row;
-    if (has_controls && direction) {
+    if (!is_navigation_setting(index) && direction) {
         int plus_x = cell_x + cell_w - STEP_BOX_W;
         int minus_x = plus_x - STEP_BOX_GAP - VALUE_W - STEP_BOX_GAP - STEP_BOX_W;
         bool toggle = (m_tab == Tab::Settings && (index == 7 || index == 8)) ||
@@ -557,6 +567,11 @@ ReaderOverlay::Action ReaderOverlay::activate_setting()
         open_fonts();
         return Action::None;
     }
+    if (m_tab == Tab::Beauty && beauty_base_index(m_setting_focus) == 1 &&
+        m_profile != ReaderProfile::Rss) {
+        open_header_style();
+        return Action::None;
+    }
     if (m_tab == Tab::Beauty && beauty_base_index(m_setting_focus) == 2) {
         return Action::OpenBackground;
     }
@@ -582,6 +597,15 @@ ReaderOverlay::Action ReaderOverlay::activate_chapter()
 ReaderOverlay::Action ReaderOverlay::on_key(int key)
 {
     if (!m_visible) return Action::None;
+    if (m_header_style_visible) {
+        if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) return_from_header_style();
+        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            m_header_focus = std::clamp(m_header_focus + (key == APP_KEY_UP ? -1 : 1),
+                                        0, HEADER_OPTION_COUNT - 1);
+            redraw();
+        } else if (key == APP_KEY_OK) toggle_header_part();
+        return Action::None;
+    }
     if (m_fonts_visible) {
         if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) return_from_fonts();
         else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
@@ -623,6 +647,22 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
 {
     if (!m_visible) return Action::None;
     Geometry g = geometry();
+    if (m_header_style_visible) {
+        if (event.type == TouchEventType::Back) return_from_header_style();
+        else if (event.type == TouchEventType::Tap) {
+            if (event.x < g.x || event.x >= g.x + g.w || event.y < g.y || event.y >= g.tab_y) {
+                return_from_header_style();
+            } else {
+                const int offset = event.y - (g.body_y + CHAPTER_INDEX_H);
+                const int row = offset >= 0 ? offset / header_style_row_height(g) : -1;
+                if (row >= 0 && row < HEADER_OPTION_COUNT) {
+                    m_header_focus = row;
+                    toggle_header_part();
+                }
+            }
+        }
+        return Action::None;
+    }
     if (m_fonts_visible) {
         if (event.type == TouchEventType::Back) return_from_fonts();
         else if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
@@ -699,16 +739,7 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
         if (index < 0) return Action::None;
         m_setting_focus = index;
         if (m_tab == Tab::Settings && index == MARGIN_ROW) m_right_margin_focus = right_margin;
-        if (m_tab == Tab::Settings && index == 0) {
-            open_fonts();
-            return Action::None;
-        }
-        if (m_tab == Tab::Beauty && beauty_base_index(index) == 2) {
-            return Action::OpenBackground;
-        }
-        if (m_tab == Tab::Beauty && beauty_base_index(index) == 3) {
-            return Action::OpenBookCover;
-        }
+        if (is_navigation_setting(index)) return activate_setting();
         if (direction != 0) adjust_setting(direction);
         redraw();
         return Action::None;
@@ -730,6 +761,76 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
     if (index < 0) return Action::None;
     m_chapter_focus = index;
     return activate_chapter();
+}
+
+int ReaderOverlay::header_style_row_height(const Geometry &g) const
+{
+    return std::clamp((g.body_h - CHAPTER_INDEX_H) / HEADER_OPTION_COUNT, 1,
+                      std::max(72, system_font::line_height() + 24));
+}
+
+void ReaderOverlay::open_header_style()
+{
+    m_header_style_visible = true;
+    m_header_save_failed = false;
+    m_header_focus = 0;
+    redraw();
+}
+
+void ReaderOverlay::return_from_header_style()
+{
+    m_header_style_visible = false;
+    redraw();
+}
+
+void ReaderOverlay::toggle_header_part()
+{
+    auto style = reader_header_style_get();
+    style.toggle(header_options[m_header_focus].part);
+    m_header_save_failed = !reader_header_style_save(style);
+    if (!m_header_save_failed) m_settings_dirty = true;
+    redraw();
+}
+
+void ReaderOverlay::draw_header_style(const Geometry &g)
+{
+    using ui_locale::TextId;
+    using ui_locale::text;
+    auto &display = M5.Display;
+    const int left = g.x + PANEL_PAD;
+    const int width = g.w - 2 * PANEL_PAD;
+    const int cx = g.x + g.w / 2;
+    const int px = system_font::pixel_size();
+    const auto title = system_font::ellipsize(text(m_header_save_failed ?
+        TextId::ReaderHeaderSaveFailed : TextId::ReaderHeaderStyle), width);
+    system_font::draw_center(display, title, cx,
+        system_font::centered_y(title, g.body_y + CHAPTER_INDEX_H / 2, px));
+
+    const auto style = reader_header_style_get();
+    const int row_h = header_style_row_height(g);
+    const int top = g.body_y + CHAPTER_INDEX_H;
+    constexpr int switch_w = 56;
+    constexpr int switch_h = 30;
+    const int switch_x = left + width - switch_w - 12;
+    for (int i = 0; i < HEADER_OPTION_COUNT; ++i) {
+        const int y = top + i * row_h;
+        const int center_y = y + row_h / 2;
+        const int switch_y = center_y - switch_h / 2;
+        const bool enabled = style.shows(header_options[i].part);
+        display.drawFastHLine(left, y, width, TFT_BLACK);
+        list_focus::draw(display, left, y + 1, row_h - 1, i == m_header_focus);
+        const int label_x = left + list_focus::text_inset();
+        const auto label = system_font::ellipsize(text(header_options[i].label), switch_x - label_x - 12);
+        system_font::draw_left(display, label, label_x, system_font::centered_y(label, center_y, px));
+        if (enabled) display.fillRoundRect(switch_x, switch_y, switch_w, switch_h, 15, TFT_BLACK);
+        else display.drawRoundRect(switch_x, switch_y, switch_w, switch_h, 15, TFT_BLACK);
+        display.fillCircle(switch_x + (enabled ? 40 : 16), center_y, 10,
+                           enabled ? TFT_WHITE : TFT_BLACK);
+    }
+    display.drawFastHLine(left, g.tab_y, width, TFT_BLACK);
+    const std::string back = text(TextId::ReaderFontReturn);
+    system_font::draw_center(display, back, cx,
+        system_font::centered_y(back, g.tab_y + g.tab_h / 2, px));
 }
 
 int ReaderOverlay::font_rows() const
@@ -945,11 +1046,10 @@ void ReaderOverlay::draw_settings(const Geometry &g)
                                x + list_focus::text_inset(), text_y, fg);
 
         const int beauty_index = m_tab == Tab::Beauty ? beauty_base_index(index) : -1;
-        if ((m_tab == Tab::Settings && index == 0) ||
-            (m_tab == Tab::Beauty && (beauty_index == 2 || beauty_index == 3))) {
+        if (is_navigation_setting(index)) {
             int max_value_w = std::max(40, w - system_font::measure(name) - 70);
             value = system_font::ellipsize(value, max_value_w);
-            system_font::draw_right(M5.Display, value + "  >", x + w - 12, text_y, fg);
+            system_font::draw_right(M5.Display, value.empty() ? ">" : value + "  >", x + w - 12, text_y, fg);
         } else {
             int plus_x = x + w - STEP_BOX_W;
             int value_x = plus_x - STEP_BOX_GAP - VALUE_W;
@@ -1107,12 +1207,13 @@ void ReaderOverlay::draw()
     if (!m_visible) return;
     Geometry g = geometry();
     M5.Display.fillRoundRect(g.x, g.y, g.w, g.h, PANEL_RADIUS, TFT_WHITE);
-    if (m_fonts_visible) draw_fonts(g);
+    if (m_header_style_visible) draw_header_style(g);
+    else if (m_fonts_visible) draw_fonts(g);
     else if (m_tab == Tab::Settings) draw_settings(g);
     else if (m_tab == Tab::Beauty) draw_beauty(g);
     else if (m_tab == Tab::Ai) draw_ai(g);
     else draw_chapters(g);
-    if (!m_fonts_visible) draw_tabs(g);
+    if (!m_header_style_visible && !m_fonts_visible) draw_tabs(g);
     M5.Display.drawRoundRect(g.x, g.y, g.w, g.h, PANEL_RADIUS, TFT_BLACK);
 }
 

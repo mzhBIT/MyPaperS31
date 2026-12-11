@@ -6,6 +6,7 @@
 #include "boards/MyPaperS31/cellular/PhoneCallS31.h"
 #include "modem/cellular_network.h"
 #include "time/time_basis.h"
+#include "ui/BottomTabBar.h"
 #include "ui/SystemFont.h"
 #include "ui/UiIconData.h"
 #include "ui/UiLocale.h"
@@ -27,7 +28,11 @@ using ui_locale::text;
 
 constexpr int pad = 24;
 constexpr int content_y = app_status_bar::height;
-constexpr int tab_height = 76;
+constexpr bottom_tab_bar::Tab<IconBitmap1bpp> phone_tabs[] = {
+    {TextId::Dial, &ui_icons::tab_keypad},
+    {TextId::PhoneContacts, &ui_icons::tab_contacts},
+    {TextId::CallHistory, &ui_icons::tab_history},
+};
 constexpr int footer_height = 110;
 constexpr int min_row_height = 108;
 constexpr size_t max_contacts = 100, max_name = 72;
@@ -235,8 +240,9 @@ public:
         }
         if (event.type != TouchEventType::Tap) return false;
         if (status_bar_touch(event)) return true;
-        if (event.y >= tabs_top()) {
-            if (!in_call()) switch_tab(static_cast<View>(std::clamp(3 * event.x / w, 0, 2)));
+        const int tab = bottom_tab_bar::layout(phone_tabs).tab_at(event.x, event.y);
+        if (tab >= 0) {
+            if (!in_call()) switch_tab(static_cast<View>(tab));
             return true;
         }
         if (event.y < content_y) return true;
@@ -312,7 +318,7 @@ private:
 
     bool in_call() const { return _snapshot.phase != phone::Phase::Idle; }
     bool connected() const { return _snapshot.phase == phone::Phase::Active; }
-    int tabs_top() const { return M5.Display.height() - tab_height; }
+    int tabs_top() const { return bottom_tab_bar::layout(phone_tabs).top(); }
     int footer_y() const { return tabs_top() - footer_height; }
     int keypad_top() const { return content_y + (connected() ? 304 : 174); }
     int keypad_rows() const { return in_call() ? 4 : 5; }
@@ -656,29 +662,14 @@ private:
             center(text(TextId::Delete), w * 5 / 6, footer_y() + 55, w / 3 - pad);
         }
     }
-    void draw_tabs(int w)
-    {
-        constexpr TextId tabs[] = {TextId::Dial, TextId::PhoneContacts, TextId::CallHistory};
-        const int selected = int(_view == View::Contact ? View::Contacts : _view);
-        const int y = tabs_top();
-        const int px = std::min(42, system_font::pixel_size());
-        M5.Display.drawFastHLine(0, y, w, TFT_BLACK);
-        for (int i = 0; i < 3; ++i) {
-            const int cx = (2 * i + 1) * w / 6;
-            const auto label = app_status_bar::fit(text(tabs[i]), w / 3 - pad, px);
-            system_font::draw_left_sized(M5.Display, label, cx - system_font::measure(label, px) / 2,
-                                         system_font::centered_y(label, y + tab_height / 2, px), px);
-            if (i == selected) M5.Display.fillRect(cx - 26, y + tab_height - 9, 52, 4, TFT_BLACK);
-        }
-    }
-
     void draw()
     {
         const int w = M5.Display.width();
         begin();
         M5.Display.fillScreen(TFT_WHITE);
         draw_header(text(TextId::Phone));
-        draw_tabs(w);
+        const auto selected = _view == View::Contact ? View::Contacts : _view;
+        bottom_tab_bar::draw(phone_tabs, int(selected));
         if (_view != View::History && (_view != View::Dial || in_call())) line(footer_y());
         if (_view == View::Dial) draw_dial(w);
         else if (_view == View::Contact) draw_contact(w);

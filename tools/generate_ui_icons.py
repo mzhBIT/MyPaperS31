@@ -1,8 +1,7 @@
 """Generate shared firmware icons from the checked-in Feather and project SVGs.
 
 Requires Pillow and fonttools. Run with --check to verify the generated header.
-The SVGs used here have simple outlines, use an origin-zero viewBox, and carry
-no transforms or external references.
+Supports simple origin-zero SVGs and the flipped path export used by history.svg.
 """
 
 import argparse
@@ -11,6 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from fontTools.pens.basePen import BasePen
+from fontTools.pens.transformPen import TransformPen
 from fontTools.svgLib.path import parse_path
 from PIL import Image, ImageDraw, ImageOps
 
@@ -51,6 +51,14 @@ ICONS = (
     ("cpu", "cpu", 32, 32),
     ("settings", "settings", 32, 32),
     ("tool", "tool", 32, 32),
+    ("tab_keypad", "grid", 42, 42),
+    ("tab_contacts", "users", 44, 38),
+    ("tab_clock", "clock", 42, 42),
+    ("tab_history", "history", 44, 40),
+    ("sms_refresh", "refresh-cw", 36, 30),
+    ("tab_local", "hard-drive", 44, 36),
+    ("tab_online", "globe", 42, 42),
+    ("tab_timer", "watch", 30, 44),
 )
 
 
@@ -82,18 +90,30 @@ class OutlinePen(BasePen):
 
 def rasterize(path, filled=False, preserve_viewbox=False):
     svg = ET.parse(path).getroot()
-    x, y, width, height = map(float, svg.attrib["viewBox"].split())
-    if x != 0 or y != 0:
-        raise ValueError(f"Expected an origin-zero viewBox in {path}")
+    content = svg
+    flip = False
+    if "viewBox" in svg.attrib:
+        x, y, width, height = map(float, svg.attrib["viewBox"].split())
+        if x != 0 or y != 0:
+            raise ValueError(f"Expected an origin-zero viewBox in {path}")
+    else:
+        width, height = (float(svg.attrib[key].removesuffix("px")) for key in ("width", "height"))
+        if len(svg) != 1 or svg[0].tag.rsplit("}", 1)[-1] != "g":
+            raise ValueError(f"Expected one exported path group in {path}")
+        content = svg[0]
+        match = re.fullmatch(r"scale\(1,-1\)\s+translate\(0,(-[\d.]+)\)",
+                             content.get("transform", ""))
+        if not match or float(match[1]) != -height:
+            raise ValueError(f"Unsupported SVG transform in {path}")
+        flip = True
     image = Image.new("L", (round(width * SCALE) + 2 * PADDING,
                              round(height * SCALE) + 2 * PADDING), 255)
     draw = ImageDraw.Draw(image)
-    stroke_width = round(float(svg.get("stroke-width", "0")) * SCALE)
 
     def point(x, y):
         return round(x * SCALE) + PADDING, round(y * SCALE) + PADDING
 
-    def outline(points, fill, stroke):
+    def outline(points, fill, stroke, stroke_width):
         pixels = [point(*xy) for xy in points]
         if fill:
             draw.polygon(pixels, fill=0)
@@ -103,26 +123,30 @@ def rasterize(path, filled=False, preserve_viewbox=False):
             for x, y in (pixels[0], pixels[-1]):
                 draw.ellipse((x-half, y-half, x+half, y+half), fill=0)
 
-    for node in svg:
+    for node in content:
         shape = node.tag.rsplit("}", 1)[-1]
-        fill = filled or node.get("fill", svg.get("fill", "none")) != "none"
-        stroke = stroke_width > 0 and node.get("stroke", svg.get("stroke", "none")) != "none"
+        if flip and shape != "path":
+            raise ValueError(f"Expected only paths in an exported group: {path}")
+        fill = filled or node.get("fill", content.get("fill", "none")) != "none"
+        stroke_width = round(float(node.get("stroke-width", content.get("stroke-width", "0"))) * SCALE)
+        stroke = stroke_width > 0 and node.get("stroke", content.get("stroke", "none")) != "none"
 
         def attrs(*names):
             return [float(node.get(name, "0")) for name in names]
 
         if shape == "line":
             x1, y1, x2, y2 = attrs("x1", "y1", "x2", "y2")
-            outline([(x1, y1), (x2, y2)], False, stroke)
+            outline([(x1, y1), (x2, y2)], False, stroke, stroke_width)
         elif shape in ("polygon", "polyline"):
             coordinates = iter(map(float, re.split(r"[\s,]+", node.attrib["points"].strip())))
             points = list(zip(coordinates, coordinates))
-            outline(points + points[:1] if shape == "polygon" else points, fill, stroke)
+            outline(points + points[:1] if shape == "polygon" else points, fill, stroke, stroke_width)
         elif shape == "path":
             pen = OutlinePen()
-            parse_path(node.attrib["d"], pen)
+            target = TransformPen(pen, (1, 0, 0, -1, 0, height)) if flip else pen
+            parse_path(node.attrib["d"], target)
             for points in pen.contours:
-                outline(points, fill, stroke)
+                outline(points, fill, stroke, stroke_width)
         elif shape == "circle":
             cx, cy, radius = attrs("cx", "cy", "r")
             outer = radius + stroke_width / (2 * SCALE)

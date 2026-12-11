@@ -2,6 +2,8 @@
 
 #include "ui/ReaderProfile.h"
 
+#include <cstdint>
+
 struct ReaderStyle {
     int font_size = 36;
     int line_spacing = 8;
@@ -15,7 +17,7 @@ struct ReaderStyle {
     int paragraph_spacing = 0;      // Tenths of a line: 0..20 means 0.0..2.0 lines.
     int full_refresh_pages = 30;    // Force one quality refresh after this many non-quality page refreshes.
     int underline_type = 0;         // 0=None, 1=Solid, 2=Dashed.
-    int hide_header = 0;            // Hide reader top bar and let content use the extra vertical space.
+    int hide_header = 0;            // RSS header and compatibility with older local reader profiles.
     int letter_spacing = 0;         // Extra pixels between adjacent characters.
 };
 
@@ -28,6 +30,21 @@ const char *reader_style_refresh_mode_name(int mode);
 int reader_style_next_refresh_mode(int mode, int delta);
 const char *reader_style_underline_name(int type);
 int reader_style_next_underline_type(int type, int delta);
+enum class ReaderHeaderPart : uint8_t { Time = 1, Title = 2, Progress = 4, Divider = 8 };
+
+struct ReaderHeaderStyle {
+    static constexpr uint8_t all_parts = 0x0f;
+    uint8_t mask = all_parts;
+
+    constexpr bool has_visible_parts() const { return mask != 0; }
+    constexpr bool shows(ReaderHeaderPart part) const { return (mask & static_cast<uint8_t>(part)) != 0; }
+    constexpr void toggle(ReaderHeaderPart part) { mask ^= static_cast<uint8_t>(part); }
+};
+
+// Local books share this preference. RSS keeps its own style_v7 setting.
+ReaderHeaderStyle reader_header_style_get();
+bool reader_header_style_save(ReaderHeaderStyle style);
+
 // Separate NVS key preserves the existing style_v7 blob and RSS profile.
 constexpr int READER_AUTO_PAGE_MAX_SECONDS = 300;
 constexpr int reader_auto_page_clamp_seconds(int seconds)
