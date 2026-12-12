@@ -14,9 +14,12 @@ constexpr int transport_center(int width, bool cellular) { return width - (cellu
 constexpr int bluetooth_center(int width, bool cellular, bool transport) {
     return transport ? transport_center(width, cellular) - 28 : width - (cellular ? 155 : 102);
 }
-inline Rect title(int width, int clock_right, bool cellular = false, bool bluetooth = false) {
+inline Rect title(int width, int clock_right, bool cellular = false, bool bluetooth = false,
+                  int notices_width = 0) {
     const int center=width/2;
-    const int half=std::max(0,std::min(center-clock_right-16,network_left(width,cellular,bluetooth)-center));
+    const int left=clock_right+notices_width+16;
+    const int right=network_left(width,cellular,bluetooth);
+    const int half=std::max(0,std::min(center-left,right-center));
     return {center-half,0,2*half,height};
 }
 inline bool back_hit(int x,int y) {return Rect{0,height,100,158-height}.contains(x,y);}

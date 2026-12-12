@@ -1,4 +1,5 @@
 #include "activities/SettingActivity.h"
+#include "ui/BookshelfPreferences.h"
 #include <sdkconfig.h>
 #include "activities/SystemFontSettingsActivity.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
@@ -25,6 +26,8 @@
 #include "ui/ControlCenter.h"
 #include "ui/UiIconData.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
+#include "boards/MyPaperS31/ChargerState.h"
+#include "boards/MyPaperS31/UsbAudioPort.h"
 #include "audio/audio_radio.h"
 #include <esp_app_desc.h>
 #endif
@@ -2239,6 +2242,109 @@ private:
     }
 };
 
+class BookshelfSettingsActivity final : public StatusBarActivity {
+    using TextId = ui_locale::TextId;
+    using Style = bookshelf_layout::Style;
+    static constexpr Style styles[] = {Style::Acrylic, Style::DarkRail, Style::List};
+    static constexpr TextId labels[] = {TextId::ShelfAcrylic, TextId::ShelfDarkRail, TextId::ShelfList};
+    bookshelf_preferences::Preferences _prefs;
+    int _focus = 0;
+    bool _picker = false;
+    esp_err_t _error = ESP_OK;
+
+    int selected() const {
+        for (int index = 0; index < 3; ++index)
+            if (_prefs.style == styles[index]) return index;
+        return 0;
+    }
+    int count() const { return _picker ? 3 : 2; }
+    int row_height() const { return std::max(108, int(system_font::line_height()) + 36); }
+    void activate() {
+        if (_picker) {
+            const auto style = styles[_focus];
+            _error = bookshelf_preferences::save("style", static_cast<uint8_t>(style));
+            if (_error == ESP_OK) {
+                _prefs.style = style;
+                _picker = false;
+                _focus = 0;
+            }
+        } else if (_focus == 0) {
+            _picker = true;
+            _focus = selected();
+            _error = ESP_OK;
+        } else {
+            _error = bookshelf_preferences::save("open_anim", !_prefs.animation);
+            if (_error == ESP_OK) _prefs.animation = !_prefs.animation;
+        }
+        draw(false);
+    }
+    void draw(bool quality) {
+        using ui_locale::text;
+        auto &display = M5.Display;
+        const int right = display.width() - PAD;
+        const int left = PAD + list_focus::text_inset();
+        const int height = row_height();
+        display.startWrite();
+        display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_fast);
+        display.fillScreen(TFT_WHITE);
+        draw_header(text(_picker ? TextId::ShelfSkin : TextId::Bookshelf));
+        for (int index = 0; index < count(); ++index) {
+            const int top = HEADER_H + index * height;
+            const int baseline = top + (height - system_font::line_height()) / 2;
+            const auto title = _picker ? labels[index] : index ? TextId::ShelfAnimation : TextId::ShelfSkin;
+            display.drawFastHLine(PAD, top + height - 1, right - PAD, TFT_BLACK);
+            list_focus::draw(display, PAD, top, height, index == _focus);
+            const int available = right - left;
+            const int limit = !_picker && !index ? available / 2 - 12 : available - 72;
+            system_font::draw_left(display, system_font::ellipsize(text(title), limit), left, baseline);
+            if (_picker) {
+                if (index == selected()) display.fillCircle(right - 20, top + height / 2, 9, TFT_BLACK);
+            } else if (!index) {
+                const auto detail = system_font::ellipsize(text(labels[selected()]), available / 2 - 34);
+                system_font::draw_right(display, detail, right - 34, baseline, TFT_DARKGRAY);
+                system_font::draw_right(display, ">", right, baseline);
+            } else {
+                const int center = top + height / 2;
+                if (_prefs.animation) display.fillRoundRect(right - 56, center - 15, 56, 30, 15, TFT_BLACK);
+                else display.drawRoundRect(right - 56, center - 15, 56, 30, 15, TFT_BLACK);
+                display.fillCircle(right - (_prefs.animation ? 16 : 40), center, 10,
+                                   _prefs.animation ? TFT_WHITE : TFT_BLACK);
+            }
+        }
+        if (_error != ESP_OK)
+            system_font::draw_center(display, esp_err_to_name(_error), display.width()/2, HEADER_H + count()*height + 20);
+        display.display();
+        display.endWrite();
+    }
+public:
+    void on_create() override { _prefs = bookshelf_preferences::load(); draw(true); }
+    bool on_touch(const TouchEvent &event) override {
+        if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
+        if (status_bar_touch(event)) return true;
+        if (event.type != TouchEventType::Tap || event.y < HEADER_H) return false;
+        const int index = (event.y - HEADER_H) / row_height();
+        if (index >= count()) return false;
+        _focus = index;
+        activate();
+        return true;
+    }
+    bool on_key(int key) override {
+        if (key == APP_KEY_BACK) {
+            if (!_picker) { ActivityManager::instance().pop(); return true; }
+            _picker = false;
+            _focus = 0;
+            _error = ESP_OK;
+        } else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            _focus = (_focus + count() + (key == APP_KEY_DOWN ? 1 : -1)) % count();
+        } else if (key == APP_KEY_OK) {
+            activate();
+            return true;
+        } else return false;
+        draw(false);
+        return true;
+    }
+};
+
 #if !CONFIG_IDF_TARGET_ESP32S31
 class AppSettingsActivity final : public StatusBarActivity {
 public:
@@ -2280,11 +2386,7 @@ public:
     }
 private:
     static constexpr int ROW_Y = HEADER_H;
-#if CONFIG_IDF_TARGET_ESP32S31
     static constexpr int BASE_ROWS = 5;
-#else
-    static constexpr int BASE_ROWS = 4;
-#endif
     int _focus = 0;
     bool _shown = false;
 
@@ -2304,9 +2406,7 @@ private:
         else if (_focus == 1) ActivityManager::instance().push(new MapSettingsActivity());
         else if (_focus == 2) launch_rss_online_settings();
         else if (_focus == 3) launch_weather_settings();
-#if CONFIG_IDF_TARGET_ESP32S31
-        else if (_focus == 4) launch_xhs_settings();
-#endif
+        else if (_focus == 4) ActivityManager::instance().push(new BookshelfSettingsActivity());
     }
 
     void draw(bool quality)
@@ -2320,6 +2420,7 @@ private:
         const bool map_configured = amap_config_load(&amap);
         const char *titles[] = {
             text(TextId::AiModels), text(TextId::Map), text(TextId::RssNews), text(TextId::Weather),
+            text(TextId::Bookshelf),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(TextId::Xiaohongshu),
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -2335,6 +2436,7 @@ private:
             text(map_configured ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
             load_rss_online_config().ready() ? text(TextId::ApiKeyConfigured) : text(TextId::ApiKeyNotConfigured),
             text(weather::load_config().source == weather::Source::Amap ? TextId::WeatherAmap : TextId::WeatherQWeather),
+            std::string(text(TextId::ShelfSkin)) + " / " + text(TextId::ShelfAnimation),
 #if CONFIG_IDF_TARGET_ESP32S31
             text(xhs_reader_configured() ? TextId::ApiKeyConfigured : TextId::ApiKeyNotConfigured),
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -2751,6 +2853,11 @@ public:
             draw(false);
             return;
         }
+        if (_page == TextId::SettingsBattery && uint32_t(lgfx::millis() - _battery_check) >= 5000) {
+            _battery_check = lgfx::millis();
+            if (_level != M5.Power.getBatteryLevel() || _voltage != M5.Power.getBatteryVoltage() ||
+                _current_ma != M5.Power.getBatteryCurrent()) draw(false);
+        }
         if (_page != TextId::Bluetooth) return;
         if (_network_job) {
             if (_network_job->bluetooth_scan &&
@@ -2835,6 +2942,8 @@ private:
     bluetooth_audio_mode_t _shown_bt_mode = BLUETOOTH_AUDIO_LOCAL;
     uint32_t _shown_bt_link_revision = 0;
     uint32_t _shown_bt_scan_revision = 0, _last_bt_scan_draw = 0;
+    uint32_t _battery_check = 0;
+    int _level = -1, _voltage = 0, _current_ma = 0;
 #endif
 
     static const char *text(TextId id) { return ui_locale::text(id); }
@@ -2853,6 +2962,7 @@ private:
         case TextId::SoundAndVibration: return &ui_icons::volume;
         case TextId::NotificationsAndControlCenter: return &ui_icons::bell;
         case TextId::SettingsApps: return &ui_icons::grid;
+        case TextId::SettingsBattery: return &ui_icons::settings_battery;
         case TextId::SettingsAi: return &ui_icons::cpu;
         case TextId::SystemAndUpdates: return &ui_icons::settings;
         case TextId::Laboratory: return &ui_icons::tool;
@@ -3009,6 +3119,7 @@ private:
             group(TextId::SoundAndVibration);
             group(TextId::NotificationsAndControlCenter);
             group(TextId::SettingsApps);
+            group(TextId::SettingsBattery);
             group(TextId::SettingsAi);
             group(TextId::SystemAndUpdates);
             group(TextId::Laboratory);
@@ -3141,7 +3252,52 @@ private:
                 show_result(control_center_set_memory_visible(!control_center_memory_visible())); draw(false);
             }, false, control_center_memory_visible());
             break;
+        case TextId::Music:
+            add(TextId::StandbyPlayback, {}, [this] {
+                show_result(standby::set_playback_enabled(!standby::playback_enabled()));
+                draw(false);
+            }, false, standby::playback_enabled());
+            add(TextId::StandbyLyrics, {}, [this] {
+                show_result(standby::set_lyrics_enabled(!standby::lyrics_enabled()));
+                draw(false);
+            }, false, standby::lyrics_enabled());
+            break;
+        case TextId::SettingsBattery: {
+            _battery_check = lgfx::millis();
+            _level = M5.Power.getBatteryLevel();
+            _voltage = M5.Power.getBatteryVoltage();
+            _current_ma = M5.Power.getBatteryCurrent();
+            const int preset = s31_charger_preset_ma();
+            group(TextId::BatteryPreset, preset ? std::to_string(preset) + " mA" : "--", true);
+            auto reading = [this](TextId id, const std::string &value) {
+                add(id, _level < 0 ? "--" : value, {}, false);
+                _rows.back().inline_detail = true;
+            };
+            reading(TextId::BatteryLevel, std::to_string(_level) + "%");
+            reading(TextId::BatteryState, text(_current_ma > 5 ? TextId::BatteryCharging :
+                    _current_ma < -5 ? TextId::BatteryDischarging : TextId::BatteryIdle));
+            reading(TextId::BatteryVoltage, std::to_string(_voltage) + " mV");
+            reading(TextId::BatteryCurrent, std::to_string(_current_ma) + " mA");
+            break;
+        }
+        case TextId::BatteryPreset: {
+            const int selected = s31_charger_preset_ma();
+            for (int preset : mypaper::board::s31::charger::Presets) {
+                add(TextId::BatteryPreset, selected == preset ? text(TextId::Selected) : "", [this, preset] {
+                    const auto result = s31_charger_set_preset_ma(preset);
+                    if (result == ESP_OK) { ActivityManager::instance().pop(); return; }
+                    if (result == ESP_ERR_INVALID_STATE) _notice = text(TextId::BatteryOtgBusy);
+                    else show_result(result);
+                    draw(false);
+                }, false);
+                _rows.back().label = std::to_string(preset) + " mA";
+                _rows.back().inline_detail = true;
+            }
+            break;
+        }
         case TextId::SettingsApps:
+            add(TextId::Bookshelf, {}, push<BookshelfSettingsActivity>);
+            group(TextId::Music);
             add(TextId::Map, {}, push<MapSettingsActivity>);
             group(TextId::RssNews);
             add(TextId::Weather,
@@ -3346,11 +3502,6 @@ void launch_ai_model_picker(DeepSeekModel selected, std::function<void(DeepSeekM
 void launch_settings()
 {
     ActivityManager::instance().push(new SettingActivity());
-}
-
-void switch_to_reading_settings()
-{
-    ActivityManager::instance().show_above_root(new SettingActivity());
 }
 
 bool ensure_wifi_configured_or_show_guide()

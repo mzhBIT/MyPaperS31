@@ -1,5 +1,6 @@
 #include "storage/settings_reset.h"
 #include "storage/app_paths.h"
+#include "audio/last_played.h"
 #include "wifi/wifi_setting.h"
 #include <nvs.h>
 #include <esp_log.h>
@@ -60,10 +61,10 @@ esp_err_t verify_credentials_erased()
 esp_err_t settings_restore_defaults()
 {
     static constexpr const char *names[] = {
-        "wifi_cfg", "cellular_s31", "frontlight", "frontlight_s31", "home_ui", "time_basis", "ds_chat", "amap",
+        "wifi_cfg", "cellular_s31", "frontlight", "frontlight_s31", "home_ui", "time_basis", "ds_chat", "amap", "charger",
         "reader_style", "reader_ai", "rss_reader", "reader_bg", "rss_reader_bg", "standby_bg",
         "reader_cover", "rss_reader_cover", "script_mode", "writing_mode",
-        "audio_out", "text_input", "system_ui", "system_font", "bookshelf_ui", "xhs_reader", "qweather"
+        "audio_out", last_played::nvs_namespace, "text_input", "system_ui", "system_font", "bookshelf_ui", "xhs_reader", "qweather"
     };
     const char *files[] = {app_paths::reader_style_file(), app_paths::reader_font_file()};
     // Remove old SD fallbacks too, so they cannot resurrect prior preferences.

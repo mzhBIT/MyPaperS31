@@ -25,6 +25,7 @@ struct Snapshot {
     bool tone_sent = false;
     bool incoming = false;
     char caller[max_number + 1] = {};
+    bool missed = false;
 };
 struct Record {
     char number[max_number + 1] = {};

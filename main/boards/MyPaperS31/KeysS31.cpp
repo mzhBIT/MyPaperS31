@@ -187,6 +187,8 @@ bool dispatch_one() {
         if (!activity) return false;
         ESP_LOGI(TAG, "%s %s", name(event.key), event.gesture == Gesture::Click ? "click"
                  : event.gesture == Gesture::Repeat ? "repeat" : "long");
+        if (standby::playing_standby() && event.key != Key::Power &&
+            event.key != Key::VolumeUp && event.key != Key::VolumeDown) continue;
         switch (event.key) {
         case Key::Boot:
             if (event.gesture == Gesture::Click) activity->on_reader_menu_key();
@@ -208,7 +210,7 @@ bool dispatch_one() {
             break;
         case Key::VolumeUp: case Key::VolumeDown: {
             const int delta = board_keys::volume_delta(event.key,event.gesture);
-            if (!delta || activity->on_volume_key(delta)) break;
+            if (!delta || (!standby::playing_standby() && activity->on_volume_key(delta))) break;
             const int current = audio_radio_get_volume();
             const int volume = std::clamp(current+delta,0,100);
             if (volume != current) {

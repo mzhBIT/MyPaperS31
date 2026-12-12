@@ -26,6 +26,15 @@ program = r'''
 #include "audio/S31UsbPcm.h"
 #include "boards/MyPaperS31/ChargerState.h"
 using esp_err_t=int;
+using nvs_handle_t=int;
+constexpr int ESP_ERR_INVALID_ARG=-5,NVS_READWRITE=1,NVS_READONLY=0;
+int32_t saved_ma=0,pending_ma=0;
+bool fail_commit=false;
+esp_err_t nvs_open(const char*,int,int* handle){*handle=1;return 0;}
+esp_err_t nvs_get_i32(int,const char*,int32_t* value){*value=saved_ma;return 0;}
+esp_err_t nvs_set_i32(int,const char*,int32_t value){pending_ma=value;return 0;}
+esp_err_t nvs_commit(int){if(fail_commit)return -1;saved_ma=pending_ma;return 0;}
+void nvs_close(int){}
 constexpr int ESP_OK=0,ESP_FAIL=-1,ESP_ERR_NOT_FOUND=-2,ESP_ERR_INVALID_STATE=-3,ESP_ERR_NOT_SUPPORTED=-4;
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
@@ -45,6 +54,10 @@ namespace routing {
 constexpr int AUDIO_OUTPUT_SPEAKER=0,AUDIO_OUTPUT_USB=1,AUDIO_OUTPUT_AUTO=2;
 constexpr int AUDIO_PLAYBACK_PLAYING=1;
 std::atomic<bool> s_force_speaker{false},s_active_usb{false},s_bt_ready{true},s_pause{false};
+constexpr int BLUETOOTH_AUDIO_RECEIVE=1,BLUETOOTH_AUDIO_TRANSMIT=2;
+std::atomic<int> s_bt_mode{0};
+std::atomic<bool> s_bt_connected{false};
+bool force_speaker_output(){return s_force_speaker.load();}
 std::atomic<int> s_output_mode{AUDIO_OUTPUT_AUTO},s_usb_volume{20},s_state{AUDIO_PLAYBACK_PLAYING};
 std::atomic<uint32_t> s_output_rate{16000},s_active_rate{16000};
 bool s_usb_streaming=false,connected=true,pa=true,start_ok=true;
@@ -129,11 +142,33 @@ int main(){
     m5::In_I2C.regs[0x1e]=7;
     assert(s31_charger_restore_at_boot()==ESP_OK);
     assert(m5::In_I2C.regs[0x16]==0x2c && m5::In_I2C.regs[0x18]==0x84);
+    assert(s31_charger_preset_ma()==1000);
+    assert(s31_charger_set_preset_ma(2000)==ESP_ERR_INVALID_ARG);
+    auto &regs=m5::In_I2C.regs;
+    regs[2]|=0x35;regs[3]|=0xb0;regs[6]|=0x0d;regs[7]|=0xe0;
+    for(int preset:{500,1000,1500}){
+        assert(s31_charger_set_preset_ma(preset)==ESP_OK && saved_ma==preset);
+        assert(mypaper::board::s31::charger::charge_ma(regs[2],regs[3])==preset/80*80);
+        assert(mypaper::board::s31::charger::input_ma(regs[6],regs[7])==preset/80*80);
+        assert((regs[2]&63)==0x35 && (regs[3]&240)==0xb0);
+        assert((regs[6]&15)==0x0d && (regs[7]&240)==0xe0);
+    }
+    assert(s31_charger_restore_at_boot()==ESP_OK && s31_charger_preset_ma()==1500);
+    uint8_t snapshot[256];memcpy(snapshot,regs,256);
+    for(int reg:{2,3,6,7}){
+        m5::In_I2C.fail_reg=reg;
+        assert(s31_charger_set_preset_ma(1000)==ESP_FAIL);
+        assert(!memcmp(snapshot,regs,256) && saved_ma==1500);
+    }
+    fail_commit=true;
+    assert(s31_charger_set_preset_ma(500)==ESP_FAIL && !memcmp(snapshot,regs,256));
+    fail_commit=false;
     uint8_t initial[256];
     for(unsigned i=0;i<256;++i) m5::In_I2C.regs[i]=uint8_t(i*3);
     m5::In_I2C.regs[0x18]&=~0x40;m5::In_I2C.regs[0x1e]=0;
     memcpy(initial,m5::In_I2C.regs,256);
     assert(s31_usb_audio_port_acquire()==0 && mypaper::board::s31::hs);
+    assert(s31_charger_set_preset_ma(500)==ESP_ERR_INVALID_STATE && saved_ma==1500);
     assert((m5::In_I2C.regs[0x18]&0x40) && !(m5::In_I2C.regs[0x16]&0x33));
     assert((m5::In_I2C.regs[0x0c]>>6)==3 && (m5::In_I2C.regs[0x0d]&31)==15);
     const auto before=m5::In_I2C.writes;

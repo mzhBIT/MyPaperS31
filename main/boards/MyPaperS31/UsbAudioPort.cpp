@@ -7,6 +7,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <mutex>
+#include <nvs.h>
 
 namespace {
 constexpr const char *TAG = "S31_USB_AUDIO";
@@ -15,11 +16,41 @@ uint8_t saved[sizeof(registers)]{};
 bool owned = false, ready = false;
 uint32_t last_blocked_state=0xffffffff;
 std::mutex lock;
+int applied_preset = 0;
 bool read(uint8_t reg, uint8_t &value) {
     return m5::In_I2C.readRegister(mypaper::board::s31::charger_address, reg, &value, 1, 100000);
 }
 bool write(uint8_t reg, uint8_t value) {
     return m5::In_I2C.writeRegister8(mypaper::board::s31::charger_address, reg, value, 100000);
+}
+esp_err_t configure_current(int ma, bool persist) {
+    using namespace mypaper::board::s31::charger;
+    if (!valid_ma(ma)) return ESP_ERR_INVALID_ARG;
+    if (owned) return ESP_ERR_INVALID_STATE;
+    uint8_t control;
+    Limits original{};
+    if (!read(Control3, control) || !read_limits(read, original)) return ESP_FAIL;
+    if (control & EnableOtg) return ESP_ERR_INVALID_STATE;
+    esp_err_t result = apply_limits(read, write, preset_limits(original, ma)) ? ESP_OK : ESP_FAIL;
+    if (result == ESP_OK && persist) {
+        nvs_handle_t handle;
+        result = nvs_open("charger", NVS_READWRITE, &handle);
+        if (result == ESP_OK) {
+            result = nvs_set_i32(handle, "current_ma", ma);
+            if (result == ESP_OK) result = nvs_commit(handle);
+            nvs_close(handle);
+        }
+    }
+    if (result != ESP_OK) {
+        if (!apply_limits(read, write, original)) {
+            applied_preset = 0;
+            ESP_LOGE("S31_CHARGER", "current rollback failed");
+        }
+        return result;
+    }
+    applied_preset = ma;
+    ESP_LOGI("S31_CHARGER", "preset=%d mA verified ICHG=IINDPM=%d mA", ma, ma/80*80);
+    return ESP_OK;
 }
 bool restore() {
     ready=false;
@@ -39,6 +70,16 @@ bool restore() {
     owned = !ok;
     return ok;
 }
+}
+
+extern "C" int s31_charger_preset_ma() {
+    std::lock_guard<std::mutex> guard(lock);
+    return applied_preset;
+}
+
+extern "C" esp_err_t s31_charger_set_preset_ma(int ma) {
+    std::lock_guard<std::mutex> guard(lock);
+    return configure_current(ma, true);
 }
 
 extern "C" esp_err_t s31_charger_restore_at_boot() {
@@ -61,14 +102,23 @@ extern "C" esp_err_t s31_charger_restore_at_boot() {
     ESP_LOGI("S31_CHARGER", "boot charge enabled: CTRL1=0x%02x->0x%02x CTRL3=0x%02x->0x%02x STATUS1=0x%02x VBUS_type=%u charge_state=%u",
              before.control1,after.control1,before.control3,after.control3,after.status,
              unsigned(after.status&7),unsigned((after.status>>3)&3));
+    int32_t preset = DefaultMa;
+    nvs_handle_t handle;
+    if (nvs_open("charger", NVS_READONLY, &handle) == ESP_OK) {
+        if (nvs_get_i32(handle, "current_ma", &preset) != ESP_OK || !valid_ma(preset))
+            preset = DefaultMa;
+        nvs_close(handle);
+    }
+    const auto result = configure_current(preset, false);
+    if (result != ESP_OK) ESP_LOGW("S31_CHARGER", "current setup failed: %s", esp_err_to_name(result));
     uint8_t limits[6]{};
     bool limits_ok = true;
     for (unsigned i=0;i<6;++i) limits_ok = read(2+i,limits[i]) && limits_ok;
     if (limits_ok)
-        ESP_LOGI("S31_CHARGER", "preserved limits: VREG=%u mV ICHG=%u mA IINDPM=%u mA (no voltage/current override)",
+        ESP_LOGI("S31_CHARGER", "limits: VREG=%u mV ICHG=%u mA IINDPM=%u mA",
                  voltage_mv(limits[2],limits[3]),charge_ma(limits[0],limits[1]),input_ma(limits[4],limits[5]));
     else ESP_LOGW("S31_CHARGER", "charge limits read failed");
-    return ESP_OK;
+    return result;
 }
 
 extern "C" esp_err_t s31_usb_audio_port_acquire() {

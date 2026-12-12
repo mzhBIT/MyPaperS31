@@ -7,7 +7,7 @@
 #include <algorithm>
 
 namespace reading_navigation {
-enum class Tab { Home, Bookshelf, Files, Settings };
+enum class Tab { Home, Bookshelf, Files };
 inline uint16_t gray(int v) { return ((v>>3)<<11)|((v>>2)<<5)|(v>>3); }
 inline void icon(const uint8_t* mask, int cx, int cy) {
     constexpr int size = bottom_tab_layout::icon_size;
@@ -35,7 +35,6 @@ inline void draw(Tab selected) {
         {TextId::FileNavHome, pico_shelf_icons::house},
         {TextId::Bookshelf, pico_shelf_icons::library_big},
         {TextId::Files, pico_shelf_icons::folder_open},
-        {TextId::Settings, pico_shelf_icons::sliders_horizontal},
     };
     static_assert(sizeof(tabs) / sizeof(tabs[0]) == reading_navigation_layout::strip.count);
     bottom_tab_bar::draw(tabs, int(selected), icon);

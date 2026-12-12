@@ -407,7 +407,7 @@ void parse_sylt(const std::vector<uint8_t> &payload, std::vector<Line> &lines)
     }
 }
 
-bool parse_id3(FILE *file, uint64_t offset, std::vector<Line> &lines)
+bool parse_id3(FILE *file, uint64_t offset, std::vector<Line> &lines, Tags *tags)
 {
     if (!seek_abs(file, offset)) return false;
     uint8_t header[10] = {};
@@ -439,7 +439,9 @@ bool parse_id3(FILE *file, uint64_t offset, std::vector<Line> &lines)
         cursor = payload_at + size;
         if (size == 0 || cursor > tag_end) break;
 
-        bool wanted = strcmp(id, "USLT") == 0 || strcmp(id, "SYLT") == 0 ||
+        const bool title = !strcmp(id, "TIT2") || !strcmp(id, "TT2");
+        const bool artist = !strcmp(id, "TPE1") || !strcmp(id, "TP1");
+        bool wanted = (tags && (artist || title) && size <= 4096) || strcmp(id, "USLT") == 0 || strcmp(id, "SYLT") == 0 ||
                       strcmp(id, "TXXX") == 0 || strcmp(id, "ULT") == 0 ||
                       strcmp(id, "SLT") == 0 || strcmp(id, "TXX") == 0;
         if (!wanted || size > MAX_LYRIC_BYTES) continue;
@@ -449,14 +451,16 @@ bool parse_id3(FILE *file, uint64_t offset, std::vector<Line> &lines)
         std::vector<uint8_t> payload(size);
         if (!seek_abs(file, payload_at) || !read_exact(file, payload.data(), payload.size())) break;
         if (tag_unsync || (version == 4 && (frame[9] & 0x02) != 0)) remove_unsynchronization(payload);
-        if (strcmp(id, "USLT") == 0 || strcmp(id, "ULT") == 0) parse_uslt(payload, lines);
+        if (tags && (artist || title) && payload.size() > 1) {
+            (artist ? tags->artist : tags->title) = decode_text(payload[0], payload.data()+1, payload.size()-1);
+        } else if (strcmp(id, "USLT") == 0 || strcmp(id, "ULT") == 0) parse_uslt(payload, lines);
         else if (strcmp(id, "SYLT") == 0 || strcmp(id, "SLT") == 0) parse_sylt(payload, lines);
         else parse_txxx(payload, lines);
     }
     return true;
 }
 
-bool parse_vorbis_comments(const uint8_t *data, size_t size, std::vector<Line> &lines)
+bool parse_vorbis_comments(const uint8_t *data, size_t size, std::vector<Line> &lines, Tags *tags)
 {
     if (size < 8) return false;
     size_t pos = 0;
@@ -476,7 +480,11 @@ bool parse_vorbis_comments(const uint8_t *data, size_t size, std::vector<Line> &
         const char *equals = static_cast<const char *>(memchr(text, '=', length));
         if (equals != nullptr) {
             std::string key(text, equals - text);
-            if (lyric_key(key)) {
+            if (tags && length <= 4096 && !strcasecmp(key.c_str(), "ARTIST"))
+                tags->artist.assign(equals + 1, text + length);
+            else if (tags && length <= 4096 && !strcasecmp(key.c_str(), "TITLE"))
+                tags->title.assign(equals + 1, text + length);
+            else if (lyric_key(key)) {
                 std::string value(equals + 1, text + length);
                 found |= parse_lrc(value, lines);
             }
@@ -486,7 +494,7 @@ bool parse_vorbis_comments(const uint8_t *data, size_t size, std::vector<Line> &
     return found;
 }
 
-void parse_flac(FILE *file, std::vector<Line> &lines)
+void parse_flac(FILE *file, std::vector<Line> &lines, Tags *tags)
 {
     if (!seek_abs(file, 0)) return;
     uint8_t first[10] = {};
@@ -508,14 +516,14 @@ void parse_flac(FILE *file, std::vector<Line> &lines)
         if (type == 4 && size <= MAX_COMMENT_BYTES) {
             std::vector<uint8_t> comments(size);
             if (!read_exact(file, comments.data(), comments.size())) break;
-            parse_vorbis_comments(comments.data(), comments.size(), lines);
+            parse_vorbis_comments(comments.data(), comments.size(), lines, tags);
         } else if (fseek(file, static_cast<long>(size), SEEK_CUR) != 0) {
             break;
         }
     }
 }
 
-void parse_ogg(FILE *file, std::vector<Line> &lines)
+void parse_ogg(FILE *file, std::vector<Line> &lines, Tags *tags)
 {
     if (!seek_abs(file, 0)) return;
     std::vector<uint8_t> packet;
@@ -540,12 +548,12 @@ void parse_ogg(FILE *file, std::vector<Line> &lines)
                 ++packet_number;
                 if (!dropping) {
                     if (packet.size() >= 8 && memcmp(packet.data(), "OpusTags", 8) == 0) {
-                        parse_vorbis_comments(packet.data() + 8, packet.size() - 8, lines);
+                        parse_vorbis_comments(packet.data() + 8, packet.size() - 8, lines, tags);
                         return;
                     }
                     if (packet.size() >= 7 && packet[0] == 3 &&
                         memcmp(packet.data() + 1, "vorbis", 6) == 0) {
-                        parse_vorbis_comments(packet.data() + 7, packet.size() - 7, lines);
+                        parse_vorbis_comments(packet.data() + 7, packet.size() - 7, lines, tags);
                         return;
                     }
                 }
@@ -569,7 +577,7 @@ bool mp4_container(uint32_t type)
 }
 
 void parse_mp4_atoms(FILE *file, uint64_t start, uint64_t end, int depth,
-                     bool inside_lyrics, std::vector<Line> &lines)
+                     uint32_t parent, std::vector<Line> &lines, Tags *tags)
 {
     if (depth > MAX_MP4_DEPTH || start >= end || lines.size() >= MAX_LINES) return;
     uint64_t pos = start;
@@ -589,32 +597,36 @@ void parse_mp4_atoms(FILE *file, uint64_t start, uint64_t end, int depth,
         if (size < header_size || pos + size > end) return;
         uint64_t payload = pos + header_size;
         uint64_t payload_size = size - header_size;
-        bool lyric_atom = type == 0xa96c7972u;  // copyright-symbol + "lyr"
+        constexpr uint32_t lyrics = 0xa96c7972u, artist = 0xa9415254u, title = 0xa96e616du;
+        const bool metadata = type == lyrics || (tags && (type == artist || type == title));
 
-        if (inside_lyrics && type == fourcc("data") && payload_size > 8 &&
+        if (parent && type == fourcc("data") && payload_size > 8 &&
             payload_size - 8 <= MAX_LYRIC_BYTES) {
             std::vector<uint8_t> text(static_cast<size_t>(payload_size - 8));
             if (seek_abs(file, payload + 8) && read_exact(file, text.data(), text.size())) {
-                parse_lrc(std::string(reinterpret_cast<char *>(text.data()), text.size()), lines);
+                std::string value(reinterpret_cast<char *>(text.data()), text.size());
+                if (parent == lyrics) parse_lrc(value, lines);
+                else if (tags && value.size() <= 4096)
+                    (parent == artist ? tags->artist : tags->title) = std::move(value);
             }
-        } else if (lyric_atom || mp4_container(type)) {
+        } else if (metadata || mp4_container(type)) {
             uint64_t child = payload;
             if (type == fourcc("meta") && payload_size >= 4) child += 4;
-            parse_mp4_atoms(file, child, pos + size, depth + 1, lyric_atom, lines);
+            parse_mp4_atoms(file, child, pos + size, depth + 1, metadata ? type : 0, lines, tags);
         }
         pos += size;
     }
 }
 
-void parse_mp4(FILE *file, std::vector<Line> &lines)
+void parse_mp4(FILE *file, std::vector<Line> &lines, Tags *tags)
 {
     if (fseek(file, 0, SEEK_END) != 0) return;
     long length = ftell(file);
     if (length <= 0) return;
-    parse_mp4_atoms(file, 0, static_cast<uint64_t>(length), 0, false, lines);
+    parse_mp4_atoms(file, 0, static_cast<uint64_t>(length), 0, 0, lines, tags);
 }
 
-void parse_wave_id3(FILE *file, std::vector<Line> &lines)
+void parse_wave_id3(FILE *file, std::vector<Line> &lines, Tags *tags)
 {
     if (!seek_abs(file, 0)) return;
     uint8_t header[12] = {};
@@ -627,7 +639,7 @@ void parse_wave_id3(FILE *file, std::vector<Line> &lines)
         if (!seek_abs(file, pos) || !read_exact(file, chunk, sizeof(chunk))) return;
         uint32_t size = le32(chunk + 4);
         if (memcmp(chunk, "ID3 ", 4) == 0 || memcmp(chunk, "id3 ", 4) == 0) {
-            parse_id3(file, pos + 8, lines);
+            parse_id3(file, pos + 8, lines, tags);
             return;
         }
         pos += 8u + size + (size & 1u);
@@ -648,8 +660,9 @@ void finalize(std::vector<Line> &lines)
 
 }  // namespace
 
-bool load(const char *path, std::vector<Line> *lines)
+bool load(const char *path, std::vector<Line> *lines, Tags *tags)
 {
+    if (tags) *tags = {};
     if (lines == nullptr) return false;
     lines->clear();
     if (path == nullptr || path[0] == '\0') return false;
@@ -657,16 +670,16 @@ bool load(const char *path, std::vector<Line> *lines)
     if (!file) return false;
 
     // An ID3v2 tag may prefix MP3, AAC, FLAC, and a few other containers.
-    parse_id3(file.get(), 0, *lines);
+    parse_id3(file.get(), 0, *lines, tags);
     const char *extension = strrchr(path, '.');
     if (extension != nullptr) {
-        if (strcasecmp(extension, ".flac") == 0) parse_flac(file.get(), *lines);
+        if (strcasecmp(extension, ".flac") == 0) parse_flac(file.get(), *lines, tags);
         else if (strcasecmp(extension, ".ogg") == 0 || strcasecmp(extension, ".opus") == 0) {
-            parse_ogg(file.get(), *lines);
+            parse_ogg(file.get(), *lines, tags);
         } else if (strcasecmp(extension, ".m4a") == 0) {
-            parse_mp4(file.get(), *lines);
+            parse_mp4(file.get(), *lines, tags);
         } else if (strcasecmp(extension, ".wav") == 0) {
-            parse_wave_id3(file.get(), *lines);
+            parse_wave_id3(file.get(), *lines, tags);
         }
     }
     finalize(*lines);

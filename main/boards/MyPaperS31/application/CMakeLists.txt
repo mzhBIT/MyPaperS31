@@ -14,7 +14,7 @@ list(APPEND srcs "../BoardS31.cpp" "../FrontlightS31.cpp" "../UnavailableHardwar
 # functions are discarded by the linker and never initialized at runtime.
 if(CONFIG_MYPAPER_S31_CELLULAR)
     list(APPEND srcs "../cellular/CellularS31.cpp" "../cellular/uart_eth_modem.cc"
-                    "../cellular/PhoneCallS31.cpp" "../cellular/SmsS31.cpp" "../cellular/SmsArchiveS31.cpp" "../../../activities/PhoneActivityS31.cpp")
+                    "../cellular/NotificationsS31.cpp" "../cellular/PhoneCallS31.cpp" "../cellular/SmsS31.cpp" "../cellular/SmsArchiveS31.cpp" "../../../activities/PhoneActivityS31.cpp")
 endif()
 if(CONFIG_MYPAPER_S31_CAMERA)
     list(APPEND srcs "../camera/CameraS31.cpp" "../camera/PhotoStorage.cpp" "../../../activities/CameraActivity.cpp")

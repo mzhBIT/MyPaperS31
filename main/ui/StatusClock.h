@@ -12,6 +12,9 @@ inline std::string text() {
         time_basis_format_clock(std::time(nullptr), value, sizeof(value));
     return value;
 }
+inline int right_edge(const std::string& value) {
+    return left + system_font::measure(value, pixels);
+}
 inline void draw(lgfx::LGFXBase& gfx, const std::string& value) {
     system_font::draw_on_background(gfx, value, left,
         system_font::centered_y(value, center_y, pixels), pixels, TFT_BLACK, TFT_WHITE);

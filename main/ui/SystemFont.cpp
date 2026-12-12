@@ -112,7 +112,7 @@ ReaderTextStyle style(const std::string &path, int px, Bank *owner=nullptr, bool
     // The normal UI size gets the larger working set; auxiliary sizes and
     // fallback fonts start small and grow only after rendering real glyphs.
     result.glyph_pool_bytes = secondary ? 32*1024 : px==size_px ? 128*1024 :
-        std::clamp(px*px*24, 16*1024, 64*1024);
+        std::clamp(px*px*48, 16*1024, 64*1024);
     result.glyph_pool_initial_bytes = UI_GLYPH_POOL_INITIAL;
     result.allow_glyph_pool_growth = owner ? make_pool_room : nullptr;
     result.glyph_pool_owner = owner;
@@ -262,19 +262,25 @@ int measure(const std::string &text, int px) {
     }
     return width;
 }
-std::string ellipsize(const std::string &text, int width) {
+int baseline(int px) {
+    Lock lock;
+    auto &b = bank(px);
+    auto *face = b.primary_ok ? &b.primary : b.builtin_ok ? &b.builtin : nullptr;
+    return face ? face->baseline() : px;
+}
+std::string ellipsize(const std::string &text, int width, int px) {
     Lock lock;
     if (width <= 0) return "";
-    if (measure(text) <= width) return text;
+    if (measure(text, px) <= width) return text;
     const std::string suffix = "...";
-    const int suffix_width = measure(suffix);
+    const int suffix_width = measure(suffix, px);
     if (suffix_width > width) return "";
     std::string out;
     int used = suffix_width;
     for (size_t pos = 0; pos < text.size();) {
         const size_t start = pos; uint32_t cp; pos = next(text, pos, cp);
         const std::string character = text.substr(start, pos - start);
-        const int advance = measure(character);
+        const int advance = measure(character, px);
         if (used + advance > width) break;
         out += character; used += advance;
     }

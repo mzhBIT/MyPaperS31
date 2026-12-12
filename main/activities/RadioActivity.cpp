@@ -1,9 +1,11 @@
 #include "activities/RadioActivity.h"
 #include "ui/ListFocus.h"
 #include "activities/Activity.h"
+#include "activities/MediaPlayer.h"
 #include "activities/ActivityManager.h"
 #include "activities/SettingActivity.h"
 #include "audio/audio_radio.h"
+#include "audio/last_played.h"
 #include "audio/usb_audio_output.h"
 #include "ui/SystemFont.h"
 #include "ui/AppStatusBar.h"
@@ -71,28 +73,29 @@ static int design_y(int value)
 
 struct RadioStation {
     const char *name;
+    const char *id; // Keep this stable when a label or stream URL changes.
     const char *url;
 };
 
 static const RadioStation STATIONS[] = {
-    {"中国之声", "http://ngcdn001.cnr.cn/live/zgzs/index.m3u8"},
-    {"经济之声", "http://ngcdn002.cnr.cn/live/jjzs/index.m3u8"},
-    {"文艺之声", "http://ngcdn001.cnr.cn/live/wyzs/index.m3u8"},
-    {"台海之声", "http://ngcdn002.cnr.cn/live/zhzs/index.m3u8"},
-    {"乡村之声", "http://ngcdn002.cnr.cn/live/xczs/index.m3u8"},
-    {"老年之声", "http://ngcdn002.cnr.cn/live/lnzs/index.m3u8"},
-    {"民族之声", "http://ngcdn002.cnr.cn/live/mzzs/index.m3u8"},
-    {"香港之声", "http://ngcdn002.cnr.cn/live/xgzs/index.m3u8"},
-    {"大湾区之声", "http://ngcdn002.cnr.cn/live/hxzs/index.m3u8"},
-    {"神州之声", "http://ngcdn002.cnr.cn/live/szzs/index.m3u8"},
-    {"中国交通广播", "http://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8"},
-    {"音乐之声", "http://ngcdn002.cnr.cn/live/yyzs/index.m3u8"},
-    {"经典音乐广播", "http://ngcdn002.cnr.cn/live/dszs/index.m3u8"},
-    {"上海流行音乐","http://lhttp.qingting.fm/live/273/64k.mp3"},
-    {"江苏经典流行音乐","http://lhttp.qingting.fm/live/4938/64k.mp3"},
-    {"怀旧好声音","http://lhttp.qingting.fm/live/1223/64k.mp3"},
-    {"954汽车音乐广播","http://lhttp.qingting.fm/live/1936/64k.mp3"},
-    {"亚洲音乐台","http://lhttp.qingting.fm/live/5022405/64k.mp3"},
+    {"中国之声", "cnr-zgzs", "http://ngcdn001.cnr.cn/live/zgzs/index.m3u8"},
+    {"经济之声", "cnr-jjzs", "http://ngcdn002.cnr.cn/live/jjzs/index.m3u8"},
+    {"文艺之声", "cnr-wyzs", "http://ngcdn001.cnr.cn/live/wyzs/index.m3u8"},
+    {"台海之声", "cnr-zhzs", "http://ngcdn002.cnr.cn/live/zhzs/index.m3u8"},
+    {"乡村之声", "cnr-xczs", "http://ngcdn002.cnr.cn/live/xczs/index.m3u8"},
+    {"老年之声", "cnr-lnzs", "http://ngcdn002.cnr.cn/live/lnzs/index.m3u8"},
+    {"民族之声", "cnr-mzzs", "http://ngcdn002.cnr.cn/live/mzzs/index.m3u8"},
+    {"香港之声", "cnr-xgzs", "http://ngcdn002.cnr.cn/live/xgzs/index.m3u8"},
+    {"大湾区之声", "cnr-hxzs", "http://ngcdn002.cnr.cn/live/hxzs/index.m3u8"},
+    {"神州之声", "cnr-szzs", "http://ngcdn002.cnr.cn/live/szzs/index.m3u8"},
+    {"中国交通广播", "cnr-gsgljtgb", "http://ngcdn002.cnr.cn/live/gsgljtgb/index.m3u8"},
+    {"音乐之声", "cnr-yyzs", "http://ngcdn002.cnr.cn/live/yyzs/index.m3u8"},
+    {"经典音乐广播", "cnr-dszs", "http://ngcdn002.cnr.cn/live/dszs/index.m3u8"},
+    {"上海流行音乐", "qingting-273", "http://lhttp.qingting.fm/live/273/64k.mp3"},
+    {"江苏经典流行音乐", "qingting-4938", "http://lhttp.qingting.fm/live/4938/64k.mp3"},
+    {"怀旧好声音", "qingting-1223", "http://lhttp.qingting.fm/live/1223/64k.mp3"},
+    {"954汽车音乐广播", "qingting-1936", "http://lhttp.qingting.fm/live/1936/64k.mp3"},
+    {"亚洲音乐台", "qingting-5022405", "http://lhttp.qingting.fm/live/5022405/64k.mp3"},
 };
 
 static const int STATION_COUNT = sizeof(STATIONS) / sizeof(STATIONS[0]);
@@ -131,7 +134,7 @@ static void radio_play_worker(void *arg)
     vTaskDeleteWithCaps(nullptr);
 }
 
-class RadioActivity final : public Activity {
+class RadioActivity final : public Activity, public MediaPlayer {
 public:
     bool can_standby() const override { return _play_task == nullptr; }
     bool prepare_standby() override
@@ -164,25 +167,27 @@ public:
             // Keep this bounded guard for exceptional Activity teardown; the
             // worker owns no Activity pointer, so leaking the tiny queue is
             // safer than deleting an object it may still send to.
-            RadioPlayResult ignored = {};
-            if (xQueueReceive(_play_results, &ignored, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            RadioPlayResult result = {};
+            if (xQueueReceive(_play_results, &result, pdMS_TO_TICKS(1000)) == pdTRUE) {
                 _play_task = nullptr;
+                if (result.result == ESP_OK) {
+                    _current = result.index;
+                    if (audio_radio_is_playback_ready()) _last_played = _current;
+                }
             }
         }
-        if (_play_task == nullptr && _play_results != nullptr) {
-            vQueueDelete(_play_results);
-            _play_results = nullptr;
-        } else if (_play_task != nullptr) {
+        if (_play_task == nullptr) {
+            if (_play_results != nullptr) vQueueDelete(_play_results);
+            observe_station_started();
+            audio_radio_deinit();
+            // Keep the connection only when the user selected Always On.
+            wifi_setting_release();
+        } else {
+            // The worker still owns the audio pipeline and its result queue.
             ESP_LOGW(TAG, "Radio play worker still active during teardown; preserving result queue");
-            // Do not deinitialize audio or Wi-Fi underneath the worker. Normal
-            // navigation never reaches this branch because request_leave()
-            // waits for the result before popping the Activity.
-            restore_ui_priority();
-            return;
         }
-        audio_radio_deinit();
-        // Keep the connection only when the user selected Always On.
-        wifi_setting_release();
+        if (_last_played >= 0)
+            last_played::save(last_played::Source::Radio, STATIONS[_last_played].id);
         restore_ui_priority();
     }
 
@@ -202,12 +207,28 @@ public:
         if (!_wifi_ok) {
             _status = ui_locale::text(ui_locale::TextId::ConfigureWifiHint);
         }
+        const auto saved_id = last_played::load(last_played::Source::Radio);
+        for (int index = 0; index < STATION_COUNT; ++index) {
+            if (saved_id == STATIONS[index].id) {
+                _current = _focus = index;
+                _show_list = false;
+                break;
+            }
+        }
         draw_all();
     }
 
     void loop() override
     {
         service_play_result();
+        if (returning_from_call) {
+            if (!_play_task) {
+                _switching = false;
+                _status.clear();
+            }
+            return;
+        }
+        const bool station_started = observe_station_started();
         if (_leave_pending && _play_task == nullptr) {
             ActivityManager::instance().pop();
             return;
@@ -216,13 +237,20 @@ public:
         if (_switching && _play_task == nullptr &&
             _current == _switch_target &&
             esp_timer_get_time() - _switch_hint_finished_us >= SWITCH_STATUS_COOLDOWN_US) {
-            if (audio_radio_is_playback_ready()) {
+            if (station_started) {
                 _switching = false;
                 _status.clear();
                 draw_all(epd_mode_t::epd_fast);
                 return;
             }
-            if (state == AUDIO_PLAYBACK_ERROR) {
+            if (state == AUDIO_PLAYBACK_PAUSED) {
+                _switching = false;
+                _status.clear();
+                draw_all();
+                return;
+            }
+            if (state == AUDIO_PLAYBACK_ERROR || state == AUDIO_PLAYBACK_STOPPED ||
+                state == AUDIO_PLAYBACK_FINISHED || state == AUDIO_PLAYBACK_IDLE) {
                 _switching = false;
                 _error_drawn = true;
                 if (_status == ui_locale::text(ui_locale::TextId::SwitchingStation) ||
@@ -256,6 +284,7 @@ public:
         } else if (state != AUDIO_PLAYBACK_ERROR) {
             _error_drawn = false;
         }
+        if (standby_visible) return;
         update_state_if_changed();
         _status_bar.refresh(ui_locale::text(ui_locale::TextId::NetworkRadio));
         _audio_output.refresh();
@@ -359,6 +388,27 @@ public:
         return false;
     }
 
+    MediaPlayer *media_player() override { return this; }
+    bool has_selection() const override { return _current >= 0; }
+    void redraw_player() override { draw_all(); }
+    void media_control(Action action) override
+    {
+        if (action == Action::Previous) previous_station();
+        else if (action == Action::Next) next_station();
+        else toggle_pause();
+    }
+
+    bool connecting() const override { return _switching; }
+    MediaInfo media_info() const override
+    {
+        const int index = (_switching || start_failed) ? _switch_target : _current;
+        if (index < 0) return {};
+        const auto &station = STATIONS[index];
+        const auto source = !strncmp(station.id, "cnr-", 4)
+            ? ui_locale::TextId::CnrSource : ui_locale::TextId::QingtingSource;
+        return {true, station.name, ui_locale::text(source), {}};
+    }
+
     bool on_volume_key(int delta) override {
         adjust_volume(delta);
         return true;
@@ -373,6 +423,7 @@ private:
     int _focus = 0;
     int _scroll = 0;
     int _current = -1;
+    int _last_played = -1;
     int _switch_target = -1;
     int64_t _switch_hint_finished_us = 0;
     QueueHandle_t _play_results = nullptr;
@@ -473,14 +524,25 @@ private:
             case AUDIO_PLAYBACK_PAUSED: return ui_locale::text(ui_locale::TextId::Paused);
             case AUDIO_PLAYBACK_ERROR: return ui_locale::text(ui_locale::TextId::PlaybackFailed);
             case AUDIO_PLAYBACK_STOPPED: return ui_locale::text(ui_locale::TextId::Stopped);
-            default: return ui_locale::text(_wifi_ok ? ui_locale::TextId::SelectStation
-                                                      : ui_locale::TextId::WifiUnavailable);
+            default:
+                return ui_locale::text(!_wifi_ok ? ui_locale::TextId::WifiUnavailable
+                    : _current >= 0 ? ui_locale::TextId::Stopped : ui_locale::TextId::SelectStation);
         }
+    }
+
+    bool observe_station_started()
+    {
+        if (!_switching || _play_task != nullptr || _current < 0 || _current != _switch_target ||
+            !audio_radio_is_playback_ready()) return false;
+        _last_played = _current;
+        return true;
     }
 
     void play_station(int index)
     {
         if (!_wifi_ok || index < 0 || index >= STATION_COUNT) return;
+        ++media_revision;
+        start_failed = false;
         const uint32_t request_id = ++_next_request_id;
         _focus = index;
         ensure_focus_visible();
@@ -503,6 +565,7 @@ private:
     void start_play_worker(int index, uint32_t request_id)
     {
         if (_play_results == nullptr) {
+            start_failed = true;
             _status = ui_locale::text(ui_locale::TextId::RadioWorkerUnavailable);
             _switching = false;
             return;
@@ -514,6 +577,7 @@ private:
                                             job, 11, &_play_task, 0,
                                             RADIO_PLAY_STACK_CAPS) != pdPASS) {
             delete job;
+            start_failed = true;
             _play_task = nullptr;
             _status = ui_locale::text(ui_locale::TextId::RadioWorkerUnavailable);
             _switching = false;
@@ -543,6 +607,7 @@ private:
             ESP_LOGI(TAG, "Playback start submitted station %d/%d: %s", result.index + 1,
                      STATION_COUNT, STATIONS[result.index].name);
         } else if (!superseded) {
+            start_failed = true;
             char message[96] = {};
             snprintf(message, sizeof(message), "%s%s",
                      ui_locale::text(ui_locale::TextId::PlayFailedPrefix),
@@ -593,6 +658,7 @@ private:
 
     void draw_station_status_card(int index, const char *status)
     {
+        if (standby_visible) return;
         const int left = design_x(PANEL_X) + 1;
         const int top = design_y(PANEL_Y) + 1;
         const int width = std::max(1, design_x(PANEL_W) - 2);
@@ -625,14 +691,16 @@ private:
 
     void next_station()
     {
-        int next = _current >= 0 ? (_current + 1) % STATION_COUNT : _focus;
+        const int base = (_switching || start_failed) ? _switch_target : _current;
+        int next = base >= 0 ? (base + 1) % STATION_COUNT : _focus;
         play_station(next);
     }
 
     void previous_station()
     {
-        int previous = _current >= 0
-                           ? (_current - 1 + STATION_COUNT) % STATION_COUNT
+        const int base = (_switching || start_failed) ? _switch_target : _current;
+        int previous = base >= 0
+                           ? (base - 1 + STATION_COUNT) % STATION_COUNT
                            : _focus;
         play_station(previous);
     }
@@ -651,8 +719,9 @@ private:
     {
         if (!_wifi_ok) return;
         if (_switching) return;
-        if (_current < 0) {
-            play_station(_focus);
+        if (start_failed) { play_station(_switch_target); return; }
+        if (_current < 0 || _last_played < 0) {
+            play_station(_current < 0 ? _focus : _current);
             return;
         }
 
@@ -874,6 +943,7 @@ private:
 
     void draw_all(epd_mode_t mode = epd_mode_t::epd_fast)
     {
+        if (standby_visible) return;
         ensure_focus_visible();
         M5.Display.startWrite();
         M5.Display.setEpdMode(mode);

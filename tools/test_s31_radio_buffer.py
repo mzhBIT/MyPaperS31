@@ -43,13 +43,20 @@ esp_gmf_err_t network_http_read_filter(void* handle,void* payload,uint32_t wante
 }
 void reset(){io={};now_us=0;sleeps=delegates=0;refill=256;abort_during_wait=false;
     s_stop=false;s_network_write_enabled=true;s_network_live_primed=false;}
-''' + source[start:end] + r'''
+''' + source[source.index('bool network_http_is_finite('):source.index('int network_http_event(')] + source[start:end] + r'''
 int run(){return network_live_http_read_filter(&io,reinterpret_cast<void*>(1),512,77);}
 int main(){
     reset();assert(run()==13 && s_network_live_primed);
     assert(io.filled>=32768 && sleeps==128 && delegates==1);
     unsigned previous=sleeps;io.filled=8192;assert(run()==13 && sleeps==previous);
     io.filled=0;assert(run()==13 && io.filled>=16384 && sleeps==previous+64);
+    reset();s_network_live_primed=true;io.filled=193;
+    assert(run()==13 && sleeps==64 && io.filled>=16384);
+    io.filled=512;assert(run()==13 && sleeps==64);
+    reset();s_network_live_primed=true;io.filled=16383;s_stop=true;
+    assert(run()==ESP_GMF_IO_ABORT && delegates==0);
+    reset();s_network_live_primed=true;io.filled=193;refill=16384;abort_during_wait=true;
+    assert(run()==ESP_GMF_IO_ABORT && sleeps==1 && delegates==0);
     // Both waits have fixed deadlines even if the source never supplies bytes.
     reset();refill=0;assert(run()==13 && now_us==5000000 && delegates==1);
     now_us=0;sleeps=0;assert(run()==13 && now_us==2500000 && delegates==2);

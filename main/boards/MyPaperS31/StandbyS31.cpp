@@ -1,5 +1,6 @@
 #include "StandbyS31.h"
 #include "KeysS31.h"
+#include "MediaCard.h"
 #include "Pins.h"
 #include "activities/ActivityManager.h"
 #include "audio/audio_radio.h"
@@ -15,6 +16,10 @@
 #include "modem/cellular_network.h"
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "cellular/PhoneCallS31.h"
+#include "audio/S31CallAudio.h"
+#include "cellular/NotificationsS31.h"
+#include "ui/NotificationIcons.h"
+#include "ui/SystemFont.h"
 #include "cellular/CellularWakeS31.h"
 #include "cellular/SmsS31.h"
 #endif
@@ -32,6 +37,7 @@
 #include <freertos/task.h>
 #include <memory>
 #include <cstdio>
+#include <string>
 
 namespace mypaper::board::s31::standby {
 namespace {
@@ -53,6 +59,179 @@ bool shutdown_requested = false;
 uint32_t requested_at = 0, generation = 0;
 constexpr int held_pins[] = {sd_clk, sd_cmd, 20, 21, 22, 23, frontlight_cool, frontlight_warm};
 enum class StandbyImage { None, SystemWallpaper, BookCover };
+
+struct StandbyScreen {
+    static constexpr int panel_width = 1216, panel_height = 684;
+    static constexpr size_t bytes = size_t(panel_width) * panel_height / 2;
+    lgfx::Panel_EPD_2D *panel = static_cast<lgfx::Panel_EPD_2D *>(M5.Display.panel());
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> snapshot{nullptr, heap_caps_free};
+
+    bool capture() {
+        if (snapshot) return true;
+        snapshot.reset(static_cast<uint8_t *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        if (snapshot && panel->copyPhysicalGrayscale4(snapshot.get(), bytes)) return true;
+        snapshot.reset();
+        return false;
+    }
+
+    void restore() {
+        if (!snapshot) return;
+        auto &display = M5.Display;
+        display.startWrite();
+        display.setEpdMode(lgfx::epd_mode_t::epd_quality);
+        display.setDither(false);
+        panel->writePhysicalGrayscale4(snapshot.get(), panel_width, panel_height, display.getRotation());
+        display.display();
+        display.endWrite();
+        display.waitDisplay();
+    }
+
+#if CONFIG_MYPAPER_S31_CELLULAR
+    notifications::Counts shown_notices{};
+    bool snapshot_error = false;
+
+    void refresh_notices() {
+        notifications::save_pending();
+        const auto counts = notifications::counts();
+        if (counts == shown_notices) return;
+        if (!capture()) {
+            if (!snapshot_error) ESP_LOGW(TAG, "standby notice skipped: page snapshot unavailable");
+            snapshot_error = true;
+            return;
+        }
+        auto &display = M5.Display;
+        constexpr int item_width = 124, height = card::notice_height;
+        const int width = item_width * (bool(counts.unread_sms) + bool(counts.missed_calls));
+        const int x = (display.width() - width) / 2;
+        const int cy = display.height() / 3;
+        const int y = cy - height / 2;
+        display.startWrite();
+        display.setEpdMode(lgfx::epd_mode_t::epd_text);
+        display.setDither(false);
+        display.fillRoundRect(x, y, width, height, 10, TFT_WHITE);
+        int item_x = x;
+        const auto draw_item = [&](uint8_t kind, uint16_t count) {
+            const auto label = std::to_string(count);
+            constexpr int pixels = 21, icon_and_gap = 34;
+            const int text_width = system_font::measure(label, pixels);
+            const int left = item_x + (item_width - icon_and_gap - text_width) / 2;
+            notification_icons::draw_icon(display, kind, left + 12, cy);
+            system_font::draw_on_background(display, label, left + icon_and_gap,
+                system_font::centered_y(label, cy, pixels), pixels, TFT_BLACK, TFT_WHITE);
+            item_x += item_width;
+        };
+        if (counts.unread_sms) draw_item(notification_icons::sms, counts.unread_sms);
+        if (counts.missed_calls) draw_item(notification_icons::call, counts.missed_calls);
+        display.display(x, y, width, height);
+        display.endWrite();
+        display.waitDisplay();
+        shown_notices = counts;
+    }
+#endif
+};
+
+#if CONFIG_MYPAPER_S31_CELLULAR
+bool return_after_incoming_call = false;
+#endif
+
+bool enabled = false;
+bool show_lyrics = false;
+struct PlaybackScreen {
+    bool active = false;
+    bool dirty = false;
+    bool duration_known = false;
+    uint32_t displayed_ms = 0;
+    std::string lyric;
+    bool sleep_due = false;
+    bool resume_allowed = false;
+    uint32_t revision = 0;
+    int64_t idle_since = 0;
+    card::State shown = card::State::Playing;
+    MediaInfo info;
+    std::unique_ptr<StandbyScreen> notices;
+    lgfx::epd_mode_t mode{};
+    bool dither = false;
+} media;
+
+void consume_inputs() {
+    auto &manager = ActivityManager::instance();
+    manager.reset_input_context();
+    keys::sync_context(manager.generation());
+    touch_input_cancel_until_release();
+    note_user_activity();
+}
+
+void paint_media(MediaPlayer &player, bool entering) {
+    auto &d = M5.Display;
+    const auto status = card::state(player);
+    const bool changed = entering || media.revision != player.media_revision;
+    if (changed) media.info = player.media_info();
+    uint32_t elapsed = 0, duration = 0;
+    const bool timed = !media.info.radio && audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK;
+    const bool known = timed && duration;
+    const bool sync = show_lyrics && timed && status != card::State::Failed;
+    const auto lyric = sync ? player.lyric_at(elapsed) : std::string_view{};
+    const bool caption = changed || lyric != media.lyric;
+    const bool buttons = changed || media.dirty || media.shown != status;
+    // Align progress with each new line, with a bounded gap during instrumental passages.
+    const bool tick = sync && status == card::State::Playing &&
+                      (elapsed < media.displayed_ms || elapsed - media.displayed_ms >= 5000);
+    if (!caption && !buttons && !tick && media.duration_known == known) return;
+    if (caption) media.lyric = lyric;
+    const bool wallpaper = entering && standby_wallpaper_enabled() &&
+                           standby_wallpaper_prepare(d.width(), d.height());
+    d.startWrite();
+    d.setDither(false);
+    d.setEpdMode(entering || (changed && !media.info.cover.empty()) ?
+        lgfx::epd_mode_t::epd_quality : lgfx::epd_mode_t::epd_text);
+    if (entering && (!wallpaper || !standby_wallpaper_draw(d, d.width(), d.height())))
+        d.fillScreen(TFT_WHITE);
+    if (changed) card::frame(media.info, entering);
+    if (caption) card::caption(media.info, media.lyric);
+    card::progress(media.info.radio, status, elapsed, duration);
+    if (buttons) card::buttons(status);
+    media.displayed_ms = elapsed;
+    if (entering) d.display();
+    else if (caption) d.display(72, card::info_top, 540, buttons ? 276 : 176);
+    else d.display(76, card::controls_top, 532, buttons ? 160 : 60);
+    d.endWrite();
+    if (entering) standby_wallpaper_release();
+    media.resume_allowed = status == card::State::Playing || status == card::State::Connecting;
+    media.shown = status;
+    media.revision = player.media_revision;
+    media.duration_known = known;
+    media.dirty = false;
+}
+
+void enter_media(MediaPlayer &player) {
+    media.active = player.standby_visible = true;
+    media.mode = M5.Display.getEpdMode();
+    media.dither = M5.Display.getDither();
+    media.notices = std::make_unique<StandbyScreen>();
+    frontlight_set_suspended(true);
+    consume_inputs();
+    paint_media(player, true);
+}
+
+void leave_media(MediaPlayer &player, bool redraw, bool restore_light = true) {
+    player.standby_visible = false;
+    M5.Display.waitDisplay();
+    M5.Display.setEpdMode(media.mode);
+    M5.Display.setDither(media.dither);
+    media = {};
+    consume_inputs();
+    if (restore_light) frontlight_set_suspended(false);
+    if (redraw) player.redraw_player();
+}
+
+bool try_media_entry(Activity &activity, bool manual) {
+    if (!manual || !enabled || audio_radio_get_state() != AUDIO_PLAYBACK_PLAYING) return false;
+    auto *player = activity.media_player();
+    if (!player || !player->has_selection() || player->connecting() || player->start_failed) return false;
+    pending = false;
+    enter_media(*player);
+    return true;
+}
 
 StandbyImage prepare_standby_image(const Activity &activity, bool shutting_down, int width, int height) {
     // A suspended/background reader must not affect another application's standby.
@@ -153,9 +332,12 @@ bool probe_sms_in_standby(uint32_t &revision)
 }
 
 #if CONFIG_MYPAPER_S31_CELLULAR_STANDBY_ACTIVE_TEST
-void wait_for_active_cellular()
+void wait_for_active_cellular(StandbyScreen &screen)
 {
-    while (!phone::busy() && !local_wake_pending()) vTaskDelay(pdMS_TO_TICKS(20));
+    while (!phone::busy() && !local_wake_pending()) {
+        screen.refresh_notices();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 }
 #endif
 
@@ -183,7 +365,8 @@ bool check_cellular_wake(uint32_t &sms_before) {
 }
 #endif
 
-esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before) {
+esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
+                            [[maybe_unused]] StandbyScreen &screen) {
     const auto irq = static_cast<gpio_num_t>(io_interrupt);
     if (!esp_sleep_is_valid_wakeup_gpio(irq)) return ESP_ERR_NOT_SUPPORTED;
     gpio_config_t config{};
@@ -205,6 +388,8 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before)
 #endif
     for (;;) {
 #if CONFIG_MYPAPER_S31_CELLULAR
+        if (cellular && phone::busy()) return ESP_OK;
+        screen.refresh_notices();
         if (cellular) {
             if (esp_timer_get_time() >= next_sms_check) {
                 if (probe_sms_in_standby(sms_before)) return ESP_OK;
@@ -306,6 +491,9 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before)
 void init() {
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        uint8_t value = 0;
+        enabled = nvs_get_u8(handle, "media", &value) == ESP_OK && value == 1;
+        show_lyrics = nvs_get_u8(handle, "lyrics", &value) == ESP_OK && value == 1;
         uint8_t minutes = 0;
         if (nvs_get_u8(handle, NVS_AUTO_MINUTES, &minutes) == ESP_OK && valid_timeout(minutes))
             idle_minutes = minutes;
@@ -334,6 +522,97 @@ esp_err_t set_auto_standby_minutes(uint8_t minutes) {
 
 void note_user_activity() { last_activity_us = esp_timer_get_time(); }
 
+bool playback_enabled() { return enabled; }
+bool lyrics_enabled() { return show_lyrics; }
+
+static esp_err_t save_flag(const char *key, bool &setting, bool value) {
+    if (value == setting) return ESP_OK;
+    nvs_handle_t handle;
+    auto result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u8(handle, key, value);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    if (result == ESP_OK) setting = value;
+    return result;
+}
+
+esp_err_t set_playback_enabled(bool value) { return save_flag("media", enabled, value); }
+esp_err_t set_lyrics_enabled(bool value) { return save_flag("lyrics", show_lyrics, value); }
+
+bool playing_standby() { return media.active; }
+
+void handle_media_tap(int x, int y) {
+    auto *activity = ActivityManager::instance().current();
+    auto *player = activity ? activity->media_player() : nullptr;
+    MediaPlayer::Action action;
+    if (!player || !player->standby_visible || shutdown_requested || !card::hit(x,y,action)) return;
+    if (player->connecting() && action == MediaPlayer::Action::Toggle) return;
+    player->media_control(action);
+    const auto status = card::state(*player);
+    media.resume_allowed = status == card::State::Playing || status == card::State::Connecting;
+    media.dirty = true;
+    media.idle_since = 0;
+}
+
+void interrupt_for_call() {
+    if (!media.active) return;
+    auto *player = ActivityManager::instance().current()->media_player();
+    if (!player) return;
+    player->returning_from_call = true;
+    player->resume_after_call = media.resume_allowed;
+    if (audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING && !player->connecting())
+        audio_radio_pause();
+    pending = shutdown_requested = false;
+    leave_media(*player, false);
+}
+
+// Runs after the foreground loop has drained worker results. No Activity pointer
+// survives a stack change, including leaving the call screen via Home.
+bool service_media() {
+    auto &manager = ActivityManager::instance();
+    auto *activity = manager.current();
+    auto *player = activity ? activity->media_player() : nullptr;
+    if (!player) return false;
+#if CONFIG_MYPAPER_S31_CELLULAR
+    if (player->returning_from_call) {
+        const auto call = phone::snapshot();
+        if (call.phase != phone::Phase::Idle || !activity->can_standby() ||
+            manager.is_blocked() || M5.Display.displayBusy() || player->connecting()) return false;
+        if (s31_call_audio::ringtone_playing()) s31_call_audio::stop_ringtone();
+        player->returning_from_call = false;
+        if (player->resume_after_call &&
+            audio_radio_get_state() != AUDIO_PLAYBACK_PLAYING)
+            player->media_control(MediaPlayer::Action::Toggle);
+        if (call.missed) enter_media(*player);
+        else player->redraw_player();
+        return true;
+    }
+#endif
+    if (!media.active) return false;
+    if (pending && !shutdown_requested) {
+        pending = false;
+        leave_media(*player, true);
+        return true;
+    }
+    const auto status = card::state(*player);
+    const auto now = esp_timer_get_time();
+    if (status == card::State::Playing || status == card::State::Connecting)
+        media.idle_since = 0;
+    else if (!media.idle_since || status != media.shown)
+        media.idle_since = now;
+    const bool expired = media.idle_since && now - media.idle_since >= US_PER_MINUTE;
+    media.sleep_due = expired || shutdown_requested;
+    if (media.sleep_due) return false;
+    if (!M5.Display.displayBusy()) {
+        paint_media(*player, false);
+#if CONFIG_MYPAPER_S31_CELLULAR
+        if (!M5.Display.displayBusy()) media.notices->refresh_notices();
+#endif
+    }
+    return false;
+}
+
 void request() {
     if (shutdown_requested) return;
     if (pending) { pending = false; ESP_LOGI(TAG, "pending standby cancelled"); return; }
@@ -349,7 +628,19 @@ void request_shutdown() {
     ESP_LOGW(TAG, "shutdown requested; waiting for safe I/O boundary");
 }
 bool service() {
-    const bool automatic = !pending;
+    if (service_media()) return true;
+    if (media.active && !media.sleep_due) return false;
+    bool missed_call_return = false;
+#if CONFIG_MYPAPER_S31_CELLULAR
+    if (return_after_incoming_call) {
+        const auto call = phone::snapshot();
+        if (call.phase == phone::Phase::Idle) {
+            missed_call_return = call.missed;
+            return_after_incoming_call = call.missed;
+        }
+    }
+#endif
+    const bool automatic = !pending && !missed_call_return && !media.sleep_due;
     if (countdown::alert_active()) {
         if (automatic) note_user_activity();
         else countdown::silence();
@@ -364,7 +655,7 @@ bool service() {
         if (esp_timer_get_time() - last_activity_us < idle_minutes * US_PER_MINUTE) return false;
     }
     auto& manager = ActivityManager::instance();
-    if (!automatic && (manager.generation() != generation || uint32_t(lgfx::millis()-requested_at) > 15000)) {
+    if (!media.active && pending && (manager.generation() != generation || uint32_t(lgfx::millis()-requested_at) > 15000)) {
         pending = false;
         shutdown_requested = false;
         ESP_LOGW(TAG, "power action cancelled: activity changed or background remained busy");
@@ -372,6 +663,7 @@ bool service() {
     }
 #if CONFIG_MYPAPER_S31_CELLULAR
     if (phone::busy()) {
+        if (media.active) return false;
         if (automatic) note_user_activity();
         else phone::hangup();
         return false;
@@ -382,12 +674,29 @@ bool service() {
         || wifi_setting_background_busy() || network_time_busy()) return false;
     auto* activity = manager.current();
     if (!activity) { pending = false; return false; }
+    if (!media.active && try_media_entry(*activity, pending && !shutdown_requested)) return true;
     if (!network_time_try_pause()) return false;
     struct TimeResume { ~TimeResume() { network_time_resume(); } } time_resume;
+    // Keep the light off throughout the transition, including any redraw.
+    struct MediaTransition {
+        bool active;
+        ~MediaTransition() { if (active) frontlight_set_suspended(false); }
+    } transition{media.active};
+    if (transition.active) {
+        leave_media(*activity->media_player(), false, false);
+    }
     const bool shutting_down = shutdown_requested;
     pending = shutdown_requested = false;
+#if CONFIG_MYPAPER_S31_CELLULAR
+    return_after_incoming_call = false;
+#endif
     if (automatic) ESP_LOGI(TAG, "automatic standby after %u idle minutes", unsigned(idle_minutes));
-    if (!activity->prepare_standby()) {
+    const bool prepared = activity->prepare_standby();
+    if (transition.active) {
+        activity->media_player()->redraw_player();
+        M5.Display.waitDisplay();
+    }
+    if (!prepared) {
         ESP_LOGW(TAG, "power action cancelled: application I/O could not be stopped safely");
         return true; // Keep Wi-Fi/netif alive for the unfinished application.
     }
@@ -424,6 +733,7 @@ bool service() {
     bool keep_cellular = false;
     uint32_t sms_before = 0;
 #if CONFIG_MYPAPER_S31_CELLULAR
+    const auto call_revision = phone::snapshot().revision;
     sms_before = sms::received_revision();
     keep_cellular = !shutting_down && cellular_wake::requested_for_standby();
 #endif
@@ -431,10 +741,7 @@ bool service() {
     esp_err_t ret = keep_cellular ? ESP_OK : cellular_network_suspend();
     if (ret == ESP_OK && wifi_enabled) ret = wifi_setting_deinit(false);
     if (ret == ESP_OK && bluetooth_enabled) ret = bluetooth_radio_set_enabled(false);
-    using Buffer = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>;
-    Buffer snapshot(nullptr, heap_caps_free);
-    auto* panel = static_cast<lgfx::Panel_EPD_2D*>(M5.Display.panel());
-    constexpr size_t bytes = 1216u * 684u / 2;
+    StandbyScreen screen;
     const auto old_mode = M5.Display.getEpdMode();
     const bool old_dither = M5.Display.getDither();
     bool wallpaper_shown = false;
@@ -442,8 +749,7 @@ bool service() {
         ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height())
         : StandbyImage::None;
     if (image != StandbyImage::None) {
-        snapshot.reset(static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
-        if (snapshot && panel->copyPhysicalGrayscale4(snapshot.get(), bytes)) {
+        if (screen.capture()) {
             M5.Display.startWrite();
             M5.Display.setEpdMode(lgfx::epd_mode_t::epd_quality);
             M5.Display.setDither(false);
@@ -454,7 +760,6 @@ bool service() {
             M5.Display.endWrite();
             M5.Display.waitDisplay();
         } else {
-            snapshot.reset();
             ESP_LOGW(TAG, "wallpaper skipped: page snapshot unavailable");
         }
     }
@@ -463,7 +768,7 @@ bool service() {
     if (ret == ESP_OK && shutting_down) {
         countdown::reset();
         frontlight_set_suspended(true);
-        snapshot.reset(); // No return to the old activity after closing apps.
+        screen.snapshot.reset(); // No return to the old activity after closing apps.
         manager.close_apps_for_shutdown(); // Save local progress and reading time.
         M5.Display.waitDisplay();
         ret = cut_power();
@@ -488,28 +793,25 @@ bool service() {
 #if CONFIG_MYPAPER_S31_CELLULAR_STANDBY_ACTIVE_TEST
         if (keep_cellular) {
             ESP_LOGI(TAG, "enter active cellular standby test: normal modem polling, frontlight=off");
-            wait_for_active_cellular();
+            wait_for_active_cellular(screen);
         } else
 #endif
         {
             ESP_LOGI(TAG, "enter light sleep wallpaper=%d source=%s frontlight=off nt26_wake=%d",
                 wallpaper_shown, wallpaper_shown ? (image == StandbyImage::BookCover ? "book-cover" : "system") : "none",
                 keep_cellular);
-            ret = sleep_until_power(keep_cellular, sms_before);
+            ret = sleep_until_power(keep_cellular, sms_before, screen);
         }
     }
 #if CONFIG_MYPAPER_S31_CELLULAR
-    if (keep_cellular) cellular_wake::unpark();
-#endif
-    if (snapshot) {
-        M5.Display.startWrite();
-        M5.Display.setEpdMode(lgfx::epd_mode_t::epd_quality);
-        M5.Display.setDither(false);
-        panel->writePhysicalGrayscale4(snapshot.get(), 1216, 684, M5.Display.getRotation());
-        M5.Display.display();
-        M5.Display.endWrite();
-        M5.Display.waitDisplay();
+    if (keep_cellular) {
+        const auto call = phone::snapshot();
+        return_after_incoming_call = ret == ESP_OK && call.revision != call_revision &&
+            call.incoming && (call.phase != phone::Phase::Idle || call.missed);
+        cellular_wake::unpark();
     }
+#endif
+    screen.restore();
     M5.Display.setEpdMode(old_mode);
     M5.Display.setDither(old_dither);
     frontlight_set_suspended(false);

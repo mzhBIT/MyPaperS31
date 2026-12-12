@@ -1,4 +1,5 @@
 #include "PhoneCallS31.h"
+#include "NotificationsS31.h"
 
 #include "audio/S31CallAudio.h"
 #include "audio/phone_ringtone.h"
@@ -35,7 +36,7 @@ size_t tones_pending = 0;
 int volume_requested = -1, volume_confirmed = 70;
 std::atomic<bool> cancel_requested{false};
 std::atomic<bool> ring_hint{false};
-bool answer_requested = false;
+bool answer_requested = false, incoming_responded = false;
 Record outgoing;
 int64_t request_us = 0;
 
@@ -135,7 +136,7 @@ void poll_incoming(UartEthModem *modem, uint32_t timeout_ms)
     outgoing.timestamp = std::time(nullptr);
     outgoing.incoming = true;
     cancel_requested.store(false);
-    answer_requested = false;
+    answer_requested = incoming_responded = false;
     call.dialed = call.seen = true;
     call.next_poll = esp_timer_get_time() + poll_us;
     current = {Phase::Incoming, Result::None, 0, current.revision + 1};
@@ -146,9 +147,12 @@ void poll_incoming(UartEthModem *modem, uint32_t timeout_ms)
              query_ms_elapsed, hinted);
 }
 
-void publish(Phase phase, Result result = Result::None) {
+void publish(Phase phase, Result result = Result::None, bool remote_ended = false) {
     std::lock_guard<std::mutex> lock(snapshot_mutex);
     if (current.phase == phase && current.result == result) return;
+    current.missed = phase == Phase::Idle && remote_ended && current.phase == Phase::Incoming &&
+                     !incoming_responded && !current.connected_us;
+    if (current.missed) notifications::add_missed_call();
     if (phase == Phase::Active && !current.connected_us) current.connected_us = esp_timer_get_time();
     current.phase = phase;
     if (phase != Phase::Active) {
@@ -176,7 +180,7 @@ void append_record(const Record &record) {
     if (written < 0 || closed != 0) ESP_LOGW(tag, "call history write failed");
 }
 
-void finish(Result result) {
+void finish(Result result, bool remote_ended = false) {
     int64_t connected;
     {
         std::lock_guard<std::mutex> lock(snapshot_mutex);
@@ -193,7 +197,7 @@ void finish(Result result) {
     }
     call = {};
     ESP_LOGI(tag, "call completed result=%d", int(result));
-    publish(Phase::Idle, result);
+    publish(Phase::Idle, result, remote_ended);
 }
 
 void end_call(UartEthModem &modem, Result result) {
@@ -262,7 +266,8 @@ void prepare(UartEthModem &modem) {
 void poll(UartEthModem &modem) {
     std::string response;
     if (send(modem, "AT+CLCC", response, query_ms) != ESP_OK) {
-        if (++call.failures >= 3) end_call(modem, Result::NetworkLost);
+        if (contains(response, "NO CARRIER")) finish(Result::Ended, true);
+        else if (++call.failures >= 3) end_call(modem, Result::NetworkLost);
         return;
     }
     call.failures = 0;
@@ -290,7 +295,7 @@ void poll(UartEthModem &modem) {
         return;
     }
     if (call.seen && (contains(response, "NO CARRIER") || ++call.empty_polls >= 2)) {
-        finish(Result::Ended);
+        finish(Result::Ended, true);
     } else if (!call.seen && esp_timer_get_time() - call.started_us >= setup_us) {
         end_call(modem, call.ims ? Result::DialFailed : Result::NoVolte);
     }
@@ -462,6 +467,7 @@ Result dial(std::string_view number) {
 void hangup() {
     std::lock_guard<std::mutex> lock(snapshot_mutex);
     if (current.phase != Phase::Idle) {
+        if (current.incoming) incoming_responded = true;
         cancel_requested.store(true);
         set_incoming_alert_locked(false);
         tones_pending = 0;
@@ -507,7 +513,7 @@ bool answer()
 {
     std::lock_guard<std::mutex> lock(snapshot_mutex);
     if (current.phase != Phase::Incoming || cancel_requested.load()) return false;
-    answer_requested = true;
+    answer_requested = incoming_responded = true;
     current.phase = Phase::Answering;
     current.result = Result::None;
     set_incoming_alert_locked(false);

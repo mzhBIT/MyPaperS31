@@ -31,6 +31,9 @@
 #include "boards/MyPaperS31/KeysS31.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/StandbyS31.h"
+#if CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/NotificationsS31.h"
+#endif
 #endif
 
 extern void launch_home();
@@ -61,6 +64,9 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "S31 full application: shared P4 home/activities/refresh policies");
 #endif
     init_nvs();
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+    mypaper::board::s31::notifications::init();
+#endif
     control_center_load_preferences();
     mypaper::board::log_profile();
 
@@ -224,6 +230,13 @@ extern "C" void app_main(void)
                     act = am.current();
                     if (!act) break;
 
+#if CONFIG_IDF_TARGET_ESP32S31
+                    if (mypaper::board::s31::standby::playing_standby()) {
+                        if (event.type == TouchEventType::Tap)
+                            mypaper::board::s31::standby::handle_media_tap(event.x, event.y);
+                        continue;
+                    }
+#endif
                     if (control_center_handle_touch(event)) break;
 
                     if (event.type == TouchEventType::Back) {
@@ -238,7 +251,10 @@ extern "C" void app_main(void)
                     if (act->on_touch(event)) break;
                 }
 
-                control_center_service();
+#if CONFIG_IDF_TARGET_ESP32S31
+                if (!mypaper::board::s31::standby::playing_standby())
+#endif
+                    control_center_service();
 #if CONFIG_IDF_TARGET_ESP32S31
                 bluetooth_audio_service();
 #endif
@@ -263,6 +279,9 @@ extern "C" void app_main(void)
         const bool input_active = dispatched_touch || touch_input_needs_fast_poll();
 #if CONFIG_IDF_TARGET_ESP32S31
         if (input_active) mypaper::board::s31::standby::note_user_activity();
+#if CONFIG_MYPAPER_S31_CELLULAR
+        if (!input_active && !M5.Display.displayBusy()) mypaper::board::s31::notifications::save_pending();
+#endif
         if (mypaper::board::s31::standby::service()) {
             mypaper::board::s31::standby::note_user_activity();
             continue;

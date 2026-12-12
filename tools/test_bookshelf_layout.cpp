@@ -1,4 +1,5 @@
 #include "ui/BookshelfLayout.h"
+#include "ui/ReadingNavigationLayout.h"
 #include "ui/pico_shelf_icons.h"
 
 namespace b = bookshelf_layout;
@@ -29,7 +30,12 @@ static_assert(!b::previous.contains(342,1053) && !b::next.contains(342,1053));
 static_assert(sizeof(pico_shelf_icons::house)==2592);
 static_assert(sizeof(pico_shelf_icons::library_big)==2592);
 static_assert(sizeof(pico_shelf_icons::folder_open)==2592);
-static_assert(sizeof(pico_shelf_icons::sliders_horizontal)==2592);
+namespace nav = reading_navigation_layout;
+static_assert(nav::strip.count == 3);
+static_assert(nav::tab_at(0, nav::top) == 0 && nav::tab_at(227, nav::top) == 0);
+static_assert(nav::tab_at(228, nav::top) == 1 && nav::tab_at(455, nav::top) == 1);
+static_assert(nav::tab_at(456, nav::top) == 2 && nav::tab_at(683, 1215) == 2);
+static_assert(nav::tab_at(683, nav::top - 1) == -1 && nav::tab_at(684, nav::top) == -1);
 static_assert(b::ui_font_pixels(17,24)==19);
 static_assert(b::ui_font_pixels(17,28)==22);
 static_assert(b::ui_font_pixels(20,28)==26);

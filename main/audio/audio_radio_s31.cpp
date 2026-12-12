@@ -103,7 +103,7 @@ constexpr size_t NETWORK_HTTP_BUFFER_BYTES = 128 * 1024;
 constexpr uint32_t LIVE_HTTP_PREROLL_BYTES = 32 * 1024;
 constexpr uint32_t LIVE_HTTP_REBUFFER_BYTES = 16 * 1024;
 constexpr int LIVE_HTTP_OPEN_TIMEOUT_MS = 12000;
-constexpr int LIVE_HTTP_READ_TIMEOUT_MS = 8000;
+constexpr int LIVE_HTTP_READ_TIMEOUT_MS = 3000;
 // The BT/PA rail is switched on when the backend initializes, so the module
 // still has to boot before it accepts AT commands.  200 ms was demonstrably
 // too short (AT+RX=2 went unanswered); the reference board leaves the rail on
@@ -1226,17 +1226,18 @@ esp_gmf_err_t network_live_http_read_filter(esp_gmf_io_handle_t handle, void *pa
     // for a live-stream threshold on a small finite file or HLS playlist.
     uint32_t filled = 0;
     esp_gmf_io_get_db_filled_size(handle, &filled);
-    if (!network_http_is_finite(*io) && (!s_network_live_primed || filled == 0)) {
+    if (!network_http_is_finite(*io) && (!s_network_live_primed || filled < wanted)) {
         const bool startup = !s_network_live_primed;
         const uint32_t requested = startup ? LIVE_HTTP_PREROLL_BYTES : LIVE_HTTP_REBUFFER_BYTES;
         const uint32_t capacity = uint32_t(io->io_cfg.buffer_cfg.buffer_size);
-        const uint32_t target = requested < capacity/2 ? requested : capacity/2;
+        const uint32_t desired = wanted > requested ? wanted : requested;
+        const uint32_t target = desired < capacity/2 ? desired : capacity/2;
         const uint32_t limit_ms = startup ? 5000 : 2500;
         const int64_t begin = esp_timer_get_time();
-        while (filled < target) {
+        for (;;) {
             if (s_stop.load() || !s_network_write_enabled.load() || io->_is_abort)
                 return static_cast<esp_gmf_err_t>(ESP_GMF_IO_ABORT);
-            if (io->_is_done || uint64_t(esp_timer_get_time()-begin) >= uint64_t(limit_ms)*1000)
+            if (filled >= target || io->_is_done || uint64_t(esp_timer_get_time()-begin) >= uint64_t(limit_ms)*1000)
                 break;
             // The producer continues filling the existing compressed-data
             // ring while the consumer sleeps. Check cancellation every 20 ms.
@@ -1248,6 +1249,8 @@ esp_gmf_err_t network_live_http_read_filter(esp_gmf_io_handle_t handle, void *pa
                  startup ? "startup" : "rebuffer", unsigned(filled), unsigned(target),
                  unsigned((esp_timer_get_time()-begin)/1000), unsigned(filled>=target));
     }
+    if (s_stop.load() || !s_network_write_enabled.load() || io->_is_abort)
+        return static_cast<esp_gmf_err_t>(ESP_GMF_IO_ABORT);
     return network_http_read_filter(handle, payload, wanted, ticks);
 }
 
@@ -1549,6 +1552,8 @@ bool stop_network_locked()
     if (esp_audio_simple_player_destroy(s_network_player) != ESP_GMF_ERR_OK) return false;
     s_network_player = nullptr;
     s_network_live_http.store(nullptr); // All source tasks have now been joined.
+    s_network_live_primed = false;
+    s_network_live_preview.store(false);
     s_input_read_filter = nullptr;
     // ASP unregisters the shared decoder registry when its last player dies.
     s_decoders_registered = false;
@@ -1924,7 +1929,11 @@ esp_err_t audio_radio_play(const char *url)
     if (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output())
         usb_audio_output_wait_connected(1500);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_call_audio.load() || s_bt_switching.load()) {
+    if (s_call_audio.load() || s_bt_switching.load()
+#if CONFIG_MYPAPER_S31_CELLULAR
+        || pins::phone::busy()
+#endif
+    ) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_STATE;
     }
@@ -2084,7 +2093,9 @@ esp_err_t audio_radio_pause(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const int state = s_state.load();
     esp_err_t result = ESP_ERR_INVALID_STATE;
-    if (state == AUDIO_PLAYBACK_PAUSED) result = ESP_OK;
+    // A ringing call may already own the shared file decoder.
+    if (s_ringtone_playback.load()) result = ESP_ERR_INVALID_STATE;
+    else if (state == AUDIO_PLAYBACK_PAUSED) result = ESP_OK;
     else if (state == AUDIO_PLAYBACK_PLAYING) {
         if (s_network_player) result = esp_audio_simple_player_pause(s_network_player) == ESP_GMF_ERR_OK ? ESP_OK : ESP_FAIL;
         else if (s_worker) { s_pause.store(true); result = ESP_OK; }
@@ -2716,6 +2727,8 @@ esp_err_t play_ringtone(const char *path)
     }
     return play_file(path, true);
 }
+
+bool ringtone_playing() { return s_ringtone_playback.load(); }
 
 void stop_ringtone()
 {

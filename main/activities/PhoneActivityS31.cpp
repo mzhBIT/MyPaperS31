@@ -1,9 +1,11 @@
 #include "activities/PhoneActivity.h"
 
 #include "activities/ActivityManager.h"
+#include "boards/MyPaperS31/StandbyS31.h"
 #include "activities/StatusBarActivity.h"
 #include "activities/TextInputActivity.h"
 #include "boards/MyPaperS31/cellular/PhoneCallS31.h"
+#include "boards/MyPaperS31/cellular/NotificationsS31.h"
 #include "modem/cellular_network.h"
 #include "time/time_basis.h"
 #include "ui/BottomTabBar.h"
@@ -17,6 +19,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <utility>
 #include <vector>
@@ -48,6 +51,30 @@ enum class View { Dial, Contacts, History, Contact };
 enum class Exit { None, Back, Home };
 
 struct Contact { std::string name, number; };
+
+std::string_view mainland_mobile(std::string_view number)
+{
+    if (number.size() == 14 && number.substr(0, 3) == "+86") number.remove_prefix(3);
+    else if (number.size() == 15 && number.substr(0, 4) == "0086") number.remove_prefix(4);
+    else if (number.size() == 13 && number.substr(0, 2) == "86") number.remove_prefix(2);
+    if (number.size() != 11 || number.front() != '1' ||
+        number.find_first_not_of("0123456789") != std::string_view::npos) return {};
+    return number;
+}
+
+const char *caller_label(const std::vector<Contact> &contacts, const char *number)
+{
+    const std::string_view raw(number);
+    if (raw.empty() || raw == "?") return text(TextId::UnknownCaller);
+    const auto mobile = mainland_mobile(raw);
+    const char *fallback = number;
+    for (const auto &contact : contacts) {
+        if (contact.number == raw) return contact.name.c_str();
+        if (fallback == number && !mobile.empty() && mainland_mobile(contact.number) == mobile)
+            fallback = contact.name.c_str();
+    }
+    return fallback;
+}
 
 bool valid_name(const std::string &name)
 {
@@ -160,8 +187,9 @@ public:
     void on_create() override
     {
         _snapshot = phone::snapshot();
+        _contacts = load_contacts();
         if (!_auto_open) {
-            _contacts = load_contacts();
+            mypaper::board::s31::notifications::clear_missed_calls();
             _records = phone::history();
         }
     }
@@ -508,7 +536,7 @@ private:
             M5.Display.fillRect(pad, y, w - 2 * pad, h, TFT_WHITE);
         }
         const std::string number = in_call() && _snapshot.incoming
-            ? (_snapshot.caller[0] ? _snapshot.caller : text(TextId::UnknownCaller))
+            ? caller_label(_contacts, _snapshot.caller)
             : (_number.empty() ? text(TextId::EnterNumber) : _number);
         center(number, w / 2, y + h / 2, w - 2 * pad);
         if (partial) {
@@ -636,7 +664,7 @@ private:
                                    time_basis_format_utc(entry.timestamp, when, sizeof(when), nullptr);
                 const std::string detail = std::string(valid ? when : text(TextId::TimeUnknown)) +
                     "   " + duration_text(entry.duration);
-                list_row(w, y, entry.number[0] ? entry.number : text(TextId::UnknownCaller), detail, &entry);
+                list_row(w, y, caller_label(_contacts, entry.number), detail, &entry);
             }
         }
         if (size == 0) center(text(contacts ? TextId::PhoneNoContacts : TextId::NoCallHistory),
@@ -694,6 +722,7 @@ bool service_s31_incoming_call()
         if (!manager.has_overlay()) return false;
         manager.dismiss_overlay(true);
     } else {
+        mypaper::board::s31::standby::interrupt_for_call();
         manager.push(new PhoneActivityS31(true));
     }
     return true;

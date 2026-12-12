@@ -5,6 +5,7 @@
 #include "activities/TextInputActivity.h"
 #include "modem/ml307_sms.h"
 #if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+#include "boards/MyPaperS31/cellular/NotificationsS31.h"
 #include "boards/MyPaperS31/cellular/SmsArchiveS31.h"
 #include "boards/MyPaperS31/cellular/SmsS31.h"
 #endif
@@ -612,11 +613,8 @@ public:
             const int index = _page * ROW_COUNT + slot;
             if (index >= 0 && index < static_cast<int>(_conversations.size())) {
                 _detail = index;
-                auto &conversation = _conversations[static_cast<size_t>(index)];
                 _selected_message = -1;
-                for (size_t message_index : conversation.messages) {
-                    _messages[message_index].unread = false;
-                }
+                mark_thread_read();
                 rebuild_bubbles();
                 _thread_scroll = max_thread_scroll();
                 draw_page("");
@@ -676,6 +674,18 @@ private:
     bool _mailbox_current = false;
     WorkKind _work = WorkKind::CachedList;
 
+    void mark_thread_read()
+    {
+        if (_detail < 0 || _detail >= static_cast<int>(_conversations.size())) return;
+        auto &conversation = _conversations[static_cast<size_t>(_detail)];
+        if (!conversation.unread) return;
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+        mypaper::board::s31::notifications::read_sms(_messages, conversation.messages);
+#endif
+        for (size_t index : conversation.messages) _messages[index].unread = false;
+        conversation.unread = false;
+    }
+
     void handle_result(const WorkResult &result)
     {
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -710,6 +720,9 @@ private:
                           if (a.sort_key != b.sort_key) return a.sort_key < b.sort_key;
                           return a.index < b.index;
                       });
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+            mypaper::board::s31::notifications::restore_sms_flags(_messages, _mailbox_current);
+#endif
             rebuild_conversations();
             if (!open_key.empty()) {
                 auto found = std::find_if(_conversations.begin(), _conversations.end(),
@@ -719,7 +732,10 @@ private:
             }
             _selected_message = -1;
             rebuild_bubbles();
-            if (was_at_bottom) _thread_scroll = max_thread_scroll();
+            if (was_at_bottom) {
+                _thread_scroll = max_thread_scroll();
+                mark_thread_read();
+            }
             else _thread_scroll = std::min(_thread_scroll, max_thread_scroll());
             const int pages = std::max(1, static_cast<int>(
                 (_conversations.size() + ROW_COUNT - 1) / ROW_COUNT));
@@ -906,6 +922,7 @@ private:
                                               _thread_scroll + delta * step));
         if (target == _thread_scroll) return;
         _thread_scroll = target;
+        if (target == max_thread_scroll()) mark_thread_read();
         draw_page("");
     }
 

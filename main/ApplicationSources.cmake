@@ -59,6 +59,7 @@ set(srcs
     "audio/audio_file_formats.cpp"
     "audio/embedded_cover.cpp"
     "audio/embedded_lyrics.cpp"
+    "audio/last_played.cpp"
     "audio/m5_i2c_codec_ctrl.cpp"
     "audio/usb_audio_output.c"
     "audio/audio_radio.c"

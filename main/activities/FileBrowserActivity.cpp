@@ -10,7 +10,6 @@
 #include "ui/BookshelfLayout.h"
 #include "ui/BookshelfFontFit.h"
 #include "activities/BookshelfActivity.h"
-#include "activities/SettingActivity.h"
 #include "activities/TransferActivity.h"
 #include "activities/WifiTransferActivity.h"
 #include "time/time_basis.h"
@@ -192,7 +191,7 @@ static uint32_t g_status_draw_ms=0;
 static uint32_t g_status_network=0;
 static bool g_status_charging=false;
 static void draw_status() {
-    g_status_network=shelf_status_bar::network_state();
+    g_status_network=shelf_status_bar::indicator_state();
     g_status_clock=shelf_status_bar::draw(g_status_network);
     g_status_charging=battery_status::charging();
     g_status_draw_ms=lgfx::millis();
@@ -426,7 +425,7 @@ public:
         m_status_check_ms=now;
         if(uint32_t(now-g_status_draw_ms)<60000 && g_status_clock==status_clock::text() &&
            g_status_charging==battery_status::charging() &&
-           g_status_network==shelf_status_bar::network_state()) return;
+           g_status_network==shelf_status_bar::indicator_state()) return;
         const auto previous=M5.Display.getEpdMode();
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
@@ -839,7 +838,6 @@ public:
                 if(tab==0) {
                     launch_reading_home();
                 } else if(tab==1) switch_to_bookshelf();
-                else if(tab==3) switch_to_reading_settings();
                 return true;
             }
             if(home_view()) {

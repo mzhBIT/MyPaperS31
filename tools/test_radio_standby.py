@@ -29,6 +29,7 @@ def function(path, signature):
 
 program = r'''
 #include "activities/ActivityManager.h"
+#include "activities/MediaPlayer.h"
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -64,7 +65,13 @@ void audio_radio_deinit(){
 '''
 program += function('main/audio/audio_radio_s31.cpp', 'esp_err_t audio_radio_stop(void)')
 program += r'''
-struct RadioPage : Activity {
+struct RadioPage : Activity, MediaPlayer {
+    MediaPlayer *media_player() override { return this; }
+    bool has_selection() const override { return true; }
+    bool connecting() const override { return _switching; }
+    MediaInfo media_info() const override { return {}; }
+    void media_control(Action) override {}
+    void redraw_player() override {}
     void* _play_task=nullptr;
     bool _switching=true, _error_drawn=true;
     int _queued_station=3, _queued_request_id=5;
@@ -76,9 +83,19 @@ struct RadioPage : Activity {
 program += function('main/activities/RadioActivity.cpp', 'bool prepare_standby() override')
 program += r'''
 };
-struct {struct {bool displayBusy(){return false;}} Display;} M5;
+struct {struct {bool displayBusy(){return false;} void waitDisplay(){}} Display;} M5;
 bool touch_input_needs_fast_poll(){return false;}
 bool wifi_setting_background_busy(){return false;}
+bool control_center_radio_busy(){return false;}
+using bluetooth_audio_mode_t = int;
+constexpr bluetooth_audio_mode_t BLUETOOTH_AUDIO_LOCAL = 0;
+bluetooth_audio_mode_t bluetooth_audio_mode(){return BLUETOOTH_AUDIO_LOCAL;}
+bool bluetooth_radio_is_enabled(){return false;}
+esp_err_t bluetooth_radio_set_enabled(bool){return ESP_OK;}
+esp_err_t bluetooth_audio_set_mode(bluetooth_audio_mode_t){return ESP_OK;}
+constexpr int pdPASS = 1;
+int xTaskCreate(void (*)(void*), const char*, int, void*, int, void*){return pdPASS;}
+void vTaskDelete(void*){}
 bool network_time_busy(){return false;}
 bool network_time_try_pause(){return true;}
 void network_time_resume(){}
@@ -97,6 +114,23 @@ int wifi_setting_deinit(bool){
     assert(!http_alive && !pa_on && !s_initialized);
     events.push_back("netif-off");wifi_alive=false;++wifi_stops;return ESP_OK;
 }
+constexpr int AUDIO_PLAYBACK_PAUSED=3;
+namespace card {
+enum class State { Playing, Connecting, Paused, Failed };
+'''
+program += function('main/boards/MyPaperS31/MediaCard.h', 'inline State state(')
+program += r'''
+}
+bool enabled=false;
+struct {
+    bool active=false, sleep_due=false;
+    int64_t idle_since=0;
+    card::State shown=card::State::Playing;
+} media;
+void frontlight_set_suspended(bool){}
+void enter_media(MediaPlayer &){media.active=true;}
+void leave_media(MediaPlayer &,bool,bool=true){media={};}
+void paint_media(MediaPlayer &p,bool){media.shown=card::state(p);}
 bool pending=true,shutdown_requested=false;
 unsigned requested_at=1000,generation=0;
 constexpr int64_t US_PER_MINUTE=60000000;
@@ -106,8 +140,10 @@ int64_t esp_timer_get_time(){return time_us;}
 '''
 standby = (root / 'main/boards/MyPaperS31/StandbyS31.cpp').read_text(encoding='utf-8')
 start = standby.index('bool service() {')
-end = standby.index('    using Buffer', start)
+end = standby.index('    StandbyScreen screen;', start)
 program += function('main/boards/MyPaperS31/StandbyS31.cpp', 'void note_user_activity()')
+program += function('main/boards/MyPaperS31/StandbyS31.cpp', 'bool try_media_entry(')
+program += function('main/boards/MyPaperS31/StandbyS31.cpp', 'bool service_media()')
 program += standby[start:end]
 program += '\n    return ret==ESP_OK;\n}\n'
 program += r'''
@@ -174,6 +210,27 @@ int main(){
     assert(!service() && events.empty()); // An expired timer waits for the I/O barrier.
     page->_play_task=nullptr;
     assert(service() && wifi_stops==1);
+    enabled=true;idle_minutes=0;
+    for(int terminal : {AUDIO_PLAYBACK_PAUSED,AUDIO_PLAYBACK_ERROR}) {
+        reset();s_state=AUDIO_PLAYBACK_PLAYING;
+        assert(service() && media.active && !pending && events.empty() && touch_pauses==0);
+        s_state=terminal;assert(!service());
+        time_us+=US_PER_MINUTE-1;
+        assert(!service() && media.active && events.empty());
+        page->_switching=true;time_us+=US_PER_MINUTE;
+        assert(!service() && media.active && !media.idle_since);
+        page->_switching=false;s_state=AUDIO_PLAYBACK_PLAYING;
+        assert(!service() && !media.idle_since);
+        s_state=terminal;assert(!service());
+        time_us+=US_PER_MINUTE;
+        assert(service() && !media.active && wifi_stops==1 && touch_pauses==1);
+    }
+    reset();s_state=AUDIO_PLAYBACK_PLAYING;
+    assert(service() && media.active);
+    pending=true;
+    assert(service() && !media.active && events.empty() && !pending);
+    reset();shutdown_requested=true;
+    assert(service() && !media.active && wifi_stops==1);
     am.pop();
     puts("Radio standby: mute/join/sink/netif order, standby/shutdown, failure veto, startup deferral, wake reconnect, automatic timeout PASS");
 }

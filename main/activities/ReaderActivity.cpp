@@ -208,7 +208,7 @@ static void draw_content(int w, int h, lgfx::LGFXBase &gfx = M5.Display,
 class ReaderActivity : public Activity {
     bool m_seen_show = false;
     BookReadingTimer m_reading_timer;
-    std::string m_header_clock;
+    reader_header::State m_header_state;
     ReaderOverlay m_overlay;
     ui::ReaderTextSelection m_selection;
     int m_swipe_animation=0;
@@ -285,7 +285,7 @@ public:
         if (m_selection.active()) { m_selection.poll(); return; }
         run_prefetch();
         if (!m_overlay.visible() && !M5.Display.displayBusy())
-            reader_header::update_clock(m_header_clock);
+            reader_header::refresh(m_header_state, [] { draw_topbar(M5.Display.width()); });
         const bool allowed = !m_overlay.visible() && !M5.Display.displayBusy() && !g_page.eof &&
             (!m_frame.buffer || m_frame.ready || !cache_enabled());
         if (m_auto_page.due(esp_timer_get_time(), reader_auto_page_seconds(), allowed)) {

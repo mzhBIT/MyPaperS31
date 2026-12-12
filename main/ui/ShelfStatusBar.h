@@ -3,6 +3,7 @@
 #include "ui/AppStatusBarLayout.h"
 #include "ui/StatusClock.h"
 #include "ui/BatteryStatus.h"
+#include "ui/NotificationIcons.h"
 #include "ui/pico_shelf_icons.h"
 #include "time/time_basis.h"
 #include "wifi/wifi_setting.h"
@@ -40,8 +41,11 @@ constexpr uint32_t data_online = 1u << 7;
 constexpr uint32_t bluetooth_visible = 1u << 8;
 constexpr uint32_t signal_mask = 7u;
 
-inline uint32_t network_state() {
-    uint32_t state = 0;
+constexpr unsigned notices_shift = 9;
+inline uint8_t notices(uint32_t state) { return uint8_t(state >> notices_shift); }
+
+inline uint32_t indicator_state() {
+    uint32_t state = uint32_t(notification_icons::visible()) << notices_shift;
 #if CONFIG_IDF_TARGET_ESP32S31
     if (has_cellular_indicator()) {
         state |= cell_visible;
@@ -149,10 +153,12 @@ inline void draw_battery() {
     M5.Display.fillRect(x+51, 28, 17, 24, TFT_WHITE);
     if (battery_status::charging()) battery_status::draw_charging_mark(x+52, 30);
 }
-inline std::string draw(uint32_t network = network_state()) {
+inline std::string draw(uint32_t state = indicator_state()) {
     const auto clock = clock_text();
     draw_clock(clock);
-    draw_network(network);
+    draw_network(state);
+    if (const auto mask = notices(state))
+        notification_icons::draw_status(M5.Display, mask, status_clock::right_edge(clock), status_clock::center_y);
     draw_battery();
     return clock;
 }

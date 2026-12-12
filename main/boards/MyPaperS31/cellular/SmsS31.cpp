@@ -1,6 +1,7 @@
 #include "SmsS31.h"
 
 #include "PhoneCallS31.h"
+#include "NotificationsS31.h"
 #include "SmsArchiveS31.h"
 #include "audio/phone_ringtone.h"
 #include "boards/MyPaperS31/VibrationS31.h"
@@ -62,10 +63,11 @@ MailboxStatus last_mailbox;
 uint32_t last_mailbox_revision = 0;
 bool mailbox_known = false;
 
-void notify_new_sms()
+void notify_new_sms(unsigned count)
 {
+    mypaper::board::s31::notifications::add_sms(count);
+    receive_revision.fetch_add(count);
     new_message.store(true);
-    ++receive_revision;
 }
 
 // The cellular worker retains ownership until the caller receives the result.
@@ -138,8 +140,9 @@ void check_mailbox(UartEthModem &modem)
     }
     if (!mailbox_known || status != last_mailbox) log_mailbox_status(status);
     if (mailbox_known && status.read.used > last_mailbox.read.used &&
+        std::strcmp(status.read.name, last_mailbox.read.name) == 0 &&
         last_mailbox_revision == receive_revision.load()) {
-        notify_new_sms();
+        notify_new_sms(status.read.used - last_mailbox.read.used);
         ESP_LOGI("S31_SMS", "new SMS detected by mailbox check: used=%u", status.read.used);
     }
     reclaim_inbox_space(modem, status);
@@ -459,10 +462,14 @@ bool observe_urc(std::string_view response)
 {
     // The modem's AT transport may prefix URCs with framing whitespace or
     // append them to a previous response in the same payload.
-    if (response.find("+CMTI:") == std::string_view::npos) return false;
-    notify_new_sms();
+    constexpr std::string_view marker = "+CMTI:";
+    unsigned count = 0;
+    for (auto pos = response.find(marker); pos != std::string_view::npos;
+         pos = response.find(marker, pos + marker.size())) ++count;
+    if (!count) return false;
+    notify_new_sms(count);
     request_mailbox_check();
-    ESP_LOGI("S31_SMS", "NT26 new-message indication received");
+    ESP_LOGI("S31_SMS", "NT26 new-message indications=%u", count);
     return true;
 }
 

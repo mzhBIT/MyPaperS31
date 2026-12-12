@@ -626,7 +626,7 @@ public:
         const int64_t minute = time_basis_system_clock_valid() ? now / 60 : -1;
         const int offset = time_basis_get_offset_minutes();
         const bool hour24 = time_basis_use_24_hour();
-        const uint32_t wifi_enabled = shelf_status_bar::network_state();
+        const uint32_t wifi_enabled = shelf_status_bar::indicator_state();
         const bool battery_available = battery_status::available();
         const bool battery_charging = battery_status::charging();
         if (minute == m_clock_minute && offset == m_clock_offset &&
@@ -734,7 +734,7 @@ private:
         m_clock_minute = time_basis_system_clock_valid() ? now / 60 : -1;
         m_clock_offset = time_basis_get_offset_minutes();
         m_clock_24_hour = time_basis_use_24_hour();
-        m_wifi_enabled = shelf_status_bar::network_state();
+        m_wifi_enabled = shelf_status_bar::indicator_state();
         m_battery_available = battery_status::available();
         m_battery_charging = battery_status::charging();
     }

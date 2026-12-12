@@ -12,6 +12,8 @@ enum AppKey {
     APP_KEY_READER_MENU,
 };
 
+class MediaPlayer;
+
 class Activity {
 public:
     virtual ~Activity() = default;
@@ -34,6 +36,7 @@ public:
     // Dedicated volume keys must not be interpreted as focus/page navigation.
     // Return true after applying the delta and updating this page's volume UI.
     virtual bool on_volume_key(int /*delta*/) { return false; }
+    virtual MediaPlayer *media_player() { return nullptr; }
     // Background-I/O barrier for manual light sleep; called on the UI thread.
     virtual bool can_standby() const { return true; }
     // Close live resource users before the system tears down Wi-Fi/peripherals.

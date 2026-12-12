@@ -2,12 +2,14 @@
 #include "ui/ListFocus.h"
 
 #include "activities/Activity.h"
+#include "activities/MediaPlayer.h"
 #include "activities/ActivityManager.h"
 #include "audio/audio_file_formats.h"
 #include "audio/audio_radio.h"
 #include "audio/usb_audio_output.h"
 #include "audio/embedded_cover.h"
 #include "audio/embedded_lyrics.h"
+#include "audio/last_played.h"
 #include "renderer/CoverThumbnail.h"
 #include "renderer/P4JpegDecoder.h"
 #include "ui/SystemFont.h"
@@ -15,6 +17,7 @@
 #include "ui/MusicLyricLayout.h"
 #include "ui/PlayerOutputControl.h"
 #include "ui/UiLocale.h"
+#include "ui/home_icons_1bpp.h"
 #include "ui/music_icons_1bpp.h"
 
 #include <M5Unified.h>
@@ -179,7 +182,7 @@ void scan_music_dir(const std::string &path, int depth, std::vector<Track> &trac
     closedir(dir);
 }
 
-class MusicActivity final : public Activity {
+class MusicActivity final : public Activity, public MediaPlayer {
 public:
     explicit MusicActivity(const char *start_path = nullptr)
         : _initial_path(start_path ? start_path : "")
@@ -189,6 +192,8 @@ public:
     ~MusicActivity() override
     {
         audio_radio_deinit();
+        if (_last_played >= 0)
+            last_played::save(last_played::Source::Music, _tracks[_last_played].path);
     }
 
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -211,12 +216,8 @@ public:
         });
         ESP_LOGI(TAG, "Found %u supported audio files", (unsigned)_tracks.size());
         if (!_initial_path.empty()) {
-            auto selected = std::find_if(_tracks.begin(), _tracks.end(), [this](const Track &track) {
-                return track.path == _initial_path ||
-                       strcasecmp(track.path.c_str(), _initial_path.c_str()) == 0;
-            });
-            if (selected != _tracks.end()) {
-                int index = (int)std::distance(_tracks.begin(), selected);
+            const int index = find_track(_initial_path);
+            if (index >= 0) {
                 ESP_LOGI(TAG, "Open requested track %d/%u: %s", index + 1,
                          (unsigned)_tracks.size(), _initial_path.c_str());
                 _initial_path.clear();
@@ -227,12 +228,20 @@ public:
                      _initial_path.c_str());
             _initial_path.clear();
         }
-        if (_tracks.empty()) _status = ui_locale::text(ui_locale::TextId::NoPlayableAudioOnSd);
+        const int saved = find_track(last_played::load(last_played::Source::Music));
+        if (saved >= 0) {
+            _current = _focus = saved;
+            _view = ContentView::Cover;
+            prepare_track_metadata(saved);
+        } else if (_tracks.empty()) {
+            _status = ui_locale::text(ui_locale::TextId::NoPlayableAudioOnSd);
+        }
         draw_all();
     }
 
     void loop() override
     {
+        if (returning_from_call) return;
         audio_radio_service_output();
         audio_playback_state_t state = audio_radio_get_state();
         if (state == AUDIO_PLAYBACK_FINISHED && !_terminal_handled && _current >= 0) {
@@ -245,6 +254,7 @@ public:
             draw_all();
             return;
         }
+        if (standby_visible) return;
         const int volume = audio_radio_get_volume();
         if (volume != _observed_volume) {
             _observed_volume = volume;
@@ -370,6 +380,26 @@ public:
         return false;
     }
 
+    MediaPlayer *media_player() override { return this; }
+    bool has_selection() const override { return _current >= 0; }
+    void redraw_player() override {
+        _observed_volume = audio_radio_get_volume();
+        draw_all();
+    }
+    void media_control(Action action) override
+    {
+        if (action == Action::Previous) play_previous();
+        else if (action == Action::Next) play_next();
+        else toggle_pause();
+    }
+
+    MediaInfo media_info() const override
+    {
+        if (_current < 0) return {};
+        return {false, _tags.title.empty() ? track_title(_tracks[_current].path) : _tags.title,
+                _tags.artist, _cover_thumbnail_path};
+    }
+
     bool on_volume_key(int delta) override {
         adjust_volume(delta);
         return true;
@@ -385,6 +415,7 @@ private:
     int _focus = 0;
     int _scroll = 0;
     int _current = -1;
+    int _last_played = -1;
     PlayMode _play_mode = PlayMode::Sequence;
     ContentView _view = ContentView::List;
     bool _terminal_handled = true;
@@ -403,6 +434,7 @@ private:
     int64_t _volume_toast_hide_us = 0;
     bool _volume_toast_pending = false;
     bool _volume_toast_drawn = false;
+    embedded_lyrics::Tags _tags;
     std::string _cover_thumbnail_path;
     std::string _status;
     // State the control row was last drawn with. Audio output changes flip the
@@ -509,6 +541,15 @@ private:
         draw_all();
     }
 
+    int find_track(const std::string &path) const
+    {
+        if (path.empty()) return -1;
+        const auto found = std::find_if(_tracks.begin(), _tracks.end(), [&](const Track &track) {
+            return strcasecmp(track.path.c_str(), path.c_str()) == 0;
+        });
+        return found == _tracks.end() ? -1 : static_cast<int>(found - _tracks.begin());
+    }
+
     void prepare_cover(const std::string &audio_path)
     {
         _cover_thumbnail_path.clear();
@@ -523,6 +564,17 @@ private:
         }
     }
 
+    void prepare_track_metadata(int index)
+    {
+        _lyrics.clear();
+        _lyric_lines.clear();
+        _lyric_starts.clear();
+        _lyric_wrap_width = 0;
+        _last_lyric_window = -1;
+        embedded_lyrics::load(_tracks[index].path.c_str(), &_lyrics, &_tags);
+        prepare_cover(_tracks[index].path);
+    }
+
     void play_index(int index, bool keep_shuffle_order = false)
     {
         if (index < 0 || index >= (int)_tracks.size()) return;
@@ -533,12 +585,6 @@ private:
         _duration_ms = 0;
         _last_progress_update_us = 0;
         _last_lyric_index = -2;
-        _lyrics.clear();
-        _lyric_lines.clear();
-        _lyric_starts.clear();
-        _lyric_wrap_width = 0;
-        _last_lyric_window = -1;
-        _cover_thumbnail_path.clear();
         _status = ui_locale::text(ui_locale::TextId::OpeningAudio);
 
         audio_playback_state_t previous_state = audio_radio_get_state();
@@ -553,12 +599,13 @@ private:
         // Keep SD-heavy metadata and image preparation outside active audio
         // playback. This avoids contending with the decoder while the cover
         // thumbnail is generated for the first time.
-        embedded_lyrics::load(_tracks[index].path.c_str(), &_lyrics);
-        prepare_cover(_tracks[index].path);
+        prepare_track_metadata(index);
 
         esp_err_t ret = audio_radio_play_file(_tracks[index].path.c_str());
+        ++media_revision;
+        start_failed = ret != ESP_OK;
         if (ret == ESP_OK) {
-            _current = index;
+            _current = _last_played = index;
             // Selecting a song from the list opens playback, but track changes
             // must preserve the user's cover/lyrics view (including auto-next).
             if (_view == ContentView::List) _view = ContentView::Cover;
@@ -570,6 +617,7 @@ private:
             ESP_LOGI(TAG, "Playing %d/%u: %s", index + 1,
                      (unsigned)_tracks.size(), _tracks[index].path.c_str());
         } else {
+            if (standby_visible) _current = index;
             _lyrics.clear();
             _cover_thumbnail_path.clear();
             _terminal_handled = true;
@@ -622,6 +670,8 @@ private:
         _last_progress_update_us = 0;
         _last_lyric_index = -2;
         esp_err_t ret = audio_radio_play_file(_tracks[_current].path.c_str());
+        ++media_revision;
+        start_failed = ret != ESP_OK;
         if (ret != ESP_OK) {
             _terminal_handled = true;
             _status = ui_locale::text(ui_locale::TextId::RepeatOneFailed);
@@ -631,6 +681,7 @@ private:
         _terminal_handled = false;
         _status.clear();
 
+        if (standby_visible) return;
         if (_refresh_frozen) {
             _last_progress_update_us = esp_timer_get_time();
             _last_lyric_index = current_lyric_index();
@@ -676,8 +727,8 @@ private:
     void toggle_pause()
     {
         if (_tracks.empty()) return;
-        if (_current < 0) {
-            play_index(_focus);
+        if (_current < 0 || _last_played < 0) {
+            play_index(_current < 0 ? _focus : _current);
             return;
         }
 
@@ -778,7 +829,7 @@ private:
 
     uint32_t read_progress()
     {
-        if (_current < 0) return 0;
+        if (_last_played < 0) return 0;
 
         uint32_t elapsed_ms = 0;
         uint32_t duration_ms = 0;
@@ -803,11 +854,19 @@ private:
         return _progress_permille;
     }
 
-    int current_lyric_index() const
+    int current_lyric_index() const { return lyric_index_at(_elapsed_ms); }
+
+    std::string_view lyric_at(uint32_t elapsed) const override
+    {
+        const int index = lyric_index_at(elapsed);
+        return index < 0 ? std::string_view{} : std::string_view(_lyrics[index].text);
+    }
+
+    int lyric_index_at(uint32_t elapsed) const
     {
         if (_lyrics.empty()) return -1;
         auto next = std::upper_bound(
-            _lyrics.begin(), _lyrics.end(), _elapsed_ms,
+            _lyrics.begin(), _lyrics.end(), elapsed,
             [](uint32_t time_ms, const embedded_lyrics::Line &line) {
                 return time_ms < line.time_ms;
             });
@@ -942,9 +1001,11 @@ private:
             }
         }
         if (!drew_cover) {
-            system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::NoCover), x + width / 2,
-                                     y + std::max(0, (height - system_font::line_height()) / 2),
-                                     TFT_BLACK);
+            if (!_cover_thumbnail_path.empty()) M5.Display.fillRect(x, y, width, height, TFT_WHITE);
+            M5.Display.drawBitmap(x + (width - int(HOME_ICON_1BPP_WIDTH)) / 2,
+                                  y + (height - int(HOME_ICON_1BPP_HEIGHT)) / 2,
+                                  home_icon_1bpp_data(HomeIconId::Music),
+                                  HOME_ICON_1BPP_WIDTH, HOME_ICON_1BPP_HEIGHT, TFT_BLACK, TFT_WHITE);
         }
         draw_current_lyric_section();
         draw_view_indicator();
@@ -1212,6 +1273,7 @@ private:
 
     void draw_all()
     {
+        if (standby_visible) return;
         ensure_focus_visible();
         // A full redraw also clears any transient volume toast.
         _volume_toast_pending = false;

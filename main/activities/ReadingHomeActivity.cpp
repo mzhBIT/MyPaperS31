@@ -7,7 +7,6 @@
 #include "activities/ActivityManager.h"
 #include "activities/BookshelfActivity.h"
 #include "activities/FileBrowserActivity.h"
-#include "activities/SettingActivity.h"
 #include "activities/HomeActivity.h"
 #include "activities/recent_books.h"
 #include "parser/epub_parser.h"
@@ -134,7 +133,7 @@ class ReadingHomeActivity final : public Activity {
         }
     }
     void status() {
-        last_network_=shelf_status_bar::network_state();
+        last_network_=shelf_status_bar::indicator_state();
         clock_=shelf_status_bar::draw(last_network_);
         last_charging_=battery_status::charging();
         status_ms_=lgfx::millis();
@@ -248,7 +247,7 @@ public:
         if(time_basis_system_clock_valid()) time_basis_format_clock(std::time(nullptr),clock,sizeof(clock));
         if(clock_==clock && uint32_t(lgfx::millis()-status_ms_)<60000 &&
            last_charging_==battery_status::charging() &&
-           last_network_==shelf_status_bar::network_state()) return;
+           last_network_==shelf_status_bar::indicator_state()) return;
         const auto previous=M5.Display.getEpdMode();
         M5.Display.startWrite(); M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillRect(0,0,M5.Display.width(),shelf_status_bar::height,TFT_WHITE); status();
@@ -262,7 +261,6 @@ public:
         if(tab>=0) {
             if(tab==1) switch_to_bookshelf();
             else if(tab==2) switch_to_reading_files();
-            else if(tab==3) switch_to_reading_settings();
             return true;
         }
         if(layout::resume.contains(event.x,event.y)) { open_book(); return true; }

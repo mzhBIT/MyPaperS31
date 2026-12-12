@@ -23,7 +23,8 @@ int measure(const std::string &text, int pixels = 0);
 int centered_y(const std::string &text, int center_y, int pixels);
 // Actual rendered ink height, including fallback glyphs (not font line spacing).
 int ink_height(const std::string &text, int pixels);
-std::string ellipsize(const std::string &text, int max_width);
+std::string ellipsize(const std::string &text, int max_width, int pixels = 0);
+int baseline(int pixels);
 
 void draw_left(lgfx::LGFXBase &gfx, const std::string &text, int x, int y, uint16_t color = TFT_BLACK);
 void draw_center(lgfx::LGFXBase &gfx, const std::string &text, int cx, int y, uint16_t color = TFT_BLACK);

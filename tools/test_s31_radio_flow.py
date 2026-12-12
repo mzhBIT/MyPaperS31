@@ -32,12 +32,16 @@ struct Block {uint8_t* buf=nullptr;uint32_t buf_length=0,valid_size=0;bool is_la
 struct esp_gmf_payload_t {uint8_t* buf=nullptr;uint32_t buf_length=0,valid_size=0;bool is_done=false;};
 struct Bus {Block next;esp_gmf_err_io_t result=ESP_GMF_IO_OK;uint32_t filled=0,delay=0;int releases=0;};
 struct Cfg {struct {Filter read_filter=nullptr;unsigned buffer_size=0;} buffer_cfg;};
+std::atomic<bool> s_stop{false},s_network_active{true};
+int network_http_event(void*) {return 0;}
+struct http_io_cfg_t {Cfg io_cfg;int (*event_handle)(void*)=nullptr;void* user_data=nullptr;};
+#define OBJ_GET_CFG(io) (&(io)->config)
 struct esp_gmf_io_t {
+    http_io_cfg_t config;
     struct {esp_gmf_err_t(*new_obj)(void*,esp_gmf_obj_handle_t*)=nullptr;} parent;
     Cfg io_cfg;Bus* data_bus=nullptr;Block db_block;
     SourceRead acquire_read=nullptr;
 };
-struct http_io_cfg_t {Cfg io_cfg;};
 uint64_t now_us=0;
 unsigned source_calls=0,source_delay=0;
 esp_gmf_err_io_t source_result=ESP_GMF_IO_OK;
@@ -105,6 +109,8 @@ int main(){
     assert(two->io_cfg.buffer_cfg.read_filter==network_http_read_filter);
     assert(two->io_cfg.buffer_cfg.buffer_size==128*1024);
     assert(one->acquire_read==network_http_source_read && two->acquire_read==network_http_source_read);
+    assert(one->config.event_handle==network_http_event && one->config.user_data==one);
+    assert(two->config.event_handle==network_http_event && two->config.user_data==two);
     source_delay=4816000;
     s_network_live_http.store(one);payload.buf=data;
     assert(one->acquire_read(one,&payload,64,77)==ESP_GMF_IO_OK);

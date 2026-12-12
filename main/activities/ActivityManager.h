@@ -104,6 +104,7 @@ public:
     bool is_blocked() { return lgfx::millis() < m_transition_cd; }
     size_t depth() const { return m_stack.size(); }
     bool can_pop() const { return m_overlay || m_stack.size() > 1; }
+    void reset_input_context() { changed(); }
     uint32_t generation() const { return m_generation; }
     bool can_standby() const {
         if (m_overlay) return false;

@@ -11,7 +11,8 @@ driver = wifi[start:]
 settings = (root / 'main/storage/settings_reset.cpp').read_text(encoding='utf-8')
 settings = '\n'.join(line for line in settings.splitlines() if not line.startswith('#include'))
 settings = settings.replace('std::remove(path)', 'fake_remove(path)')
-(out / 'test.cpp').write_text(r'''
+last_played_header = (root / 'main/audio/last_played.h').as_posix()
+(out / 'test.cpp').write_text(f'#include "{last_played_header}"\n' + r'''
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -104,12 +105,14 @@ void fixture() {
     nvs["stocks"]={{"watchlist","my-list"}};
     nvs["calibration"]={{"vcom","1230"}};
     nvs["phone"]={{"ringtone","my-tone"},{"messages","history"}};
+    nvs[last_played::nvs_namespace]={{"track","track-path"},{"station","station-id"}};
 }
 int main() {
     fixture(); assert(settings_restore_defaults()==ESP_OK);
     assert(nvs["wifi_cfg"].empty() && nvs["ds_chat"].empty() && nvs["amap"].empty());
     assert(nvs["stocks"].at("watchlist")=="my-list" && nvs["calibration"].at("vcom")=="1230");
     assert(!nvs["phone"].count("ringtone") && nvs["phone"].at("messages")=="history");
+    assert(nvs[last_played::nvs_namespace].empty());
     assert(s_power_mode==0 && !s_wifi_initialized && !driver_live && handles.empty());
     auto at=[](const char* name){return std::find(operations.begin(),operations.end(),name);};
     assert(at("stop-before")<at("sdk-restore") && at("sdk-restore")<at("stop-after"));

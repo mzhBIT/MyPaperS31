@@ -1505,7 +1505,7 @@ bool TextRenderer::loadGlyph(uint32_t codepoint, Glyph &out)
     }
 
     if (!ensureGlyphPool(out.data_size)) {
-        ESP_LOGW(TAG, "glyph pool full cp=U+%04lx need=%u used=%u cap=%u bpp=%d",
+        ESP_LOGD(TAG, "glyph pool full cp=U+%04lx need=%u used=%u cap=%u bpp=%d",
                  (unsigned long)codepoint,
                  (unsigned)out.data_size,
                  (unsigned)_glyph_pool_used,
@@ -1580,7 +1580,7 @@ const TextRenderer::Glyph *TextRenderer::getGlyph(uint32_t codepoint)
 
     int limit = std::max(32, _style.glyph_cache_limit);
     if ((int)_glyph_cache.size() >= limit) {
-        ESP_LOGI(TAG, "glyph metadata cache full, compacting cache cp=U+%04lx count=%u limit=%d",
+        ESP_LOGD(TAG, "glyph metadata cache full, compacting cache cp=U+%04lx count=%u limit=%d",
                  (unsigned long)codepoint,
                  (unsigned)_glyph_cache.size(),
                  limit);
@@ -1593,7 +1593,7 @@ const TextRenderer::Glyph *TextRenderer::getGlyph(uint32_t codepoint)
     _glyph_pool_full = false;
     if (!loadGlyph(codepoint, glyph)) {
         if (_glyph_pool_full) {
-            ESP_LOGI(TAG, "glyph pool exhausted, compacting cache and retrying cp=U+%04lx used=%u cap=%u need=%u",
+            ESP_LOGD(TAG, "glyph pool exhausted, compacting cache and retrying cp=U+%04lx used=%u cap=%u need=%u",
                      (unsigned long)codepoint,
                      (unsigned)_glyph_pool_used,
                      (unsigned)_glyph_pool_capacity,
@@ -1607,6 +1607,9 @@ const TextRenderer::Glyph *TextRenderer::getGlyph(uint32_t codepoint)
                 insertLookup(_glyph_lookup, _glyph_cache.back().codepoint, (uint16_t)(_glyph_cache.size() - 1));
                 return &_glyph_cache.back();
             }
+            ESP_LOGW(TAG, "glyph load failed after cache recovery cp=U+%04lx used=%u cap=%u need=%u",
+                     (unsigned long)codepoint, (unsigned)_glyph_pool_used,
+                     (unsigned)_glyph_pool_capacity, (unsigned)glyph.data_size);
         }
         // Shared UI faces can outlive transient SD or allocation failures.
         if (!_style.retry_glyph_load_failures &&
@@ -1861,7 +1864,7 @@ bool TextRenderer::compactGlyphCache(size_t needed_bytes)
         insertLookup(_glyph_lookup, _glyph_cache[i].codepoint, (uint16_t)i);
     }
 
-    ESP_LOGI(TAG, "glyph cache compacted count=%u/%u protected=%u pool=%u/%u need=%u",
+    ESP_LOGD(TAG, "glyph cache compacted count=%u/%u protected=%u pool=%u/%u need=%u",
              (unsigned)_glyph_cache.size(),
              (unsigned)old_count,
              (unsigned)protected_count,

@@ -10,7 +10,6 @@
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
 #include "activities/HomeActivity.h"
-#include "activities/SettingActivity.h"
 #include "activities/recent_books.h"
 #include "ui/BookshelfLayout.h"
 #include "ui/BookshelfPress.h"
@@ -27,7 +26,7 @@
 #include <ctime>
 #include <cstring>
 #include <memory>
-#include <nvs.h>
+#include "ui/BookshelfPreferences.h"
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -158,7 +157,7 @@ class BookshelfActivity final : public Activity {
     std::vector<bool> progress_loaded;
     Style style = Style::Acrylic;
     int focus = 0;
-    bool shown = false, styles_open = false;
+    bool shown = false;
     bool opening_animation = true;
     bool keyboard_focus = false;
     std::string last_clock;
@@ -271,31 +270,6 @@ class BookshelfActivity final : public Activity {
         else if(b.type=="markdown") launch_markdown_reader(b.path.c_str());
         else launch_reader(b.path.c_str());
     }
-    void set_style(Style s) {
-        nvs_handle_t h;
-        esp_err_t err=nvs_open("bookshelf_ui",NVS_READWRITE,&h);
-        if(err==ESP_OK) {
-            err=nvs_set_u8(h,"style",static_cast<uint8_t>(s));
-            if(err==ESP_OK) err=nvs_commit(h);
-            nvs_close(h);
-        }
-        if(err!=ESP_OK) ESP_LOGW("BOOKSHELF","style persistence failed: %s",esp_err_to_name(err));
-        release_feedback();
-        style=s; styles_open=false; draw(false);
-    }
-    void toggle_opening_animation() {
-        opening_animation = !opening_animation;
-        nvs_handle_t h;
-        esp_err_t err = nvs_open("bookshelf_ui", NVS_READWRITE, &h);
-        if(err == ESP_OK) {
-            err = nvs_set_u8(h, "open_anim", opening_animation ? 1 : 0);
-            if(err == ESP_OK) err = nvs_commit(h);
-            nvs_close(h);
-        }
-        if(err != ESP_OK) ESP_LOGW("BOOKSHELF", "opening animation persistence failed: %s", esp_err_to_name(err));
-        release_feedback();
-        show_styles();
-    }
     void cover(int slot,int i) {
         auto r=layout::cover(style,slot);
         M5.Display.fillRect(r.x,r.y,r.w,r.h,TFT_WHITE);
@@ -347,7 +321,7 @@ class BookshelfActivity final : public Activity {
         if(slot<3) M5.Display.drawFastHLine(50,r.y+196,584,gray(96));
     }
     void status() {
-        last_network=shelf_status_bar::network_state();
+        last_network=shelf_status_bar::indicator_state();
         last_clock=shelf_status_bar::draw(last_network);
         last_charging=battery_status::charging();
         last_status_ms=lgfx::millis();
@@ -355,11 +329,9 @@ class BookshelfActivity final : public Activity {
     void header() {
         status();
         text(ui_locale::text(ui_locale::TextId::Bookshelf),36,90,ui_px(52));
-        for(auto r:{layout::manage,layout::import}) {
-            M5.Display.fillRoundRect(r.x,r.y,r.w,r.h,18,TFT_WHITE);
-            M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,18,gray(112));
-        }
-        ui_centered(tr("Manage","管理","管理"),490,121,20,layout::manage.w-12,0,255);
+        const auto button = layout::import;
+        M5.Display.fillRoundRect(button.x,button.y,button.w,button.h,18,TFT_WHITE);
+        M5.Display.drawRoundRect(button.x,button.y,button.w,button.h,18,gray(112));
         ui_centered(tr("+ Add","+ 导入","+ 匯入"),599,121,20,layout::import.w-12,0,255);
         M5.Display.drawFastHLine(36,195,612,gray(104));
         M5.Display.drawFastHLine(36,196,612,gray(104));
@@ -373,37 +345,6 @@ class BookshelfActivity final : public Activity {
         icon(pico_shelf_icons::chevron_right,458,1065,22,page()+1<pages()?0:144);
         reading_navigation::draw(reading_navigation::Tab::Bookshelf);
     }
-    void style_dialog() {
-        const auto dialog = layout::management_dialog;
-        M5.Display.fillRoundRect(dialog.x,dialog.y,dialog.w,dialog.h,20,TFT_WHITE);
-        M5.Display.drawRoundRect(dialog.x,dialog.y,dialog.w,dialog.h,20,TFT_BLACK);
-        ui_centered(tr("Bookshelf management","书架管理","書架管理"),342,411,28,460,0,255);
-        const char *labels[]={tr("Acrylic","亚克力书架","壓克力書架"),tr("Dark rail","深色书轨","深色書軌"),tr("List","列表书架","列表書架")};
-        const Style values[]={Style::Acrylic,Style::DarkRail,Style::List};
-        for(int i=0;i<3;++i) {
-            const int y=layout::management_style(i).y;
-            if(style==values[i]) M5.Display.fillRect(112,y+20,5,40,TFT_BLACK);
-            ui_centered(labels[i],342,y+40,28,440,0,255);
-            M5.Display.drawFastHLine(112,y+90,460,gray(192));
-        }
-        const auto row = layout::opening_animation_row;
-        const auto toggle = layout::opening_animation_toggle;
-        ui_centered(tr("Open animation","打开动画","開啟動畫"),
-            row.x+154,row.y+40,22,toggle.x-row.x-24,0,255);
-        M5.Display.drawRoundRect(toggle.x,toggle.y,toggle.w,toggle.h,8,TFT_BLACK);
-        ui_centered(ui_locale::text(opening_animation ? ui_locale::TextId::On : ui_locale::TextId::Off),
-            toggle.x+toggle.w/2,toggle.y+toggle.h/2,22,toggle.w-16,0,255);
-        ui_centered(tr("Tap outside to close","点击空白处关闭","點選空白處關閉"),342,875,17,460,96,255);
-    }
-    void show_styles() {
-        styles_open=true;
-        M5.Display.startWrite();
-        M5.Display.setEpdMode(epd_mode_t::epd_hd);
-        style_dialog();
-        const auto dialog = layout::management_dialog;
-        M5.Display.display(dialog.x,dialog.y,dialog.w,dialog.h);
-        M5.Display.endWrite();
-    }
     void draw(bool full = true) {
         press_tracker.cancel(); feedback_slot=-1;
         for(auto& pixels:cover_pixels) pixels.reset();
@@ -413,8 +354,6 @@ class BookshelfActivity final : public Activity {
         M5.Display.setEpdMode(epd_mode_t::epd_hd);
         int32_t clip_x, clip_y, clip_w, clip_h;
         M5.Display.getClipRect(&clip_x,&clip_y,&clip_w,&clip_h);
-        // Keep status/header and bottom navigation physically unchanged when
-        // paging or changing style. Redraw whole rails to avoid cumulative blur.
         const int top = full ? 0 : 197;
         const int height = full ? 1216 : 899;
         M5.Display.setClipRect(0,top,684,height);
@@ -449,7 +388,7 @@ class BookshelfActivity final : public Activity {
             auto r=layout::cover(style,focus%capacity());
             M5.Display.drawRect(r.x-3,r.y-3,r.w+6,r.h+6,TFT_BLACK);
         }
-        footer(); if(styles_open) style_dialog();
+        footer();
         M5.Display.setClipRect(clip_x,clip_y,clip_w,clip_h);
         const int64_t footer_end = esp_timer_get_time();
         M5.Display.display(0,top,684,height); M5.Display.endWrite();
@@ -474,21 +413,15 @@ class BookshelfActivity final : public Activity {
     }
 public:
     ~BookshelfActivity() override {
-        // Request only on final exit, not while pushing a reader or settings.
         request_home_quality_refresh();
     }
     void on_hide() override { release_feedback(); }
     void on_standby_enter() override {} // Keep cover feedback caches for the restored page.
     void on_create() override {
         const int64_t begin = esp_timer_get_time();
-        nvs_handle_t h; uint8_t value=2, animation=1;
-        if(nvs_open("bookshelf_ui",NVS_READONLY,&h)==ESP_OK) {
-            nvs_get_u8(h,"style",&value);
-            nvs_get_u8(h,"open_anim",&animation);
-            nvs_close(h);
-        }
-        if(value==1 || value==2 || value==5) style=static_cast<Style>(value);
-        opening_animation = animation != 0;
+        const auto preferences = bookshelf_preferences::load();
+        style = preferences.style;
+        opening_animation = preferences.animation;
         const int64_t settings_end = esp_timer_get_time();
         reload();
         const int64_t reload_end = esp_timer_get_time();
@@ -499,7 +432,7 @@ public:
     }
     void on_show() override { if(shown) { reload(); draw(); } else shown=true; }
     void loop() override {
-        if(styles_open || M5.Display.displayBusy()) return;
+        if(M5.Display.displayBusy()) return;
         if(deferred_touch) {
             const auto event=deferred_event;deferred_touch=false;
             on_touch(event);return; // May open another activity or delete this one.
@@ -524,7 +457,7 @@ public:
         // Redraw the whole status strip together, not independent icon updates.
         if(last_clock==clock && uint32_t(lgfx::millis()-last_status_ms)<60000 &&
            last_charging==battery_status::charging() &&
-           last_network==shelf_status_bar::network_state()) return;
+           last_network==shelf_status_bar::indicator_state()) return;
         const auto previous_mode=M5.Display.getEpdMode();
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
@@ -537,15 +470,13 @@ public:
     bool on_touch(const TouchEvent &e) override {
         // Let the press refresh finish before a turn/open mutates framebuffer
         // contents. Existing release gestures are retained, not regenerated.
-        if(!styles_open && style!=Style::List && M5.Display.displayBusy()) {
+        if(style!=Style::List && M5.Display.displayBusy()) {
             if(!deferred_touch) {deferred_event=e;deferred_touch=true;}
             return true;
         }
         if(feedback_slot>=0 && e.type==TouchEventType::Tap &&
            (!layout::card(style,feedback_slot).contains(e.start_x,e.start_y) ||
             !layout::card(style,feedback_slot).contains(e.x,e.y))) {
-            // Restore before opening a small style dialog that would otherwise
-            // leave the raised book visible behind it.
             deferred_event=e;deferred_touch=true;
             press_tracker.cancel();
             paint_press(feedback_slot,false);
@@ -553,16 +484,7 @@ public:
         }
         press_tracker.cancel();
         if(e.type==TouchEventType::Back) {
-            if(styles_open) { styles_open=false; draw(false); } else ActivityManager::instance().pop();
-            return true;
-        }
-        if(styles_open) {
-            if(e.type==TouchEventType::Tap) {
-                const Style values[]={Style::Acrylic,Style::DarkRail,Style::List};
-                for(int i=0;i<3;++i) if(layout::management_style(i).contains(e.x,e.y)) { set_style(values[i]); return true; }
-                if(layout::opening_animation_row.contains(e.x,e.y)) { toggle_opening_animation(); return true; }
-                styles_open=false; draw(false);
-            }
+            ActivityManager::instance().pop();
             return true;
         }
         if(e.type==TouchEventType::SwipeLeft || e.type==TouchEventType::SwipeUp) { turn(1); return true; }
@@ -573,10 +495,8 @@ public:
         if(tab>=0) {
             if(tab==0) launch_reading_home();
             else if(tab==2) switch_to_reading_files();
-            else if(tab==3) switch_to_reading_settings();
             return true;
         }
-        if(layout::manage.contains(e.x,e.y)) { show_styles(); return true; }
         if(layout::import.contains(e.x,e.y)) { launch_file_browser("/sdcard/books", true); return true; }
         if(layout::previous.contains(e.x,e.y)) { turn(-1); return true; }
         if(layout::next.contains(e.x,e.y)) { turn(1); return true; }
@@ -590,7 +510,6 @@ public:
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
     bool on_key(int key) override {
         if(key==APP_KEY_BACK) { TouchEvent e; e.type=TouchEventType::Back; return on_touch(e); }
-        if(styles_open) return true;
         if(key==APP_KEY_UP || key==APP_KEY_DOWN) {
             if(!books.empty()) {
                 focus=std::max(0,std::min(int(books.size())-1,focus+(key==APP_KEY_UP?-1:1)));

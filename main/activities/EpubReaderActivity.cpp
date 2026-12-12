@@ -417,7 +417,7 @@ public:
         run_page_prefetch();
         if (!_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending)
-            reader_header::update_clock(_header_clock);
+            reader_header::refresh(_header_state, [this] { draw_topbar(M5.Display.width()); });
     }
 
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
@@ -761,7 +761,7 @@ private:
     reader_writing_mode::Mode _writing_override = reader_writing_mode::Mode::Auto;
     bool _seen_show = false;
     BookReadingTimer _reading_timer;
-    std::string _header_clock;
+    reader_header::State _header_state;
     int _spine_index = 0;
     int _page_index = 0;
     int _page_count = 0;
