@@ -64,6 +64,7 @@ public:
             if (initial.rfind(ROOT, 0) != 0) initial = ROOT;
         }
         load(initial);
+        if (offers_current_book() && reader_book_cover_uses_book(m_profile)) m_focus = 1;
         redraw();
     }
     void loop() override {
@@ -138,7 +139,17 @@ private:
     int m_scroll = 0;
     std::string m_notice;
 
-    int item_count() const { return (int)m_entries.size() + 1; }
+    bool offers_current_book() const
+    {
+#if CONFIG_IDF_TARGET_ESP32S31
+        return m_book_cover && m_profile == ReaderProfile::Shared;
+#else
+        return false;
+#endif
+    }
+
+    int first_file_index() const { return offers_current_book() ? 2 : 1; }
+    int item_count() const { return (int)m_entries.size() + first_file_index(); }
 
     int visible_rows() const
     {
@@ -212,7 +223,15 @@ private:
             }
             return;
         }
-        const Entry &entry = m_entries[(size_t)index - 1];
+        if (offers_current_book() && index == 1) {
+            if (reader_book_cover_use_book()) ActivityManager::instance().pop();
+            else {
+                m_notice = ui_locale::text(ui_locale::TextId::BookCoverSaveFailed);
+                redraw();
+            }
+            return;
+        }
+        const Entry &entry = m_entries[(size_t)(index - first_file_index())];
         std::string full = m_path + "/" + entry.name;
         if (entry.directory) {
             load(full);
@@ -261,8 +280,10 @@ private:
             std::string label;
             if (index == 0) label = ui_locale::text(m_standby ? ui_locale::TextId::StandbyKeepScreen : m_book_cover ? ui_locale::TextId::Off
                                                                   : ui_locale::TextId::OffWhiteBackground);
-            else {
-                const Entry &entry = m_entries[(size_t)index - 1];
+            else if (offers_current_book() && index == 1) {
+                label = ui_locale::text(ui_locale::TextId::CurrentBookCover);
+            } else {
+                const Entry &entry = m_entries[(size_t)(index - first_file_index())];
                 label = entry.name + (entry.directory ? "/" : "");
             }
             system_font::draw_left(M5.Display,

@@ -339,6 +339,13 @@ public:
             app_paths::ensure_dir(_progress_root.c_str());
             _progress_path = _progress_root + "/" + key + ".pos";
             _image_cache_dir = _cache_root + "/" + key;
+            struct stat source = {};
+            const auto cover_ext = lower_ext(g_epub.cover_image_href());
+            if ((cover_ext == ".jpg" || cover_ext == ".png" || cover_ext == ".bmp") &&
+                stat(path, &source) == 0) {
+                _standby_cover_path = _image_cache_dir + "/standby-cover-" +
+                    std::to_string(source.st_mtime) + "-" + std::to_string(source.st_size) + cover_ext;
+            }
             app_paths::ensure_dir(_cache_root.c_str());
             mkdir(_image_cache_dir.c_str(), 0);
             std::string cover_path = ensure_cover_cache();
@@ -393,7 +400,13 @@ public:
         _reading_timer.pause(); _auto_page.reset();
     }
     const char *standby_book_cover_path() const override {
-        return _ok ? reader_book_cover_path() : nullptr;
+        if (!_ok) return nullptr;
+        if (!reader_book_cover_uses_book()) return reader_book_cover_path();
+        const auto &href = g_epub.cover_image_href();
+        return ensure_cover_source(href, _standby_cover_path) ? _standby_cover_path.c_str() : nullptr;
+    }
+    const char *standby_book_cover_fallback_path() const override {
+        return _ok && reader_book_cover_uses_book() ? reader_book_cover_path() : nullptr;
     }
     void on_standby_resume() override {
         _reading_timer.resume();
@@ -768,6 +781,7 @@ private:
     uint32_t _layout_sig = 0;
     std::string _progress_path;
     std::string _image_cache_dir;
+    std::string _standby_cover_path;
     std::string _progress_root;
     std::string _cache_root;
     bool _is_mobi = false;
@@ -1204,6 +1218,21 @@ private:
         return _image_cache_dir + "/cover" + ext;
     }
 
+    bool ensure_cover_source(const std::string &href, const std::string &path) const
+    {
+        if (href.empty() || path.empty()) return false;
+        if (file_exists(path)) return true;
+        app_paths::ensure_dir(_cache_root.c_str());
+        mkdir(_image_cache_dir.c_str(), 0);
+        const auto staged = path + ".tmp";
+        if (!g_epub.extract_item_to_file(href, staged) || rename(staged.c_str(), path.c_str()) != 0) {
+            ESP_LOGW(TAG, "cover extract failed href=%s path=%s", href.c_str(), path.c_str());
+            remove(staged.c_str());
+            return false;
+        }
+        return true;
+    }
+
     std::string ensure_cover_cache()
     {
         std::string href = g_epub.cover_image_href();
@@ -1215,13 +1244,7 @@ private:
             if (file_exists(out_path)) remove(out_path.c_str());
             return thumbnail_path;
         }
-        app_paths::ensure_dir(_cache_root.c_str());
-        mkdir(_image_cache_dir.c_str(), 0);
-        if (!file_exists(out_path) && !g_epub.extract_item_to_file(href, out_path)) {
-            ESP_LOGW(TAG, "cover extract failed href=%s path=%s", href.c_str(), out_path.c_str());
-            remove(out_path.c_str());
-            return std::string();
-        }
+        if (!ensure_cover_source(href, out_path)) return {};
         if (cover_thumbnail::ensure(out_path, thumbnail_path)) {
             remove(out_path.c_str());
             return thumbnail_path;

@@ -9,12 +9,16 @@
 #include <vector>
 
 namespace {
+constexpr char legacy_embedded_cover[] = "@book";
 struct Settings {
 
-const char *NVS_NAMESPACE = "reader_cover";
+static constexpr const char *shared_namespace = "reader_cover";
+const char *NVS_NAMESPACE = shared_namespace;
 static constexpr const char *NVS_PATH_KEY = "path";
+static constexpr const char *NVS_AUTO_KEY = "use_book";
 
 bool initialized = false;
+bool use_book = false;
 std::string selected_path;
 
 bool supported_image(const std::string &path)
@@ -34,7 +38,7 @@ bool regular_file(const std::string &path)
     return !path.empty() && stat(path.c_str(), &info) == 0 && !S_ISDIR(info.st_mode);
 }
 
-bool save_path(const std::string &path)
+bool save_path(const std::string &path, bool select_custom = false)
 {
     nvs_handle_t handle;
     esp_err_t error = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -42,6 +46,8 @@ bool save_path(const std::string &path)
     if (path.empty()) error = nvs_erase_key(handle, NVS_PATH_KEY);
     else error = nvs_set_str(handle, NVS_PATH_KEY, path.c_str());
     if (error == ESP_ERR_NVS_NOT_FOUND && path.empty()) error = ESP_OK;
+    if (error == ESP_OK && select_custom && NVS_NAMESPACE == shared_namespace)
+        error = nvs_set_u8(handle, NVS_AUTO_KEY, 0);
     if (error == ESP_OK) error = nvs_commit(handle);
     nvs_close(handle);
     return error == ESP_OK;
@@ -53,12 +59,18 @@ void ensure_initialized()
     initialized = true;
     nvs_handle_t handle;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return;
+    uint8_t automatic = 0;
+    const bool shared = NVS_NAMESPACE == shared_namespace;
+    const bool has_mode = shared && nvs_get_u8(handle, NVS_AUTO_KEY, &automatic) == ESP_OK;
+    use_book = has_mode && automatic != 0;
     size_t length = 0;
     if (nvs_get_str(handle, NVS_PATH_KEY, nullptr, &length) == ESP_OK && length > 1) {
         std::vector<char> value(length);
-        if (nvs_get_str(handle, NVS_PATH_KEY, value.data(), &length) == ESP_OK &&
-            supported_image(value.data()) && regular_file(value.data())) {
-            selected_path = value.data();
+        if (nvs_get_str(handle, NVS_PATH_KEY, value.data(), &length) == ESP_OK) {
+            if (shared && !has_mode && strcmp(value.data(), legacy_embedded_cover) == 0)
+                use_book = true;
+            else if (supported_image(value.data()) && regular_file(value.data()))
+                selected_path = value.data();
         }
     }
     nvs_close(handle);
@@ -68,7 +80,7 @@ void ensure_initialized()
 bool reader_book_cover_enabled()
 {
     ensure_initialized();
-    return !selected_path.empty();
+    return use_book || !selected_path.empty();
 }
 
 const char *reader_book_cover_path()
@@ -89,11 +101,12 @@ bool reader_book_cover_set(const char *path, std::string *message)
         if (message) *message = ui_locale::text(ui_locale::TextId::ImageOpenFailed);
         return false;
     }
-    if (!save_path(selected)) {
+    if (!save_path(selected, true)) {
         if (message) *message = ui_locale::text(ui_locale::TextId::BookCoverSaveFailed);
         return false;
     }
     selected_path = selected;
+    use_book = false;
     if (message) *message = ui_locale::text(ui_locale::TextId::BookCoverSet);
     return true;
 }
@@ -101,15 +114,16 @@ bool reader_book_cover_set(const char *path, std::string *message)
 bool reader_book_cover_clear()
 {
     ensure_initialized();
-    if (!save_path({})) return false;
+    if (!save_path({}, true)) return false;
     selected_path.clear();
+    use_book = false;
     return true;
 }
 
 bool reader_book_cover_matches(const char *path)
 {
     ensure_initialized();
-    return path && selected_path == path;
+    return path && !selected_path.empty() && selected_path == path;
 }
 
 void reader_book_cover_file_renamed(const char *old_path, const char *new_path)
@@ -122,7 +136,7 @@ void reader_book_cover_file_renamed(const char *old_path, const char *new_path)
 
 void reader_book_cover_file_deleted(const char *path)
 {
-    if (reader_book_cover_matches(path)) reader_book_cover_clear();
+    if (reader_book_cover_matches(path) && save_path({})) selected_path.clear();
 }
 
 Settings(bool rss = false) { if (rss) NVS_NAMESPACE = "rss_reader_cover"; }
@@ -139,7 +153,7 @@ void seed_rss_settings()
     uint8_t seeded = 0;
     if (nvs_get_u8(h, "profile_v1", &seeded) != ESP_OK || !seeded) {
         shared_settings.ensure_initialized();
-        rss_settings.selected_path = shared_settings.selected_path;
+        rss_settings.selected_path = shared_settings.reader_book_cover_path();
         if (!rss_settings.save_path(rss_settings.selected_path)) { nvs_close(h); return; }
         esp_err_t err = nvs_set_u8(h, "profile_v1", 1);
         if (err == ESP_OK) err = nvs_commit(h);
@@ -153,6 +167,27 @@ Settings &settings(ReaderProfile profile) {
     return profile == ReaderProfile::Rss ? rss_settings : shared_settings;
 }
 } // namespace
+
+bool reader_book_cover_uses_book(ReaderProfile profile)
+{
+    if (profile != ReaderProfile::Shared) return false;
+    shared_settings.ensure_initialized();
+    return shared_settings.use_book;
+}
+
+bool reader_book_cover_use_book()
+{
+    shared_settings.ensure_initialized();
+    nvs_handle_t handle;
+    esp_err_t error = nvs_open(shared_settings.NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (error != ESP_OK) return false;
+    error = nvs_set_u8(handle, Settings::NVS_AUTO_KEY, 1);
+    if (error == ESP_OK) error = nvs_commit(handle);
+    nvs_close(handle);
+    if (error != ESP_OK) return false;
+    shared_settings.use_book = true;
+    return true;
+}
 
 bool reader_book_cover_enabled(ReaderProfile profile) { return settings(profile).reader_book_cover_enabled(); }
 const char *reader_book_cover_path(ReaderProfile profile) { return settings(profile).reader_book_cover_path(); }

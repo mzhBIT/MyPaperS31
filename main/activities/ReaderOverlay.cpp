@@ -187,9 +187,13 @@ void beauty_text(int index, ReaderProfile profile, std::string *name, std::strin
         break;
     case 3:
         *name = ui_locale::text(ui_locale::TextId::BookCover);
-        *value = reader_book_cover_enabled(profile)
-                   ? base_name(reader_book_cover_path(profile))
-                   : ui_locale::text(ui_locale::TextId::Off);
+        if (reader_book_cover_uses_book(profile)) {
+            *value = ui_locale::text(ui_locale::TextId::CurrentBookCover);
+        } else {
+            *value = reader_book_cover_enabled(profile)
+                         ? base_name(reader_book_cover_path(profile))
+                         : ui_locale::text(ui_locale::TextId::Off);
+        }
         break;
     case 4:
         *name = ui_locale::text(ui_locale::TextId::Refresh);

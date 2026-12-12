@@ -4,6 +4,7 @@
 #include "storage/storage_sdcard.h"
 #include "ui/EmbeddedFont.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cstdio>
@@ -56,6 +57,7 @@ struct FontStreamContext {
     int fd = -1;
     unsigned references = 1;
     bool shared = false;
+    std::atomic_bool read_failed{false};
     uint64_t modification_time = 0;
     FontCacheWindow windows[FONT_STREAM_WINDOW_COUNT];
     size_t window_capacity = FONT_STREAM_WINDOW_BYTES;
@@ -300,16 +302,9 @@ static void restore_font_stream_cache(FontStreamContext *ctx)
     }
 }
 
-static unsigned long font_stream_io(FT_Stream stream, unsigned long offset, unsigned char *buffer, unsigned long count)
+static unsigned long read_font_stream(FontStreamContext *ctx, unsigned long offset,
+                                      unsigned char *buffer, unsigned long count)
 {
-    std::lock_guard<std::recursive_mutex> lock(font_stream_mutex);
-    FontStreamContext *ctx = stream ? (FontStreamContext *)stream->descriptor.pointer : nullptr;
-    if (!ctx) return 0;
-    ctx->stream_calls++;
-    if (count == 0) return 0;
-    if (!buffer) return 0;
-    if (offset >= ctx->file_size) return 0;
-    if (offset + count > ctx->file_size) count = ctx->file_size - offset;
     restore_font_stream_cache(ctx);
 
     for (int i = 0; i < FONT_STREAM_WINDOW_COUNT; ++i) {
@@ -362,6 +357,42 @@ static unsigned long font_stream_io(FT_Stream stream, unsigned long offset, unsi
     return count;
 }
 
+static unsigned long font_stream_io(FT_Stream stream, unsigned long offset, unsigned char *buffer, unsigned long count)
+{
+    std::lock_guard<std::recursive_mutex> lock(font_stream_mutex);
+    auto *ctx = stream ? static_cast<FontStreamContext *>(stream->descriptor.pointer) : nullptr;
+    if (!ctx) return 0;
+    ++ctx->stream_calls;
+    if (!count || !buffer || offset >= ctx->file_size || (ctx->shared && ctx->read_failed)) return 0;
+    count = std::min(count, ctx->file_size - offset);
+    const auto got = read_font_stream(ctx, offset, buffer, count);
+    if (got != count && !ctx->read_failed.exchange(true, std::memory_order_relaxed)) {
+        constexpr uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+        ESP_LOGW(TAG, "Font stream short read: path=%s offset=%lu read=%lu/%lu dma_free=%u dma_largest=%u",
+                 ctx->path.c_str(), offset, got, count,
+                 unsigned(heap_caps_get_free_size(dma)), unsigned(heap_caps_get_largest_free_block(dma)));
+    }
+    return got;
+}
+
+bool TextRenderer::fontStreamFailed() const
+{
+    const auto *ctx = static_cast<const FontStreamContext *>(_font_stream_ctx);
+    return ctx && ctx->read_failed.load(std::memory_order_relaxed);
+}
+
+static void note_ft_stream_error(void *stream_context, FT_Error error)
+{
+    auto *ctx = static_cast<FontStreamContext *>(stream_context);
+    if (!ctx) return;
+    const auto base = FT_ERROR_BASE(error);
+    if (base == FT_Err_Invalid_Stream_Seek || base == FT_Err_Invalid_Stream_Read ||
+        base == FT_Err_Invalid_Stream_Operation || base == FT_Err_Invalid_Frame_Read) {
+        if (!ctx->read_failed.exchange(true, std::memory_order_relaxed))
+            ESP_LOGW(TAG, "Font stream error: path=%s err=%d", ctx->path.c_str(), error);
+    }
+}
+
 static void font_stream_close(FT_Stream /*stream*/)
 {
 }
@@ -389,7 +420,7 @@ static bool create_font_stream(const char *path, void **out_stream, void **out_c
     if (!stream) return false;
     if (shared) {
         for (auto *existing : shared_font_streams) {
-            if (existing->path != path || existing->file_size != (unsigned long)st.st_size ||
+            if (existing->read_failed || existing->path != path || existing->file_size != (unsigned long)st.st_size ||
                 existing->modification_time != uint64_t(st.st_mtime)) continue;
             ++existing->references;
             stream->size = existing->file_size;
@@ -1040,7 +1071,10 @@ bool TextRenderer::loadAdvance(uint32_t codepoint, Advance &out)
         _perf->advance_loads++;
         _perf->advance_load_us += t1 - t0;
     }
-    if (err != 0) return false;
+    if (err != 0) {
+        note_ft_stream_error(_font_stream_ctx, err);
+        return false;
+    }
 
     out.codepoint = codepoint;
     out.advance = (int)((fixed_advance + 0x8000) >> 16);
@@ -1402,6 +1436,7 @@ bool TextRenderer::loadGlyph(uint32_t codepoint, Glyph &out)
         _perf->glyph_load_char_us += load_t1 - load_t0;
     }
     if (err != 0) {
+        note_ft_stream_error(_font_stream_ctx, err);
         ESP_LOGW(TAG, "FT_Load_Char failed cp=U+%04lx err=%d", (unsigned long)codepoint, err);
         return false;
     }

@@ -45,6 +45,7 @@ public:
     // Drop SD font-file windows while retaining the face and rendered glyphs.
     // Windows are recreated on the next font read.
     void releaseFontStreamCache();
+    bool fontStreamFailed() const;
     bool hasGlyph(uint32_t codepoint) const;
     // UI surfaces may use a non-white background; readers retain white.
     void setTextBackground(uint16_t color) { _text_background = color; }

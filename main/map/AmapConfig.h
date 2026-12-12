@@ -5,8 +5,9 @@
 
 struct AmapConfig {
     std::string api_key;
-    double longitude = 120.10148844719319;
-    double latitude = 30.344269032816978;
+    // West Lake, Hangzhou (Huxin Pavilion, Amap GCJ-02).
+    double longitude = 120.144665;
+    double latitude = 30.246381;
     uint8_t zoom = 12;
     bool offline = false;
     bool hybrid = false; // offline through Z16, online at display Z17..Z19.

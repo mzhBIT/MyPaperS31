@@ -4,6 +4,7 @@
 #include "boards/MyPaperS31/StandbyS31.h"
 #include "activities/StatusBarActivity.h"
 #include "activities/TextInputActivity.h"
+#include "audio/S31CallAudio.h"
 #include "boards/MyPaperS31/cellular/PhoneCallS31.h"
 #include "boards/MyPaperS31/cellular/NotificationsS31.h"
 #include "modem/cellular_network.h"
@@ -40,9 +41,10 @@ constexpr int footer_height = 110;
 constexpr int min_row_height = 108;
 constexpr size_t max_contacts = 100, max_name = 72;
 constexpr char keys[] = "123456789*0#";
-constexpr int delete_key = sizeof(keys) - 1;
-constexpr int call_key = delete_key + 1;
-constexpr int plus_key = call_key + 1;
+constexpr int digit_key_count = sizeof(keys) - 1;
+constexpr int plus_key = digit_key_count;
+constexpr int call_key = plus_key + 1;
+constexpr int delete_key = call_key + 1;
 constexpr char contacts_path[] = "/sdcard/.reader/s31-contacts.tsv";
 constexpr char contacts_backup[] = "/sdcard/.reader/s31-contacts.bak";
 constexpr char contacts_work[] = "/sdcard/.reader/s31-contacts.tmp";
@@ -225,6 +227,14 @@ public:
         if (!connected()) {
             _keypad_visible = _tone_dirty = false;
             _tone_feedback.clear();
+            _record_attempted = false;
+            _record_start_failed = false;
+        } else if (_record_attempted) {
+            const auto state = s31_call_audio::recording_state();
+            if (_recording != state) {
+                _recording = state;
+                _dirty = true;
+            }
         }
         if (_auto_open && !in_call() && _exit == Exit::None) _exit = Exit::Back;
         if (_exit != Exit::None && !in_call()) {
@@ -256,7 +266,7 @@ public:
         }
         if (event.type == TouchEventType::LongPress && _view == View::Dial && !in_call()) {
             const int index = key_index(event.x, event.y);
-            if (index >= 0 && index < delete_key && keys[index] == '0') {
+            if (index >= 0 && index < digit_key_count && keys[index] == '0') {
                 append_digit('+');
                 return true;
             }
@@ -279,9 +289,14 @@ public:
                 if (event.y >= footer_y()) {
                     if (_snapshot.phase == phone::Phase::Incoming && event.x < w / 2) {
                         phone::answer();
-                    } else if (connected() && event.x < w / 2) {
-                        _keypad_visible = !_keypad_visible;
-                        _dirty = true;
+                    } else if (connected()) {
+                        const int button = std::clamp(event.x * 3 / w, 0, 2);
+                        if (button == 0) {
+                            _keypad_visible = !_keypad_visible;
+                            _dirty = true;
+                        } else if (button == 1) {
+                            toggle_recording();
+                        } else phone::hangup();
                     } else phone::hangup();
                 } else if (connected() && _keypad_visible) {
                     const int index = key_index(event.x, event.y);
@@ -290,10 +305,10 @@ public:
             } else {
                 const int index = key_index(event.x, event.y);
                 if (index < 0) return true;
-                if (index < delete_key) append_digit(keys[index]);
+                if (index < digit_key_count) append_digit(keys[index]);
                 else if (index == call_key) place_call();
                 else if (index == plus_key) append_digit('+');
-                else if (!_number.empty()) {
+                else if (index == delete_key && !_number.empty()) {
                     _number.pop_back();
                     mark_number();
                 }
@@ -343,6 +358,37 @@ private:
     bool _dirty = true, _number_dirty = false, _confirm_delete = false;
     bool _auto_open;
     bool _keypad_visible = false, _tone_dirty = false;
+    bool _record_attempted = false, _record_start_failed = false;
+    s31_call_audio::Recording _recording = s31_call_audio::Recording::Idle;
+
+    void toggle_recording()
+    {
+        using s31_call_audio::Recording;
+        const auto state = s31_call_audio::recording_state();
+        if (state == Recording::Saving) return;
+        if (state == Recording::Starting || state == Recording::Active) {
+            s31_call_audio::stop_recording();
+        } else {
+            _record_start_failed = s31_call_audio::start_recording() != ESP_OK;
+        }
+        _record_attempted = true;
+        _recording = s31_call_audio::recording_state();
+        _dirty = true;
+    }
+
+    TextId recording_label() const
+    {
+        using s31_call_audio::Recording;
+        if (!_record_attempted) return TextId::CallRecord;
+        if (_record_start_failed) return TextId::CallRecordingFailed;
+        switch (_recording) {
+        case Recording::Starting: return TextId::CallRecordingStarting;
+        case Recording::Active: return TextId::CallStopRecording;
+        case Recording::Saving: return TextId::CallRecordingSaving;
+        case Recording::Failed: return TextId::CallRecordingFailed;
+        default: return TextId::CallRecord;
+        }
+    }
 
     bool in_call() const { return _snapshot.phase != phone::Phase::Idle; }
     bool connected() const { return _snapshot.phase == phone::Phase::Active; }
@@ -614,8 +660,9 @@ private:
                 draw_tone_feedback(false);
                 draw_keypad(w);
             }
-            center(text(_keypad_visible ? TextId::HideKeypad : TextId::Keypad), w / 4, button_y, w / 2 - pad);
-            center(text(TextId::HangUp), w * 3 / 4, button_y, w / 2 - pad);
+            center(text(_keypad_visible ? TextId::HideKeypad : TextId::Keypad), w / 6, button_y, w / 3 - 12);
+            center(text(recording_label()), w / 2, button_y, w / 3 - 12);
+            center(text(TextId::HangUp), w * 5 / 6, button_y, w / 3 - 12);
         } else if (_snapshot.phase == phone::Phase::Incoming) {
             center(text(TextId::Answer), w / 4, button_y, w / 2 - pad);
             center(text(TextId::Reject), w * 3 / 4, button_y, w / 2 - pad);

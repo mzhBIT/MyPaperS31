@@ -9,6 +9,9 @@
 #include <strings.h>
 #include <nvs.h>
 #include <esp_timer.h>
+#include <esp_log.h>
+#include <esp_heap_caps.h>
+#include <new>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -42,26 +45,52 @@ struct Bank {
         retry_faces_at = retry_fallback_at = 0;
     }
 };
-// The shelf has fixed roles plus scaled buttons/navigation/dialogs. Eight banks
-// evicted active role sizes even without speculative fit sizes. Twelve retain
-// the normal working set; at most 24 SD faces leave 8 FAT handles for other I/O.
-std::array<Bank, 12> banks;
+// Twelve banks retain the normal working set; at most 24 SD faces leave
+// eight FAT handles for other I/O.
+constexpr size_t bank_count = 12;
+#if CONFIG_IDF_TARGET_ESP32S31
+constexpr size_t hot_bank_count = 2;
+std::array<Bank, hot_bank_count> hot_banks;
+std::array<Bank, bank_count - hot_bank_count> *external_banks = nullptr;
+int64_t retry_external_banks_at = 0;
+
+void ensure_external_banks()
+{
+    if (external_banks || esp_timer_get_time() < retry_external_banks_at) return;
+    void *memory = heap_caps_malloc(sizeof(*external_banks), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (memory) external_banks = new (memory) std::array<Bank, bank_count - hot_bank_count>{};
+    else retry_external_banks_at = esp_timer_get_time() + 2000000;
+}
+Bank *bank_at(size_t i)
+{
+    if (i < hot_bank_count) return &hot_banks[i];
+    return external_banks ? &(*external_banks)[i - hot_bank_count] : nullptr;
+}
+#else
+std::array<Bank, bank_count> banks;
+Bank *bank_at(size_t i) { return &banks[i]; }
+#endif
 uint32_t bank_tick = 0;
 constexpr size_t UI_GLYPH_POOL_BUDGET = 768 * 1024;
 constexpr int UI_GLYPH_POOL_INITIAL = 8 * 1024;
 constexpr int64_t FONT_OPEN_RETRY_US = 2 * 1000 * 1000;
 size_t pool_bytes() {
     size_t total=0;
-    for (const auto &b : banks)
-        total += b.primary.stats().glyph_pool_capacity + b.builtin.stats().glyph_pool_capacity + b.fallback.stats().glyph_pool_capacity;
+    for (size_t i = 0; i < bank_count; ++i) {
+        const auto *b = bank_at(i);
+        if (!b) continue;
+        total += b->primary.stats().glyph_pool_capacity + b->builtin.stats().glyph_pool_capacity +
+                 b->fallback.stats().glyph_pool_capacity;
+    }
     return total;
 }
 bool make_pool_room(void *owner, size_t extra) {
     while (pool_bytes()+extra > UI_GLYPH_POOL_BUDGET) {
         Bank *oldest=nullptr;
-        for (auto &b : banks) {
-            if (&b==owner || !b.px) continue;
-            if (!oldest || b.last_used < oldest->last_used) oldest=&b;
+        for (size_t i = 0; i < bank_count; ++i) {
+            auto *b = bank_at(i);
+            if (!b || b == owner || !b->px) continue;
+            if (!oldest || b->last_used < oldest->last_used) oldest = b;
         }
         if (!oldest) return false;
         oldest->clear(); // Also releases FreeType data and shared file references.
@@ -121,6 +150,20 @@ ReaderTextStyle style(const std::string &path, int px, Bank *owner=nullptr, bool
     result.retry_glyph_load_failures = true;
     return result;
 }
+void discard_failed_streams(Bank &b) {
+    const auto retry_at = esp_timer_get_time() + FONT_OPEN_RETRY_US;
+    if (b.primary_ok && b.primary.fontStreamFailed()) {
+        b.primary.end();
+        b.primary_ok = false;
+        b.retry_faces_at = retry_at;
+        ESP_LOGW("SYSTEM_FONT", "SD font unavailable at %d px; falling back to embedded UI font", b.px);
+    }
+    if (b.fallback_ok && b.fallback.fontStreamFailed()) {
+        b.fallback.end();
+        b.fallback_ok = false;
+        b.retry_fallback_at = retry_at;
+    }
+}
 void open_ui_faces(Bank &b) {
     const bool use_builtin = embedded_font::matches(selected_path.c_str());
     if (!b.primary_ok && (use_builtin || font_file(selected_path)) &&
@@ -138,15 +181,33 @@ void open_ui_faces(Bank &b) {
 Bank &bank(int px) {
     initialize();
     px = px > 0 ? std::max(8, std::min(system_font::max_size * 2, px)) : size_px;
-    for (auto &b : banks) {
-        if (b.px != px || b.revision != revision) continue;
-        b.last_used = ++bank_tick;
-        if (b.retry_faces_at && esp_timer_get_time() >= b.retry_faces_at) open_ui_faces(b);
-        return b;
+    size_t first = 0, end = bank_count;
+#if CONFIG_IDF_TARGET_ESP32S31
+    // Keep the configured size and the common compact label size in SRAM.
+    const int compact_px = size_px == 24 ? system_font::default_size : 24;
+    if (px == size_px) end = 1;
+    else if (px == compact_px) { first = 1; end = hot_bank_count; }
+    else {
+        ensure_external_banks();
+        first = external_banks ? hot_bank_count : 1;
+        end = external_banks ? bank_count : hot_bank_count;
     }
-    Bank *slot = &*std::min_element(banks.begin(), banks.end(),
-        [](const Bank &a, const Bank &b) { return a.last_used < b.last_used; });
-    for (auto &b : banks) if (b.px == 0 || b.revision != revision) { slot = &b; break; }
+#endif
+    Bank *slot = nullptr;
+    for (size_t i = first; i < end; ++i) {
+        auto *b = bank_at(i);
+        if (b->px == px && b->revision == revision) {
+            b->last_used = ++bank_tick;
+            discard_failed_streams(*b);
+            if (b->retry_faces_at && esp_timer_get_time() >= b->retry_faces_at) open_ui_faces(*b);
+            return *b;
+        }
+        if (b->px == 0 || b->revision != revision) {
+            if (!slot || slot->px != 0) slot = b;
+        } else if (!slot || (slot->px && slot->revision == revision && b->last_used < slot->last_used)) {
+            slot = b;
+        }
+    }
     // Release all faces, including a previously used SD fallback. Resetting
     // only primary left an unused fallback's file descriptor pinned.
     slot->clear();
@@ -157,7 +218,12 @@ Bank &bank(int px) {
     return *slot;
 }
 TextRenderer *face_for(Bank &b, uint32_t cp) {
-    if (b.primary_ok && b.primary.hasGlyph(cp)) return &b.primary;
+    discard_failed_streams(b);
+    if (b.primary_ok) {
+        const bool found = b.primary.hasGlyph(cp);
+        if (found && !b.primary.fontStreamFailed()) return &b.primary;
+        discard_failed_streams(b);
+    }
     if (b.builtin_ok && b.builtin.hasGlyph(cp)) return &b.builtin;
     // The UI subset cannot cover arbitrary filenames/messages. Open one
     // complete SD font lazily and use it only for missing codepoints.
@@ -178,8 +244,30 @@ TextRenderer *face_for(Bank &b, uint32_t cp) {
             b.retry_fallback_at = esp_timer_get_time() + FONT_OPEN_RETRY_US;
         }
     }
-    if (b.fallback_ok && b.fallback.hasGlyph(cp)) return &b.fallback;
+    if (b.fallback_ok) {
+        const bool found = b.fallback.hasGlyph(cp);
+        if (found && !b.fallback.fontStreamFailed()) return &b.fallback;
+        discard_failed_streams(b);
+    }
     return b.primary_ok ? &b.primary : b.builtin_ok ? &b.builtin : nullptr;
+}
+
+int measure_glyph(Bank &b, uint32_t cp) {
+    auto *face = face_for(b, cp);
+    if (!face) return b.px;
+    const int width = face->measureCodepoint(cp);
+    if (!face->fontStreamFailed()) return width;
+    face = face_for(b, cp);
+    return face ? face->measureCodepoint(cp) : b.px;
+}
+
+bool glyph_extents(Bank &b, uint32_t cp, int &above, int &below) {
+    auto *face = face_for(b, cp);
+    if (!face) return false;
+    const bool found = face->glyphInkExtents(cp, above, below);
+    if (!face->fontStreamFailed()) return found;
+    face = face_for(b, cp);
+    return face && face->glyphInkExtents(cp, above, below);
 }
 size_t next(const std::string &text, size_t pos, uint32_t &cp) {
     const unsigned char lead = text[pos++];
@@ -205,12 +293,19 @@ void draw(lgfx::LGFXBase &gfx, const std::string &text, int x, int y, int px, ui
         uint32_t cp;
         pos = next(text, pos, cp);
         if (cp == '\r' || cp == '\n') continue;
-        auto *face = face_for(b, cp);
-        if (!face) continue;
-        face->setTextBackground(background);
-        face->drawUtf8Line(gfx, text.substr(start, pos - start), x, y + baseline - face->baseline(), color);
-        face->setTextBackground(TFT_WHITE);
-        x += face->measureCodepoint(cp);
+        const auto glyph = text.substr(start, pos - start);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto *face = face_for(b, cp);
+            if (!face) { x += b.px; break; }
+            const int width = face->measureCodepoint(cp);
+            if (face->fontStreamFailed() && attempt == 0) continue;
+            face->setTextBackground(background);
+            face->drawUtf8Line(gfx, glyph, x, y + baseline - face->baseline(), color);
+            face->setTextBackground(TFT_WHITE);
+            if (face->fontStreamFailed() && attempt == 0) continue;
+            x += width;
+            break;
+        }
     }
 }
 esp_err_t save(const std::string &path, int px) {
@@ -223,7 +318,7 @@ esp_err_t save(const std::string &path, int px) {
     nvs_close(h);
     if (err == ESP_OK) {
         selected_path = path; size_px = px; ++revision;
-        for (auto &b : banks) b.clear();
+        for (size_t i = 0; i < bank_count; ++i) if (auto *b = bank_at(i)) b->clear();
     }
     return err;
 }
@@ -257,8 +352,7 @@ int measure(const std::string &text, int px) {
     for (size_t pos = 0; pos < text.size();) {
         uint32_t cp; pos = next(text, pos, cp);
         if (cp == '\r' || cp == '\n') continue;
-        auto *face = face_for(b, cp);
-        width += face ? face->measureCodepoint(cp) : b.px;
+        width += measure_glyph(b, cp);
     }
     return width;
 }
@@ -307,16 +401,16 @@ int centered_y(const std::string &text, int cy, int px) {
     auto &b = bank(px);
     auto *base = b.primary_ok ? &b.primary : b.builtin_ok ? &b.builtin : nullptr;
     if (!base) return cy - px / 2;
+    const int baseline = base->baseline();
     int above = 0, below = 0;
     for (size_t pos = 0; pos < text.size();) {
         uint32_t cp; pos = next(text, pos, cp);
-        auto *face = face_for(b, cp);
         int a, d;
-        if (face && face->glyphInkExtents(cp, a, d)) {
+        if (glyph_extents(b, cp, a, d)) {
             above = std::max(above, a); below = std::max(below, d);
         }
     }
-    return cy + (above - below) / 2 - base->baseline();
+    return cy + (above - below) / 2 - baseline;
 }
 void draw_right_sized(lgfx::LGFXBase &gfx, const std::string &text, int x, int y, int px, uint16_t color) {
     Lock lock; draw(gfx, text, x - measure(text, px), y, px, color);
@@ -327,9 +421,8 @@ int ink_height(const std::string &text,int px) {
     int above=0,below=0;
     for(size_t pos=0;pos<text.size();) {
         uint32_t cp; pos=next(text,pos,cp);
-        auto *face=face_for(b,cp);
         int a=0,d=0;
-        if(face && face->glyphInkExtents(cp,a,d)) {
+        if(glyph_extents(b,cp,a,d)) {
             above=std::max(above,a); below=std::max(below,d);
         }
     }

@@ -2248,8 +2248,15 @@ namespace lgfx
       gc16_phase_pipeline_t gc16_pipeline = {};
       // Only task_update owns batches; workers finish before reuse. Keep the
       // bounded record array off the already busy display task stack.
-      static drive_frame_timing_t frame_timings[GC16_PIPELINE_MAX_PHASES];
-      for (auto& timing : frame_timings) timing = drive_frame_timing_t{};
+#if !CONFIG_IDF_TARGET_ESP32S31 || CONFIG_MYPAPER_S31_EPD_FRAME_TIMINGS
+      static drive_frame_timing_t records[GC16_PIPELINE_MAX_PHASES];
+      for (auto& timing : records) timing = drive_frame_timing_t{};
+      constexpr bool collect_frame_timings = true;
+      auto* const frame_timings = records;
+#else
+      constexpr bool collect_frame_timings = false;
+      drive_frame_timing_t* const frame_timings = nullptr;
+#endif
       gc16_pipeline.timings = frame_timings;
       const uint16_t* pair_indices = nullptr;
       uint64_t pair_indices_us = 0;
@@ -2698,8 +2705,10 @@ namespace lgfx
             : du4_pipeline_active ? int(du4_pipeline.next_unique)
                                   : animation_deferred_source ? 0 : cached_phase_count;
         int rendered_prime_count = 0;
-        for (int cached = 0; cached < std::min(cached_phase_count, GC16_PIPELINE_MAX_PHASES); ++cached)
-          frame_timings[cached].phase = deduplicated ? representative_phases[cached] : cached;
+        if (collect_frame_timings) {
+          for (int cached = 0; cached < std::min(cached_phase_count, GC16_PIPELINE_MAX_PHASES); ++cached)
+            frame_timings[cached].phase = deduplicated ? representative_phases[cached] : cached;
+        }
 #if MYPAPER_EPD_2D_DU4_TRIPLE_PRIME
         if (du4_pipeline_active && du4_full_screen && (du4_active_groups || pair_indices) && deduplicated
          && initial_render_count == 3 && me->_du4_pair_lut_2d) {
@@ -2715,10 +2724,12 @@ namespace lgfx
             build_du4_pair_lut(lut1, unique_transitions + 256);
             build_du4_pair_lut(lut2, unique_transitions + 512);
             du4_prime_lut_us += esp_timer_get_time() - render_begin;
-            auto& detail = frame_timings[0];
-            detail.lut_us = esp_timer_get_time() - render_begin;
-            detail.count = 3;
-            detail.prime = true;
+            if (collect_frame_timings) {
+              auto& detail = frame_timings[0];
+              detail.lut_us = esp_timer_get_time() - render_begin;
+              detail.count = 3;
+              detail.prime = true;
+            }
             if (pair_indices) {
               const uint8_t* luts[] = {lut0, lut1, lut2};
               render_du4_index_frames<3>(phase_frames, phase_frame_bytes, pair_indices,
@@ -2730,9 +2741,12 @@ namespace lgfx
                 du4_active_groups, du4_active_group_count,
                 lut0 + DU4_PAIR_LUT_BYTES, lut0, lut1, lut2, du4_prime_timing);
             }
-            detail.clear_us = du4_prime_timing.clear_us;
-            detail.pixels_us = du4_prime_timing.pixels_us;
-            detail.total_us = esp_timer_get_time() - render_begin;
+            if (collect_frame_timings) {
+              auto& detail = frame_timings[0];
+              detail.clear_us = du4_prime_timing.clear_us;
+              detail.pixels_us = du4_prime_timing.pixels_us;
+              detail.total_us = esp_timer_get_time() - render_begin;
+            }
             phase_render_us += esp_timer_get_time() - render_begin;
             for (int cached = 0; cached < 3; ++cached)
               __atomic_store_n(&du4_pipeline.ready[cached], true, __ATOMIC_RELEASE);
@@ -2747,14 +2761,12 @@ namespace lgfx
          && initial_render_count <= GC16_PIPELINE_MAX_PHASES) {
           for (; rendered_prime_count + 1 < initial_render_count; rendered_prime_count += 2) {
             const int cached = rendered_prime_count;
-            auto& detail = frame_timings[cached];
             const int64_t begin = esp_timer_get_time();
             lgfx_epd_gc16_dual::build_lut(me->_gc16_pair_lut_2d,
                 unique_transitions + size_t(cached) * 256,
                 unique_transitions + size_t(cached + 1) * 256);
             const int64_t lut_end = esp_timer_get_time();
-            detail.lut_us = lut_end - begin;
-            pair_lut_build_us += detail.lut_us;
+            pair_lut_build_us += lut_end - begin;
             auto* first = phase_frames + size_t(cached) * phase_frame_bytes;
             auto* second = first + phase_frame_bytes;
             const bool partial = update.x != 0 || update.y != 0
@@ -2764,16 +2776,20 @@ namespace lgfx
               memset(second, 0, phase_frame_bytes);
             }
             const int64_t clear_end = partial ? esp_timer_get_time() : lut_end;
-            detail.clear_us = clear_end - lut_end;
             lgfx_epd_gc16_dual::render<MYPAPER_EPD_OUTPUT_PERMUTE == 1,true>(
                 first, second, me->_physical_buf, me->_target_buf, pair_indices,
                 me->_gc16_pair_lut_2d, memory_w, scan_rows,
                 update.x, update.y, update.w, update.h, true);
             const int64_t end = esp_timer_get_time();
-            detail.pixels_us = end - clear_end;
-            detail.total_us = end - begin;
-            detail.count = 2;
-            detail.prime = true;
+            if (collect_frame_timings) {
+              auto& detail = frame_timings[cached];
+              detail.lut_us = lut_end - begin;
+              detail.clear_us = clear_end - lut_end;
+              detail.pixels_us = end - clear_end;
+              detail.total_us = end - begin;
+              detail.count = 2;
+              detail.prime = true;
+            }
             phase_render_us += end - lut_end;
             if (gc16_pipeline_active) {
               for (int i = cached; i < cached + 2; ++i) {
@@ -2786,7 +2802,7 @@ namespace lgfx
 #endif
         int64_t preparation_yield_at = esp_timer_get_time();
         for (int cached = rendered_prime_count; cached < initial_render_count; ++cached) {
-          drive_frame_timing_t* detail = cached < GC16_PIPELINE_MAX_PHASES
+          drive_frame_timing_t* detail = collect_frame_timings && cached < GC16_PIPELINE_MAX_PHASES
               ? &frame_timings[cached] : nullptr;
           const int64_t frame_begin = esp_timer_get_time();
           if (detail) detail->prime = true;
@@ -3501,17 +3517,19 @@ namespace lgfx
                  (unsigned long long)pair_indices_us,
                  (unsigned)(pair_indices ? (memory_w >> 1) * scan_rows * sizeof(uint16_t) : 0));
       }
-      for (int unique = 0; unique < std::min(cached_phase_count, GC16_PIPELINE_MAX_PHASES); ++unique) {
-        const auto& timing = frame_timings[unique];
-        if (!timing.total_us) continue;
-        ESP_LOGI(TAG_2D,
-                 "drive frame (after refresh): type=%u unique0=%d phase0=%d count=%u stage=%s lut=%llu clear=%llu pixels=%llu total=%llu us",
-                 (unsigned)selected.type, unique, timing.phase, timing.count,
-                 timing.prime ? "prime" : "worker",
-                 (unsigned long long)timing.lut_us,
-                 (unsigned long long)timing.clear_us,
-                 (unsigned long long)timing.pixels_us,
-                 (unsigned long long)timing.total_us);
+      if (collect_frame_timings) {
+        for (int unique = 0; unique < std::min(cached_phase_count, GC16_PIPELINE_MAX_PHASES); ++unique) {
+          const auto& timing = frame_timings[unique];
+          if (!timing.total_us) continue;
+          ESP_LOGI(TAG_2D,
+                   "drive frame (after refresh): type=%u unique0=%d phase0=%d count=%u stage=%s lut=%llu clear=%llu pixels=%llu total=%llu us",
+                   (unsigned)selected.type, unique, timing.phase, timing.count,
+                   timing.prime ? "prime" : "worker",
+                   (unsigned long long)timing.lut_us,
+                   (unsigned long long)timing.clear_us,
+                   (unsigned long long)timing.pixels_us,
+                   (unsigned long long)timing.total_us);
+        }
       }
       if (du4_prep.valid) {
         ESP_LOGI(TAG_2D,

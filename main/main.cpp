@@ -57,7 +57,11 @@ static void init_nvs()
 
 extern "C" void app_main(void)
 {
+#if CONFIG_MYPAPER_S31_EPD_FRAME_TIMINGS
+    esp_log_level_set("Panel_EPD_2D", ESP_LOG_INFO);
+#else
     esp_log_level_set("Panel_EPD_2D", ESP_LOG_NONE);
+#endif
 #if CONFIG_IDF_TARGET_ESP32S31
     static_assert(CONFIG_ESP_MAIN_TASK_STACK_SIZE >= 32768,
                   "S31 shared reader requires >= 32 KiB main stack for FreeType");

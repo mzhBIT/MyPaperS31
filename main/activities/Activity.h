@@ -44,6 +44,7 @@ public:
     virtual bool prepare_standby() { return true; }
     // Only the foreground reader supplies artwork; other applications use the system wallpaper.
     virtual const char *standby_book_cover_path() const { return nullptr; }
+    virtual const char *standby_book_cover_fallback_path() const { return nullptr; }
     virtual void on_standby_enter() { on_hide(); }
     virtual void on_standby_resume() {}
 };

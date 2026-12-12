@@ -6,6 +6,8 @@
 #include <string>
 
 // Reading standby artwork selection; shared books and RSS retain separate choices.
+bool reader_book_cover_uses_book(ReaderProfile profile = ReaderProfile::Shared);
+bool reader_book_cover_use_book();
 bool reader_book_cover_enabled(ReaderProfile profile = ReaderProfile::Shared);
 const char *reader_book_cover_path(ReaderProfile profile = ReaderProfile::Shared);
 bool reader_book_cover_set(const char *path, std::string *message = nullptr,

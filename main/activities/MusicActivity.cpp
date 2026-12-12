@@ -395,9 +395,9 @@ public:
 
     MediaInfo media_info() const override
     {
-        if (_current < 0) return {};
-        return {false, _tags.title.empty() ? track_title(_tracks[_current].path) : _tags.title,
-                _tags.artist, _cover_thumbnail_path};
+        if (_current < 0 || _current >= static_cast<int>(_tracks.size())) return {};
+        // Match the player title. Embedded title tags can use legacy encodings.
+        return {false, track_title(_tracks[_current].path), _tags.artist, _cover_thumbnail_path};
     }
 
     bool on_volume_key(int delta) override {

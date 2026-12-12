@@ -50,9 +50,8 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y
 # USB Mass Storage (simulated U-disk). The dedicated boot mode initializes the
 # SD card as a raw block device and never mounts /sdcard in the application.
 CONFIG_TINYUSB_MSC_ENABLED=y
-# Match P4. WRITE10 data is copied into this DMA buffer before the SD write,
-# so bulk copies reach sdmmc as full multi-block transfers.
-CONFIG_TINYUSB_MSC_BUFSIZE=32768
+# Keep multi-block SD writes while limiting the static DMA allocation on S31.
+CONFIG_TINYUSB_MSC_BUFSIZE=16384
 CONFIG_TINYUSB_MSC_MOUNT_PATH="/usbdata"
 CONFIG_TINYUSB_MODE_DMA=y
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MyPaperS31"

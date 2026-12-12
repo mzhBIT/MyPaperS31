@@ -285,6 +285,41 @@ bool likely_gbk(const uint8_t *data, size_t size)
     return pairs > 0 && invalid <= pairs / 10 + 2;
 }
 
+// Some ID3 writers mark GBK text as ISO-8859-1. Two consecutive mapped
+// double-high-byte CJK characters are stronger evidence than a single pair.
+bool likely_mislabeled_id3_artist(const uint8_t *data, size_t size)
+{
+    unsigned consecutive = 0;
+    for (size_t i = 0; i < size;) {
+        const uint8_t first = data[i++];
+        if (first < 0x80) {
+            consecutive = 0;
+            continue;
+        }
+        if (i == size || data[i] < 0x80) {
+            consecutive = 0;
+            continue;
+        }
+        const uint32_t cp = gbk_decode_codepoint(first, data[i++]);
+        if (cp >= 0x3400 && cp <= 0x9fff) {
+            if (++consecutive >= 2) return true;
+        } else {
+            consecutive = 0;
+        }
+    }
+    return false;
+}
+
+std::string decode_id3_artist(uint8_t encoding, const uint8_t *data, size_t size)
+{
+    if (encoding > 3) return {};
+    size = text_end(encoding, data, size, 0);
+    if (encoding == 0 && likely_mislabeled_id3_artist(data, size)) return {};
+    if (encoding == 3 && !valid_utf8(data, size)) return {};
+    if ((encoding == 1 || encoding == 2) && (size & 1)) return {};
+    return decode_text(encoding, data, size);
+}
+
 std::string decode_lrc_file(const uint8_t *data, size_t size)
 {
     if (data == nullptr || size == 0) return {};
@@ -452,7 +487,12 @@ bool parse_id3(FILE *file, uint64_t offset, std::vector<Line> &lines, Tags *tags
         if (!seek_abs(file, payload_at) || !read_exact(file, payload.data(), payload.size())) break;
         if (tag_unsync || (version == 4 && (frame[9] & 0x02) != 0)) remove_unsynchronization(payload);
         if (tags && (artist || title) && payload.size() > 1) {
-            (artist ? tags->artist : tags->title) = decode_text(payload[0], payload.data()+1, payload.size()-1);
+            if (artist) {
+                auto name = decode_id3_artist(payload[0], payload.data() + 1, payload.size() - 1);
+                if (!name.empty()) tags->artist = std::move(name);
+            } else {
+                tags->title = decode_text(payload[0], payload.data() + 1, payload.size() - 1);
+            }
         } else if (strcmp(id, "USLT") == 0 || strcmp(id, "ULT") == 0) parse_uslt(payload, lines);
         else if (strcmp(id, "SYLT") == 0 || strcmp(id, "SLT") == 0) parse_sylt(payload, lines);
         else parse_txxx(payload, lines);

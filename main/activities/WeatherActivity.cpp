@@ -10,6 +10,10 @@
 #include "weather/Weather.h"
 #include "weather/WeatherIconData.h"
 #include <algorithm>
+#if CONFIG_IDF_TARGET_ESP32S31
+#include <esp_heap_caps.h>
+#include <new>
+#endif
 #include <utility>
 
 namespace {
@@ -27,7 +31,21 @@ struct Cache {
     ui_locale::Language language = ui_locale::Language::English;
     uint32_t fetched_at = 0;
 };
+#if CONFIG_IDF_TARGET_ESP32S31
+Cache *cache = nullptr;
+
+Cache *weather_cache(bool create = false)
+{
+    if (!cache && create) {
+        void *memory = heap_caps_malloc(sizeof(Cache), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory) cache = new (memory) Cache{};
+    }
+    return cache;
+}
+#else
 Cache cache;
+Cache *weather_cache(bool = false) { return &cache; }
+#endif
 
 const char *language()
 {
@@ -270,7 +288,7 @@ public:
             _notice = TextId::Count;
             show_cached();
             if (_config.ready() && _place.valid(_config.source) &&
-                (!cache_matches() || uint32_t(lgfx::millis() - cache.fetched_at) >= cache_ms))
+                (!cache_matches() || uint32_t(lgfx::millis() - weather_cache()->fetched_at) >= cache_ms))
                 request(weather::Job::Kind::Forecast);
         }
         _dirty = true;
@@ -358,12 +376,13 @@ private:
 
     bool cache_matches() const
     {
-        return _config.ready() && cache.forecast.available() && same_place(cache.place, _place) &&
-               cache.source == _config.source && cache.host == _config.host &&
-               cache.language == ui_locale::get();
+        const auto *cached = weather_cache();
+        return _config.ready() && cached && cached->forecast.available() && same_place(cached->place, _place) &&
+               cached->source == _config.source && cached->host == _config.host &&
+               cached->language == ui_locale::get();
     }
 
-    void show_cached() { _forecast = cache_matches() ? cache.forecast : weather::Forecast{}; }
+    void show_cached() { _forecast = cache_matches() ? weather_cache()->forecast : weather::Forecast{}; }
 
     void cancel()
     {
@@ -414,8 +433,10 @@ private:
                 _forecast.days_used = fresh.days_used;
             }
             // Keep partial/stale weather visible, but permit a retry on reentry.
-            cache = {_forecast, _place, _config.host, _config.source, ui_locale::get(),
-                     job->error == weather::Error::None ? lgfx::millis() : lgfx::millis() - cache_ms};
+            if (auto *cached = weather_cache(true)) {
+                *cached = {_forecast, _place, _config.host, _config.source, ui_locale::get(),
+                           job->error == weather::Error::None ? lgfx::millis() : lgfx::millis() - cache_ms};
+            }
         }
         _dirty = true;
     }

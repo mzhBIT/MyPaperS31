@@ -53,3 +53,13 @@ menu "MyPaperS31 touch mapping"
         bool "Mirror raw touch Y axis"
         default n
 endmenu
+
+
+menu "MyPaperS31 EPD diagnostics"
+    config MYPAPER_S31_EPD_FRAME_TIMINGS
+        bool "Collect per-frame EPD timing logs"
+        default n
+        help
+            Collect detailed drive-frame timings and enable panel logs.
+            This requires about 3 KiB of static internal RAM.
+endmenu

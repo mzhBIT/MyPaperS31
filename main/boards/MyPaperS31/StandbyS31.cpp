@@ -235,9 +235,14 @@ bool try_media_entry(Activity &activity, bool manual) {
 
 StandbyImage prepare_standby_image(const Activity &activity, bool shutting_down, int width, int height) {
     // A suspended/background reader must not affect another application's standby.
-    const char *cover = shutting_down ? nullptr : activity.standby_book_cover_path();
-    if (cover && cover[0] && reader_book_cover_prepare(cover, width, height, &M5.Display))
+    const auto prepare_cover = [&](const char *path) {
+        return path && path[0] && reader_book_cover_prepare(path, width, height, &M5.Display);
+    };
+    if (!shutting_down &&
+        (prepare_cover(activity.standby_book_cover_path()) ||
+         prepare_cover(activity.standby_book_cover_fallback_path()))) {
         return StandbyImage::BookCover;
+    }
     reader_book_cover_release();
     return standby_wallpaper_enabled() && standby_wallpaper_prepare(width, height)
         ? StandbyImage::SystemWallpaper : StandbyImage::None;

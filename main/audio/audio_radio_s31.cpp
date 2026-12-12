@@ -14,6 +14,7 @@
 // Both feed this board's BH1098G sink through the public audio_radio.h API.
 
 #include "audio/audio_radio.h"
+#include "audio/S31Recorder.h"
 #include "audio/S31Microphone.h"
 #include "audio/S31CallAudio.h"
 #include "wifi/wifi_setting.h"
@@ -50,6 +51,7 @@
 #include <driver/uart.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_heap_caps.h>
 #include <esp_rom_sys.h>
 #include <esp_timer.h>
@@ -70,6 +72,11 @@
 #include <mutex>
 #include <initializer_list>
 #include <strings.h>
+#include <cerrno>
+#include <sys/stat.h>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace pins = mypaper::board::s31;
 
@@ -123,6 +130,10 @@ constexpr uint8_t PCA_BT_POWER_MASK = 1u << (pins::bt_power_io & 7);
 
 constexpr unsigned CODEC_DMA_DESC_NUM = 6;
 constexpr unsigned CODEC_DMA_FRAME_NUM = 240;
+constexpr unsigned CODEC_DMA_FALLBACK_DESC_NUM = 4;
+constexpr unsigned CODEC_DMA_FALLBACK_FRAME_NUM = 160;
+std::atomic<unsigned> s_codec_dma_frames{CODEC_DMA_DESC_NUM * CODEC_DMA_FRAME_NUM};
+std::atomic<esp_err_t> s_i2s_error{ESP_OK};
 
 std::atomic<bool> s_initialized{false};
 std::atomic<int> s_state{AUDIO_PLAYBACK_IDLE};
@@ -345,9 +356,13 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
     s_usb_streaming=false;
     s_active_usb.store(false);
     s_active_rate.store(s_output_rate.load());
-    if (!s_bt_ready.load() || !s_tx || s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE ||
+    if (!s_bt_ready.load() || s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE ||
         (s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && !s_bt_connected.load())) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_tx) {
+        const auto error = s_i2s_error.load();
+        return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
     }
     pa_set(s_state.load()==AUDIO_PLAYBACK_PLAYING && !s_pause.load());
     return ESP_OK;
@@ -651,13 +666,13 @@ bool write_pcm(const uint8_t *data, uint32_t frames, uint8_t pcm_bits=16)
 
 void destroy_i2s();
 
-bool create_i2s(bool esp_master)
+esp_err_t create_i2s(bool esp_master, unsigned descriptors, unsigned frames)
 {
     i2s_chan_config_t channel_config = {
         .id = I2S_NUM_0,
         .role = esp_master ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE,
-        .dma_desc_num = CODEC_DMA_DESC_NUM,
-        .dma_frame_num = CODEC_DMA_FRAME_NUM,
+        .dma_desc_num = descriptors,
+        .dma_frame_num = frames,
         .auto_clear_after_cb = true,
         .auto_clear_before_cb = false,
         .allow_pd = false,
@@ -668,7 +683,7 @@ bool create_i2s(bool esp_master)
     esp_err_t err = i2s_new_channel(&channel_config, &s_tx, &s_rx);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "I2S channel creation failed: %s", esp_err_to_name(err));
-        return false;
+        return err;
     }
 
     // BH1098G supplies BCLK/WS; 32-bit stereo slots carry left-justified PCM.
@@ -700,16 +715,21 @@ bool create_i2s(bool esp_master)
     err = i2s_channel_init_std_mode(s_tx, &std_config);
     if (err == ESP_OK) err = i2s_channel_init_std_mode(s_rx, &std_config);
     if (err == ESP_OK) err = i2s_channel_enable(s_tx);
-    if (err == ESP_OK) err = i2s_channel_enable(s_rx);
+    const bool tx_enabled = err == ESP_OK;
+    if (tx_enabled) err = i2s_channel_enable(s_rx);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "I2S init failed: %s", esp_err_to_name(err));
-        destroy_i2s();
-        return false;
+        ESP_LOGE(TAG, "I2S init failed: %s (DMA %u x %u)", esp_err_to_name(err), descriptors, frames);
+        if (tx_enabled) i2s_channel_disable(s_tx);
+        i2s_del_channel(s_rx);
+        i2s_del_channel(s_tx);
+        s_rx = s_tx = nullptr;
+        return err;
     }
-    ESP_LOGI(TAG, "I2S %s ready bclk=%d ws=%d dout=%d din=%d (32-bit stereo slots)",
+    s_codec_dma_frames.store(descriptors * frames);
+    ESP_LOGI(TAG, "I2S %s ready bclk=%d ws=%d dout=%d din=%d DMA=%u x %u",
              esp_master ? "master 16000 Hz" : "slave",
-             pins::i2s_bclk, pins::i2s_ws, pins::i2s_dout, pins::i2s_din);
-    return true;
+             pins::i2s_bclk, pins::i2s_ws, pins::i2s_dout, pins::i2s_din, descriptors, frames);
+    return ESP_OK;
 }
 
 void destroy_i2s()
@@ -917,7 +937,19 @@ bool configure_sink_clock()
     if (!esp_master && (!bclk_driven || !ws_driven)) {
         ESP_LOGW(TAG, "BH1098G drives only one of BCLK/WS; staying I2S slave");
     }
-    if (!create_i2s(esp_master)) return false;
+    constexpr uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    ESP_LOGI(TAG, "I2S DMA before init: free=%u largest=%u",
+             unsigned(heap_caps_get_free_size(dma)),
+             unsigned(heap_caps_get_largest_free_block(dma)));
+    auto error = create_i2s(esp_master, CODEC_DMA_DESC_NUM, CODEC_DMA_FRAME_NUM);
+    if (error == ESP_ERR_NO_MEM) {
+        ESP_LOGW(TAG, "Retrying I2S with smaller DMA buffers: free=%u largest=%u",
+                 unsigned(heap_caps_get_free_size(dma)),
+                 unsigned(heap_caps_get_largest_free_block(dma)));
+        error = create_i2s(esp_master, CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM);
+    }
+    s_i2s_error.store(error);
+    if (error != ESP_OK) return false;
     if (esp_master) {
         // No measurement is possible (and none is needed) when the ESP owns
         // the clock: the reference path runs the local I2S link at 16 kHz.
@@ -969,10 +1001,10 @@ void bt_init_task(void *)
     vTaskDelete(nullptr);
 }
 
-bool sink_init()
+bool sink_init(bool keep_call_pa = false)
 {
     // PA off before anything else, then power the BT/PA rail.
-    if (!pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, false)) {
+    if (!keep_call_pa && !pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, false)) {
         return false;
     }
     if (!pca_output_bit(PCA_PORT1_OUTPUT, PCA_PORT1_CONFIG, PCA_BT_POWER_MASK, true)) {
@@ -1027,7 +1059,12 @@ void save_u8(const char *key, uint8_t value)
 
 // ------------------------------------------------------------------ player --
 
+std::atomic<int32_t> s_wav_seek{-1};
+std::atomic_bool s_wav_playback{false};
+
 struct Job {
+    s31_recorder::Wav wav;
+    uint32_t start_ms = 0;
     FILE *file = nullptr;
     esp_audio_simple_dec_type_t type = ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
     uint32_t size = 0;
@@ -1384,7 +1421,7 @@ int network_write(uint8_t *data, int length, void *)
     if (!data || length <= 0 || length % 4) return -1;
     const uint32_t now = uint32_t(esp_timer_get_time() / 1000);
     const uint32_t previous = s_network_last_pcm_ms.exchange(0);
-    const uint32_t dma_ms = CODEC_DMA_DESC_NUM * CODEC_DMA_FRAME_NUM * 1000 /
+    const uint32_t dma_ms = s_codec_dma_frames.load() * 1000 /
                             s_output_rate.load();
     // Time between callbacks excludes the previous blocking I2S write. This
     // measures delayed PCM supply, not normal playback pacing or HTTP TS EOF.
@@ -1585,7 +1622,7 @@ bool create_network_locked()
     config.prev = network_prepare;
     ESP_LOGI(TAG, "radio scheduling: PCM priority=%u core=0 DMA=%u ms HLS_buffer=%u KB HTTP_buffer=%u KB",
              unsigned(NETWORK_AUDIO_PRIORITY),
-             unsigned(CODEC_DMA_DESC_NUM * CODEC_DMA_FRAME_NUM * 1000 / s_output_rate.load()),
+             unsigned(s_codec_dma_frames.load() * 1000 / s_output_rate.load()),
              128u,unsigned(NETWORK_HTTP_BUFFER_BYTES/1024));
     if (esp_audio_simple_player_new(&config, &s_network_player) != ESP_GMF_ERR_OK) return false;
     esp_gmf_pool_handle_t pool = nullptr;
@@ -1744,7 +1781,7 @@ void worker_task(void *arg)
         esp_audio_simple_dec_register_default();
         s_decoders_registered = true;
     }
-    if (ok) {
+    if (ok && !job->wav.rate) {
         esp_audio_simple_dec_cfg_t cfg = {};
         cfg.dec_type = job->type;
         cfg.use_frame_dec = false;
@@ -1776,6 +1813,32 @@ void worker_task(void *arg)
         while (ok && !s_stop.load()) {
             if (s_pause.load()) {
                 vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
+            if (job->wav.rate) {
+                const int32_t requested = s_wav_seek.exchange(-1);
+                if (requested >= 0) {
+                    const uint32_t offset = std::min<uint64_t>(job->wav.bytes,
+                        uint64_t(requested) * job->wav.rate / 1000 * 2);
+                    if (fseek(job->file, 44 + offset, SEEK_SET)) { failed = true; break; }
+                    s_played_time_us.store(uint64_t(offset) * 500000 / job->wav.rate);
+                    converters.close();
+                }
+                const long at = ftell(job->file);
+                if (at < 44) { failed = true; break; }
+                const size_t remaining = job->wav.bytes - size_t(at - 44);
+                if (!remaining) break;
+                const size_t count = fread(input, 2, std::min(remaining, size_t(INPUT_CHUNK_BYTES)) / 2, job->file);
+                if (!count) { failed = true; break; }
+                std::lock_guard<std::mutex> pcm(s_pcm_mutex);
+                const uint8_t bits = s_active_usb.load() ? s_usb_bits : 16;
+                const uint8_t *converted = nullptr;
+                uint32_t frames = 0;
+                failed = !converters.configure(job->wav.rate, 1, 16, s_active_rate.load(), bits) ||
+                         !converters.process(input, count * 2, &converted, &frames) ||
+                         (!s_stop.load() && !write_pcm(converted, frames, bits));
+                if (failed) break;
+                s_file_pos.store(uint32_t(ftell(job->file)));
                 continue;
             }
             const size_t length = fread(input, 1, INPUT_CHUNK_BYTES, job->file);
@@ -1852,6 +1915,7 @@ void worker_task(void *arg)
     if (job->file) fclose(job->file);
     delete job;
 
+    s_wav_playback.store(false);
     const audio_playback_state_t final_state =
         failed ? AUDIO_PLAYBACK_ERROR
                : (s_stop.load() ? AUDIO_PLAYBACK_STOPPED : AUDIO_PLAYBACK_FINISHED);
@@ -1866,20 +1930,22 @@ void worker_task(void *arg)
 
 extern "C" {
 
-static esp_err_t initialize_audio(bool use_usb)
+static esp_err_t initialize_audio(bool use_usb, bool call_recording = false)
 {
-    if (s_call_audio.load()) return ESP_ERR_INVALID_STATE;
+    if (s_call_audio.load() != call_recording) return ESP_ERR_INVALID_STATE;
     if (s_speaker_restore_pending.load()) {
         std::lock_guard<std::mutex> route(s_pa_mutex);
         if (!restore_speaker_locked()) return ESP_FAIL;
     }
     if (s_initialized.load()) {
-        if (s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && s_bt_connected.load() &&
-            !s_bt_running.load() && !s_tx) {
+        const auto mode = s_bt_mode.load();
+        if ((mode == BLUETOOTH_AUDIO_LOCAL ||
+             (mode == BLUETOOTH_AUDIO_TRANSMIT && s_bt_connected.load())) &&
+            !s_bt_running.load() && !s_tx && !s_active_usb.load()) {
             xSemaphoreTake(s_lock, portMAX_DELAY);
             const bool ready = configure_sink_clock();
             xSemaphoreGive(s_lock);
-            if (!ready) return ESP_ERR_INVALID_STATE;
+            if (!ready && !use_usb) return s_i2s_error.load();
         }
         return ESP_OK;
     }
@@ -1887,7 +1953,7 @@ static esp_err_t initialize_audio(bool use_usb)
     load_settings();
 
     if (use_usb) (void)ensure_usb_host();
-    if (!sink_init()) {
+    if (!sink_init(call_recording)) {
         sink_deinit();
         if (use_usb) finish_usb_host();
         return ESP_FAIL;
@@ -1956,10 +2022,15 @@ esp_err_t audio_radio_play(const char *url)
     { std::lock_guard<std::mutex> pcm(s_pcm_mutex); route=select_sink_locked(); }
     if (route==ESP_OK) network_acquire_wifi();
     if (route!=ESP_OK || !create_network_locked()) {
+        ESP_LOGE(TAG, "Radio startup failed: stage=%s result=%s internal_free=%u dma_free=%u",
+                 route != ESP_OK ? "audio-output" : "player-create",
+                 esp_err_to_name(route != ESP_OK ? route : ESP_FAIL),
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                 unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
         stop_network_locked();
         s_state.store(AUDIO_PLAYBACK_ERROR);
         xSemaphoreGive(s_lock);
-        return ESP_FAIL;
+        return route != ESP_OK ? route : ESP_FAIL;
     }
     s_state.store(AUDIO_PLAYBACK_PLAYING);
     s_network_active.store(true);
@@ -1976,10 +2047,11 @@ esp_err_t audio_radio_play(const char *url)
     return result == ESP_GMF_ERR_OK ? ESP_OK : ESP_FAIL;
 }
 
-static esp_err_t play_file(const char *path, bool ringtone)
+static esp_err_t play_file(const char *path, bool ringtone, int32_t wav_position = -1)
 {
     if (path == nullptr) return ESP_ERR_INVALID_ARG;
     if (s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE) return ESP_ERR_INVALID_STATE;
+    if (ringtone) s31_recorder::stop();
     if (ringtone && !s_ringtone_requested.load()) return ESP_ERR_INVALID_STATE;
     const esp_audio_simple_dec_type_t type = type_from_path(path);
     if (type == ESP_AUDIO_SIMPLE_DEC_TYPE_NONE) return ESP_ERR_NOT_SUPPORTED;
@@ -2010,6 +2082,14 @@ static esp_err_t play_file(const char *path, bool ringtone)
     job->file = file;
     job->type = type;
     job->size = (uint32_t)size;
+    if (wav_position >= 0) {
+        if (!job->wav.read(file)) {
+            fclose(file);
+            delete job;
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        job->start_ms = std::min(uint32_t(wav_position), job->wav.duration());
+    }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     const bool cancelled = s_call_audio.load() || s_bt_switching.load() ||
@@ -2029,8 +2109,8 @@ static esp_err_t play_file(const char *path, bool ringtone)
     }
     s_ringtone_playback.store(ringtone);
     s_played_frames.store(0);
-    s_played_time_us.store(0);
-    s_duration_ms.store(0);
+    s_played_time_us.store(uint64_t(job->start_ms) * 1000);
+    s_duration_ms.store(job->wav.duration());
     s_file_pos.store(0);
     s_file_size.store((uint32_t)size);
     s_state.store(AUDIO_PLAYBACK_PLAYING);
@@ -2043,9 +2123,13 @@ static esp_err_t play_file(const char *path, bool ringtone)
         }
     }
     TaskHandle_t handle = nullptr;
+    s_wav_seek.store(job->wav.rate ? int32_t(job->start_ms) : -1);
+    s_wav_playback.store(job->wav.rate != 0);
+    const bool raw_wav = job->wav.rate != 0;
     const BaseType_t created = xTaskCreate(worker_task, "s31_audio", WORKER_STACK_BYTES,
                                            job, WORKER_PRIORITY, &handle);
     if (created != pdPASS) {
+        s_wav_playback.store(false);
         s_ringtone_playback.store(false);
         s_state.store(AUDIO_PLAYBACK_ERROR);
         xSemaphoreGive(s_lock);
@@ -2054,7 +2138,7 @@ static esp_err_t play_file(const char *path, bool ringtone)
         return ESP_ERR_NO_MEM;
     }
     s_worker = handle;
-    if (!ringtone) queue_duration(path);
+    if (!ringtone && !raw_wav) queue_duration(path);
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "playing %s (%u bytes, type %d)", path, (unsigned)size, (int)type);
     return ESP_OK;
@@ -2711,6 +2795,172 @@ extern "C" void bluetooth_audio_service()
 }
 
 namespace s31_call_audio {
+namespace {
+using s31_recorder::directory;
+std::atomic_bool stand_alone{false};
+std::atomic_bool capture_paused{false};
+std::atomic<uint32_t> capture_elapsed{0};
+std::atomic<unsigned> capture_peak{0};
+
+
+std::atomic<Recording> recorder{Recording::Idle};
+std::atomic_bool recording_requested{false};
+std::mutex recording_mutex;
+
+bool capture_running(bool for_call)
+{
+    return recording_requested.load() && s_call_audio.load() == for_call;
+}
+
+bool wav_header(FILE *file, uint32_t bytes, uint32_t rate)
+{
+    uint8_t header[44]{};
+    auto put = [&](int offset, uint32_t value, int length) {
+        for (int index = 0; index < length; ++index) header[offset + index] = value >> (8 * index);
+    };
+    memcpy(header, "RIFF", 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    memcpy(header + 36, "data", 4);
+    put(4, bytes + 36, 4);
+    put(16, 16, 4);
+    put(20, 1, 2);
+    put(22, 1, 2);
+    put(24, rate, 4);
+    put(28, rate * 2, 4);
+    put(32, 2, 2);
+    put(34, 16, 2);
+    put(40, bytes, 4);
+    return fseek(file, 0, SEEK_SET) == 0 && fwrite(header, 1, sizeof(header), file) == sizeof(header);
+}
+
+bool capture_wav(FILE *file, uint32_t &bytes, uint32_t &rate, bool for_call)
+{
+    const auto deadline = esp_timer_get_time() + 6000000;
+    while (capture_running(for_call) && !s_bt_ready.load() &&
+           esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(20));
+    if (!capture_running(for_call)) return true;
+    if (!s_bt_ready.load() || !s_rx) return false;
+    rate = s_output_rate.load();
+    if (!rate || !wav_header(file, 0, rate)) return false;
+    int32_t slots[512];
+    int16_t samples[256];
+    auto last_read = esp_timer_get_time();
+    while (capture_running(for_call) && bytes < 0x70000000u) {
+        size_t received = 0;
+        const auto result = i2s_channel_read(s_rx, slots, sizeof(slots), &received, 50);
+        if (result != ESP_OK && result != ESP_ERR_TIMEOUT) return false;
+        const size_t frames = received / (2 * sizeof(slots[0]));
+        if (!frames) {
+            if (esp_timer_get_time() - last_read > 500000) return false;
+            vTaskDelay(1);
+            continue;
+        }
+        last_read = esp_timer_get_time();
+        if (!for_call && capture_paused.load()) continue;
+        unsigned level = 0;
+        for (size_t index = 0; index < frames; ++index) {
+            samples[index] = static_cast<int16_t>(std::clamp<int32_t>(slots[2 * index] >> 12,
+                                                                    -INT16_MAX, INT16_MAX));
+            level = std::max(level, unsigned(abs(int(samples[index]))));
+        }
+        if (!for_call) capture_peak.store(level);
+        const size_t written = fwrite(samples, sizeof(samples[0]), frames, file);
+        bytes += written * sizeof(samples[0]);
+        if (!for_call) capture_elapsed.store(uint64_t(bytes) * 500 / rate);
+        if (written != frames) return false;
+        Recording expected = Recording::Starting;
+        recorder.compare_exchange_strong(expected, Recording::Active);
+    }
+    return true;
+}
+
+void record_call(void *)
+{
+    char path[128], staged[136];
+    const bool for_call = !stand_alone.load();
+    snprintf(path, sizeof(path), "%s/%s-%lld-%08lx.wav", directory, for_call ? "call" : "rec",
+             static_cast<long long>(time(nullptr)), static_cast<unsigned long>(esp_random()));
+    snprintf(staged, sizeof(staged), "%s.part", path);
+    bool ok = false;
+    uint32_t bytes = 0, rate = 0;
+    if (mkdir(directory, 0775) == 0 || errno == EEXIST) {
+        const int fd = open(staged, O_WRONLY | O_CREAT | O_EXCL, 0664);
+        if (fd >= 0) {
+            FILE *file = fdopen(fd, "wb");
+            if (file) {
+                {
+                    std::lock_guard<std::mutex> backend(s_backend_mutex);
+                    if (!capture_running(for_call)) {
+                        ok = true;
+                    } else if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
+                        const bool owns_backend = !s_initialized.load();
+                        if (initialize_audio(false, for_call) == ESP_OK) {
+                            if (!for_call) xSemaphoreTake(s_lock, portMAX_DELAY);
+                            const int state = s_state.load();
+                            if (for_call || (state != AUDIO_PLAYBACK_PLAYING &&
+                                state != AUDIO_PLAYBACK_PAUSED && join_worker_locked())) {
+                                ok = capture_wav(file, bytes, rate, for_call);
+                            }
+                            if (!for_call) xSemaphoreGive(s_lock);
+                            if (owns_backend) deinitialize_audio(false);
+                        }
+                    }
+                }
+                const bool finalized = bytes && wav_header(file, bytes, rate);
+                const bool closed = fclose(file) == 0;
+                if (finalized && closed && rename(staged, path) == 0) {
+                    ESP_LOGI(TAG, "Recording saved: %s (%lu bytes)", path, (unsigned long)bytes);
+                } else {
+                    remove(staged);
+                    ok = ok && !bytes;
+                }
+            } else {
+                close(fd);
+                remove(staged);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(recording_mutex);
+        recording_requested.store(false);
+        recorder.store(ok ? Recording::Idle : Recording::Failed);
+    }
+    if (!ok) ESP_LOGW(TAG, "Recording stopped with an audio or SD write error");
+    vTaskDelete(nullptr);
+}
+} // namespace
+
+Recording recording_state() { return recorder.load(); }
+
+esp_err_t start_wav_recording(bool for_call)
+{
+    std::lock_guard<std::mutex> guard(recording_mutex);
+    if (s_call_audio.load() != for_call || s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL) return ESP_ERR_INVALID_STATE;
+    const auto state = recorder.load();
+    if (state != Recording::Idle && state != Recording::Failed) return ESP_ERR_INVALID_STATE;
+    stand_alone.store(!for_call);
+    capture_paused.store(false);
+    capture_elapsed.store(0);
+    capture_peak.store(0);
+    recording_requested.store(true);
+    recorder.store(Recording::Starting);
+    if (xTaskCreate(record_call, "s31_call_rec", 8192, nullptr, 4, nullptr) == pdPASS) return ESP_OK;
+    recording_requested.store(false);
+    recorder.store(Recording::Failed);
+    return ESP_ERR_NO_MEM;
+}
+
+esp_err_t start_recording() { return start_wav_recording(true); }
+
+void stop_wav_recording(bool for_call)
+{
+    std::lock_guard<std::mutex> guard(recording_mutex);
+    if (stand_alone.load() == for_call || !recording_requested.exchange(false)) return;
+    recorder.store(Recording::Saving);
+}
+
+void stop_recording() { stop_wav_recording(true); }
+
 void request_ringtone(bool enabled)
 {
     s_ringtone_requested.store(enabled);
@@ -2747,6 +2997,7 @@ void stop_ringtone()
 esp_err_t start()
 {
     if (s_call_audio_requested.exchange(true)) return ESP_ERR_INVALID_STATE;
+    s31_recorder::stop();
     std::unique_lock<std::mutex> backend(s_backend_mutex, std::defer_lock);
     const auto deadline = esp_timer_get_time() + (s_bt_switching.load() ? 7000000 : 500000);
     while (!backend.try_lock()) {
@@ -2784,6 +3035,7 @@ esp_err_t start()
 
 esp_err_t stop()
 {
+    stop_recording();
     bool restored = false;
     {
         std::lock_guard<std::mutex> route(s_pa_mutex);
@@ -2869,3 +3121,19 @@ esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t
 }
 
 }  // namespace s31_microphone
+
+namespace s31_recorder {
+esp_err_t start() { return s31_call_audio::start_wav_recording(false); }
+void pause(bool paused) { s31_call_audio::capture_paused.store(paused); }
+void stop() { s31_call_audio::stop_wav_recording(false); }
+uint32_t elapsed() { return s31_call_audio::capture_elapsed.load(); }
+unsigned peak() { return s31_call_audio::capture_peak.exchange(0); }
+esp_err_t play(const char *path, uint32_t position_ms) { return play_file(path, false, position_ms); }
+bool is_playing() { return s_wav_playback.load(); }
+bool seek(uint32_t position_ms)
+{
+    if (!is_playing()) return false;
+    s_wav_seek.store(position_ms);
+    return true;
+}
+}

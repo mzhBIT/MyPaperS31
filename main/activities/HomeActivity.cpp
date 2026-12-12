@@ -19,6 +19,7 @@
 #include "activities/WifiTransferActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/XhsReaderActivity.h"
+void launch_recorder();
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "modem/cellular_network.h"
 #endif
@@ -117,6 +118,7 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Calculator, go_calculator},
 #if CONFIG_IDF_TARGET_ESP32S31
         {ui_locale::TextId::Xiaohongshu, launch_xhs_reader},
+        {ui_locale::TextId::Recorder, launch_recorder},
 #if CONFIG_MYPAPER_S31_CELLULAR
         {ui_locale::TextId::Phone, go_phone},
         {ui_locale::TextId::Messages, go_sms},
@@ -134,7 +136,6 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
-        {ui_locale::TextId::Count, nullptr},
     },
 };
 static int g_page = 0;
@@ -170,6 +171,7 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Calculator,
 #if CONFIG_IDF_TARGET_ESP32S31
         HomeIconId::Xiaohongshu,
+        HomeIconId::Recorder,
 #if CONFIG_MYPAPER_S31_CELLULAR
         HomeIconId::Phone, HomeIconId::Messages,
 #else
@@ -185,7 +187,6 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
 #endif
         HomeIconId::Count, HomeIconId::Count,
         HomeIconId::Count, HomeIconId::Count, HomeIconId::Count, HomeIconId::Count,
-        HomeIconId::Count,
     },
 };
 
