@@ -697,6 +697,7 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
     out += "<body>";
     out.reserve(out.size() + xml.size() + 128);
     int wrappers = section.initial_depth;
+    int title_depth = 0;
     for (int i = 0; i < wrappers; ++i) out += "<div data-reader-element=\"section\">";
     size_t pos = 0;
     while (pos < xml.size()) {
@@ -755,8 +756,14 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
                 })) out += " class=\"" + style + "\"";
                 out += self_closing ? "/>" : ">";
             }
-        } else if (name == "title") simple("h2");
-        else if (name == "subtitle") simple("h3");
+        } else if (name == "title") {
+            simple("h2");
+            if (closing) {
+                if (title_depth > 0) --title_depth;
+            } else if (!self_closing) {
+                ++title_depth;
+            }
+        } else if (name == "subtitle") simple("h3");
         else if (name == "section") {
             if (closing) {
                 if (wrappers > 0) { --wrappers; out += "</div>"; }
@@ -773,7 +780,16 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
         else if (name == "stanza") simple("div");
         else if (name == "emphasis") simple("em");
         else if (name == "p") {
-            if (closing) out += "</p>";
+            if (title_depth > 0) {
+                // A FB2 <title> is a sequence of <p> lines, not a heading per
+                // line. Keep the paragraphs inside the single <h2> as hard
+                // breaks so they stay one heading block and paginate together.
+                if (closing || self_closing) out += "<br/>";
+                else {
+                    const std::string id = xml_attr(raw, "id");
+                    if (!id.empty()) out += "<span id=\"" + id + "\"></span>";
+                }
+            } else if (closing) out += "</p>";
             else {
                 out += "<p";
                 const std::string id = xml_attr(raw, "id");
